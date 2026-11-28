@@ -336,3 +336,26 @@ def test_a_slack_event_makes_the_listener_answer_without_waiting(workspace, monk
         app.stop()
         server.close()
     assert messenger.status(workspace)["socket"]["state"] == "off"
+
+
+def test_a_socket_report_after_stop_is_not_written(workspace):  # noqa: F811
+    """T-100 (the state file as written; status() of a stopped listener says off anyway): the socket thread saw its connection drop while the listener stopped; the poll loop
+    had already written "off" and given up ownership, so stop() would not write it again."""
+    app = messenger.MessengerListener(workspace, client_factory=CountingSlack, console=FakeConsole(), clock=lambda: 1000.0)
+    app._socket_report("connected", "")
+    assert app.state()["socket"]["state"] == "connected"
+    app._stop.set()
+    app._socket_report("retrying", "connection lost")
+    assert app.state()["socket"]["state"] == "connected"  # not overwritten
+    assert app.socket_state == "connected"  # nor in memory
+
+
+def test_a_report_after_the_listener_wrote_off_leaves_it_off(workspace):  # noqa: F811
+    app = messenger.MessengerListener(workspace, client_factory=CountingSlack, console=FakeConsole(), clock=lambda: 1000.0)
+    app._stop.set()
+    with app._lock:  # what the poll loop does when it leaves: off, ownership released
+        current = app.state()
+        current["socket"] = {"state": "off", "error": "", "at": 1000.0}
+        app._save(current)
+    app._socket_report("retrying", "late")
+    assert app.state()["socket"]["state"] == "off"

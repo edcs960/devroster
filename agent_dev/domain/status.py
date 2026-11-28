@@ -58,3 +58,25 @@ STATE_TEXT = {
     "completed": ("완료", "작업이 완료되었습니다. 기록과 검증 결과를 확인할 수 있습니다."),
     "cancelled": ("취소됨", "취소된 작업입니다. 기존 기록은 계속 확인할 수 있습니다."),
 }
+
+
+# T-24 K3: one wording and one grouping per task state for every screen (lists, badges, chips,
+# summaries). STATE_TEXT above stays the longer sentence form for details and messenger replies.
+STATE_LABEL = {
+    "planned": "계획됨", "approval_pending": "승인 대기", "ready": "실행 준비", "running": "실행 중",
+    "blocked": "차단됨", "waiting_for_capacity": "AI 사용량 대기", "verifying": "검증 중",
+    "pr_ready": "게시 준비", "user_review": "사용자 검토", "feedback_required": "피드백 필요",
+    "completed": "완료", "cancelled": "취소됨",
+}
+# Grouped by what the user should do about them (the usage report's contract).
+STATE_GROUP = {
+    "ready": "in_progress", "running": "in_progress", "verifying": "in_progress", "waiting_for_capacity": "in_progress",
+    "approval_pending": "needs_user", "user_review": "needs_user", "feedback_required": "needs_user", "pr_ready": "needs_user",
+    "blocked": "blocked", "planned": "planned", "completed": "completed", "cancelled": "cancelled",
+}
+GROUP_LABEL = {
+    "blocked": "조치 필요", "needs_user": "확인·승인 필요", "in_progress": "진행 중", "planned": "계획 중",
+    "completed": "완료", "cancelled": "취소됨",
+}
+# Verification gate names shown to people (unknown gates show their own name).
+GATE_LABELS = {"diff_check": "변경 형식 검사", "lint": "코드 형식 검사", "test": "자동 테스트", "build": "빌드", "unit": "단위 테스트"}

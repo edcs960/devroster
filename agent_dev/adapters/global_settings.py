@@ -12,8 +12,8 @@ import time
 import uuid
 from pathlib import Path
 
-from agent_dev.adapters.project_setup import private_directory
 from agent_dev.adapters.state.sqlite.database import Database
+from agent_dev.core.io import private_directory
 from agent_dev.core.storage_locations import management_root
 from agent_dev.domain.content import canonical, digest
 from agent_dev.domain.errors import DomainError, ErrorCode

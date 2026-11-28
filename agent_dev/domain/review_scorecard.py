@@ -8,6 +8,8 @@ reasons, are what a later reviewer is told not to repeat. Pure: counting and pro
 
 import json
 
+from agent_dev.domain.content import cut
+
 CONFIRMED = frozenset({"resolved", "accepted"})
 # Below this many decided findings a hit rate is noise, so none is shown or used.
 MIN_DECISIONS = 5
@@ -98,11 +100,13 @@ def rank(providers, rows):
     return sorted((p for p in providers if p in rates), key=lambda p: -rates[p])
 
 
-def _clip(value, limit):
-    return value.strip()[:limit] if isinstance(value, str) else ""
+def _clip(value, limit, secrets=()):
+    """``value`` shortened; never inside a registered value (T-27 2/2: a value cut in half would
+    no longer be found by the masking applied when the prompt is sent)."""
+    return cut(value.strip(), limit, tuple(secrets)) if isinstance(value, str) else ""
 
 
-def notebook(findings, prefer="", limit=NOTEBOOK_ITEMS):
+def notebook(findings, prefer="", limit=NOTEBOOK_ITEMS, secrets=()):
     """Findings the owner rebutted or accepted with a reason, newest first, bounded for a prompt.
 
     findings: [{"title", "state", "note", "about", "group"}] oldest first; ``prefer`` puts
@@ -113,9 +117,9 @@ def notebook(findings, prefer="", limit=NOTEBOOK_ITEMS):
     return [
         {
             "decision": f["state"],
-            "about": _clip(f.get("about"), 120),
-            "title": _clip(f.get("title"), 200),
-            "reason": _clip(f.get("note"), NOTEBOOK_CHARS),
+            "about": _clip(f.get("about"), 120, secrets),
+            "title": _clip(f.get("title"), 200, secrets),
+            "reason": _clip(f.get("note"), NOTEBOOK_CHARS, secrets),
         }
         for f in decided[:limit]
     ]

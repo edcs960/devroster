@@ -22,6 +22,7 @@ from agent_dev.adapters.state.sqlite.store import WorkflowRepository
 from agent_dev.adapters.task_queries import TaskQueries
 from agent_dev.adapters.workflow_runtime import project_root
 from agent_dev.adapters.workspace import configuration_root
+from agent_dev.adapters.worktrees import foreign_commits
 from agent_dev.domain.content import canonical, digest, redact
 from agent_dev.domain.errors import DomainError, ErrorCode
 
@@ -492,6 +493,7 @@ class AgentConsole:
             ),
             "notes": ["기존 서비스의 승인·스냅샷·검증 조건이 그대로 적용됩니다."],
         }
+        price_check, trust_check = None, ""
         if op["namespace"] == "backup":
             from agent_dev.adapters.backup import EXCLUDED, physical_sources
 
@@ -527,27 +529,78 @@ class AgentConsole:
                 fields.get("source", ""),
             )
             result["quick_fix"] = {k: plan[k] for k in ("design", "roles", "allowed_paths", "verification_gates", "module")}
+            from agent_dev.adapters import approval_prices
+
+            # The quick run uses its own graph, not the project's workflow (quick_fix.create).
+            row = approval_prices.profile_row(Database(self.db_path, read_only=True), plan["project_id"], None)
+            price_check = approval_prices.preview_profile(
+                json.loads(row["content_json"]) if row else {}, {"workflow": {"document": plan["graph"]}}
+            )
+            trust_check = approval_prices.trust_preview(
+                Database(self.db_path, read_only=True), profile=json.loads(row["content_json"]) if row else {},
+                override={"workflow": {"document": plan["graph"]}}, project_id=plan["project_id"],
+            )  # fmt: skip
             result["notes"] = [
                 "확인하면 아래 설계와 작업 1개짜리 계획을 만들고, 이 확인을 설계·계획 승인으로 기록한 뒤 바로 실행합니다.",
                 "흐름: " + " → ".join(plan["role_names"]) + " → 검증 (" + (", ".join(plan["verification_gates"]) or "검증 명령 없음") + ")",
                 "수정 허용 경로: " + ", ".join(plan["allowed_paths"]),
             ]
+        if op["id"] == "plan.approve":
+            from agent_dev.adapters import approval_prices
+
+            plan_id = (payload.get("fields") or {}).get("plan_id")
+            if isinstance(plan_id, str) and self.db_path.is_file():
+                price_check = approval_prices.preview_plan(Database(self.db_path, read_only=True), plan_id)
+                trust_check = approval_prices.trust_preview(Database(self.db_path, read_only=True), plan_id)
+        if price_check is not None:  # D-03: a warning only; the approval stays available.
+            from agent_dev.adapters import approval_prices
+
+            result.update(redact(approval_prices.annotate({}, price_check), self.secrets))
+        if trust_check:  # D-32: a warning only, like the price
+            result["trust_warning"] = trust_check
         if op["id"] == "task.publish":
             result["notes"].append(
                 "선택한 저장소에 게시합니다. 프로젝트 게시 권한과 검증 완료 조건이 필요합니다."
             )
+            note = self._foreign_note(payload.get("fields") or {})
+            if note:
+                result["notes"].append(note)
         if op["id"] == "notification.drain":
             result["notes"].append("대기 건수만 조회합니다. 메시지는 발송하지 않습니다.")
         return result
 
-    def context(self):
+    def _foreign_note(self, fields):
+        """D-19: commits on the task branch that DevRoster did not make go out with the publish."""
+        task_id, repository = fields.get("task_id"), fields.get("repository")
+        if not isinstance(task_id, str) or not isinstance(repository, str) or not self.db_path.is_file():
+            return ""
+        try:
+            snapshot = WorkflowRepository(Database(self.db_path, read_only=True)).snapshot(task_id)
+        except DomainError:
+            return ""
+        binding = snapshot["resolved"].get("repositories", {}).get(repository)
+        if not isinstance(binding, dict) or not binding.get("worktree"):
+            return ""
+        found = foreign_commits(binding, task_id, self.secrets)
+        if found.get("error"):
+            return f"작업 브랜치 커밋을 확인하지 못했습니다: {found['error']}"
+        if not found["count"]:
+            return ""
+        listed = ", ".join(c["sha"] for c in found["commits"][:5])
+        more = " 이상" if found["truncated"] else ""
+        return (
+            f"주의: 작업 브랜치에 DevRoster가 만들지 않은 커밋 {found['count']}개{more}가 함께 게시됩니다"
+            f"({listed}). 검증 명령·훅·수동 커밋에서 생긴 것인지 변경 검토 화면에서 확인하세요."
+        )
+
+    def context(self, preparation_mode=None):
         from agent_dev.adapters.preparation import is_preparation
         from agent_dev.adapters.project_setup import ProjectSetup
 
         setup = ProjectSetup(self.root)
         _, _, profile = setup.current_profile()
         result = {
-            "preparation_mode": is_preparation(self.root),
+            "preparation_mode": is_preparation(self.root) if preparation_mode is None else preparation_mode,
             "profile": redact(profile or setup.initial_profile(), self.secrets),
             "projects": [],
             "designs": [],

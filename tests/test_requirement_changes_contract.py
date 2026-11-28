@@ -274,7 +274,7 @@ def test_delta_redacts_new_content_exactly_like_import(tmp_path, monkeypatch):
     from agent_dev.adapters import secrets
 
     root, repo, store = workspace.__wrapped__(tmp_path)
-    monkeypatch.setattr(secrets, "registered_secrets", lambda *_: ("example-SPEC-private-value",))
+    monkeypatch.setattr(secrets, "redaction", lambda *_: (("example-SPEC-private-value",), []))
     with store.connect() as s:
         reqs = json.loads(
             s.execute("SELECT payload FROM specs WHERE project_id='STUDIO-001'").fetchone()[0]

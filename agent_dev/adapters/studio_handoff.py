@@ -9,8 +9,14 @@ from pathlib import Path
 from typing import NoReturn
 
 from agent_dev.adapters.state.sqlite.store import WorkflowRepository, identifier, validate_dag
+from agent_dev.adapters.studio_store import comment_rows
+from agent_dev.adapters.wording_changes import WORDING_RULE
 from agent_dev.domain.content import canonical, digest, redact
+from agent_dev.domain.design_reference import DESIGNS_RULE
 from agent_dev.domain.errors import DomainError, ErrorCode
+from agent_dev.domain.handoff_readiness import conditions as readiness_conditions
+from agent_dev.domain.handoff_readiness import first_failure
+from agent_dev.domain.studio import NOTES_RULE, notes_json, reference_notes
 
 
 def fail(message, code=ErrorCode.INVALID_INPUT) -> NoReturn:
@@ -24,6 +30,52 @@ def studio_root_for(canonical_db):
 
     folder = Path(canonical_db.path).resolve().parent
     return folder if workspace_locations(folder).layout == EXTERNAL else folder.parent
+
+
+def cache_root_for(canonical_db):
+    """The cache folder of the workspace that owns ``canonical_db`` (approved designs)."""
+    from agent_dev.adapters.workspace_locator import workspace_locations
+
+    return workspace_locations(studio_root_for(canonical_db)).cache_root
+
+
+def handed_off(workspace_root, studio_id):
+    """Whether the dev workspace already imported a handoff of this Studio project."""
+    return handoff_target(workspace_root, studio_id) is not None
+
+
+def handoff_target(workspace_root, studio_id):
+    """``(project_id, import_id)`` of the latest import of this Studio project, or None."""
+    targets = handoff_targets(workspace_root, studio_id)
+    return targets[0] if targets else None
+
+
+def handoff_targets(workspace_root, studio_id):
+    """Every dev project that imported this Studio project, with its latest import, newest first.
+
+    Read-only. No canonical DB or no import table means nothing was handed off. After a
+    wording edit the Studio page links to the requirement change of each of them.
+    """
+    from agent_dev.adapters.workspace_locator import workspace_locations
+
+    path = workspace_locations(Path(workspace_root)).state_db
+    if not path.is_file():
+        return []
+    with contextlib.closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=10)) as conn:
+        if not conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='handoff_imports'"
+        ).fetchone():
+            return []
+        targets, seen = [], set()
+        for project_id, import_id in conn.execute(
+            "SELECT project_id,id FROM handoff_imports WHERE source_studio_id=? "
+            "ORDER BY created_at DESC,rowid DESC",
+            (studio_id,),
+        ):
+            if project_id not in seen:
+                seen.add(project_id)
+                targets.append((project_id, import_id))
+        return targets
 
 
 def _studio_db_path(workspace_root):
@@ -69,9 +121,6 @@ def _read_bundle(conn, studio_id):
     project = dict(row)
     latest_spec = conn.execute("SELECT MAX(revision) FROM specs WHERE project_id=?", (studio_id,)).fetchone()[0]
     latest_mock = conn.execute("SELECT MAX(revision) FROM mocks WHERE project_id=?", (studio_id,)).fetchone()[0]
-    if project["spec_revision"] != latest_spec or project["mock_revision"] != latest_mock:
-        fail("최신 명세서·목업 revision과 프로젝트 포인터가 일치해야 합니다.", ErrorCode.STALE_VERSION)
-
     spec = conn.execute(
         "SELECT * FROM specs WHERE project_id=? AND revision=?",
         (studio_id, project["spec_revision"]),
@@ -80,54 +129,32 @@ def _read_bundle(conn, studio_id):
         "SELECT * FROM mocks WHERE project_id=? AND revision=?",
         (studio_id, project["mock_revision"]),
     ).fetchone()
-    if not spec or not spec["approved"] or not mock:
-        fail("현재 명세서·목업 확정이 필요합니다.", ErrorCode.APPROVAL_REQUIRED)
-    spec, mock = dict(spec), dict(mock)
-    spec_payload, mock_payload = json.loads(spec["payload"]), json.loads(mock["payload"])
-    if (
-        digest(spec_payload) != spec["digest"]
-        or digest(mock_payload) != mock["digest"]
-        or mock["spec_revision"] != spec["revision"]
-    ):
-        fail("Studio 원본 버전·해시가 일치하지 않습니다.", ErrorCode.STALE_VERSION)
-    screens = mock_payload.get("screens", [])
-    screen_ids = {s["id"] for s in screens}
-    if (
-        not screen_ids
-        or len(screen_ids) != len(screens)
-        or screen_ids != {s["id"] for s in spec_payload.get("screens", [])}
-    ):
-        fail("현재 명세서와 목업의 화면 범위가 일치해야 합니다.")
+    spec, mock = (dict(spec) if spec else None), (dict(mock) if mock else None)
     approvals = [
         dict(a)
         for a in conn.execute(
             "SELECT * FROM approvals WHERE project_id=? AND mock_revision=? ORDER BY screen_id",
-            (studio_id, mock["revision"]),
+            (studio_id, project["mock_revision"]),
         )
-    ]
-    if {a["screen_id"] for a in approvals} != screen_ids or any(
-        a["digest"]
-        != digest({"mock": mock["digest"], "spec": spec["digest"], "screen": a["screen_id"]})
-        for a in approvals
-    ):
-        fail("모든 현재 화면 확정이 필요합니다.", ErrorCode.APPROVAL_REQUIRED)
-    if conn.execute(
-        "SELECT 1 FROM comments WHERE project_id=? AND mock_revision=? AND state='open'",
-        (studio_id, mock["revision"]),
-    ).fetchone():
-        fail("고아 의견을 포함한 미해결 의견을 모두 처리해주세요.", ErrorCode.APPROVAL_REQUIRED)
-    if conn.execute(
+    ] if mock else []
+    comments = comment_rows(conn, studio_id, mock["revision"]) if mock else []
+    running = bool(conn.execute(
         "SELECT 1 FROM jobs WHERE project_id=? AND state IN ('queued','running')", (studio_id,)
-    ).fetchone():
-        fail("AI 생성 완료 후 인계해주세요.", ErrorCode.STALE_VERSION)
+    ).fetchone())
+    # T-24 K15: the same source conditions as the final ZIP and the Studio screen (domain rule).
+    failed = first_failure(readiness_conditions(
+        project=project, latest_spec=latest_spec, latest_mock=latest_mock, spec=spec, mock=mock,
+        approvals=approvals, comments=comments, running=running, registration=True,
+    ))  # fmt: skip
+    if failed:
+        fail(failed["message"], ErrorCode(failed["code"]))
+    assert spec is not None and mock is not None
+    spec_payload, mock_payload = json.loads(spec["payload"]), json.loads(mock["payload"])
+    screens = mock_payload.get("screens", [])
+    # Open notes are handed over as reference (T-17); fixed once every screen is approved.
+    notes = reference_notes(comments)
     requirements = spec_payload.get("requirements", [])
-    if not requirements or len({r["id"] for r in requirements}) != len(requirements):
-        fail("고유한 요구사항 ID가 필요합니다.")
     for req in requirements:
-        if not isinstance(req.get("acceptance", []), list) or any(
-            not isinstance(a, str) or not a.strip() for a in req.get("acceptance", [])
-        ):
-            fail("수용 기준은 비어 있지 않은 문자열 배열이어야 합니다.")
         req["criteria_ids"] = [
             f"{req['id']}:AC-{i + 1:02d}" for i in range(len(req.get("acceptance", [])))
         ]
@@ -141,6 +168,8 @@ def _read_bundle(conn, studio_id):
         "mock_digest": mock["digest"],
         "spec_source": spec["source"],
         "approvals": approvals,
+        # Only when there are notes, so a handoff without notes keeps today's digest.
+        **({"notes": notes} if notes else {}),
     }
     return {
         "project": project,
@@ -245,7 +274,8 @@ def workstreams(bundle, requirement_ids, path):
     return streams, ["db"] if "postgres" in markers else []
 
 
-def _suggest_id(conn, table, base):
+def suggest_id(conn, table, base):
+    """``base``, or ``base-2``, ``base-3``… whichever id is free in ``table``."""
     candidate, suffix = base, 2
     while conn.execute("SELECT 1 FROM " + table + " WHERE id=?", (candidate,)).fetchone():
         candidate = f"{base}-{suffix}"
@@ -266,7 +296,15 @@ def normalized_requirement(req, secrets=()):
     return safe
 
 
-def _prepare(conn, bundle, params, *, required_requirement_ids=None, enforce_existing_intent=True):
+def _prepare(
+    conn,
+    bundle,
+    params,
+    *,
+    required_requirement_ids=None,
+    enforce_existing_intent=True,
+    cache_root=None,
+):
     project_id = params.get("project_id")
     project = conn.execute("SELECT * FROM projects WHERE id=?", (project_id,)).fetchone()
     if project is None:
@@ -307,19 +345,19 @@ def _prepare(conn, bundle, params, *, required_requirement_ids=None, enforce_exi
         or (
             existing["design_id"]
             if existing
-            else _suggest_id(conn, "design_documents", "D-" + base)
+            else suggest_id(conn, "design_documents", "D-" + base)
         )
     )
     plan_id = _id(
         params.get("plan_id")
-        or (existing["plan_id"] if existing else _suggest_id(conn, "task_plans", "PLAN-" + base))
+        or (existing["plan_id"] if existing else suggest_id(conn, "task_plans", "PLAN-" + base))
     )
     req_ids = {r["id"] for r in bundle["requirements"]}
     tasks = params.get("tasks")
     if tasks is None:
         tasks = [
             {
-                "id": _suggest_id(conn, "tasks", f"T-{base}-{i + 1:02d}"),
+                "id": suggest_id(conn, "tasks", f"T-{base}-{i + 1:02d}"),
                 "title": title,
                 "module_id": module,
                 "requirement_ids": ids,
@@ -458,6 +496,24 @@ def _prepare(conn, bundle, params, *, required_requirement_ids=None, enforce_exi
         "profile_digest": profile["digest"],
         "selection": selection,
     }
+    # T-28 3/4: approved designs of the target profile linked to these Studio screens. Only
+    # when there are some, so a handoff without them keeps today's preview digest.
+    designs = []
+    if cache_root is not None:
+        from agent_dev.adapters.design_links import evidence, linked_designs
+
+        designs = evidence(
+            linked_designs(
+                cache_root,
+                config,
+                bundle["project"]["id"],
+                bundle["spec_payload"].get("screens", []),
+                bundle["spec"]["revision"],
+                strict=True,
+            )["designs"]
+        )
+    if designs:
+        proof["designs"] = designs
     mappings = []
     for req in bundle["requirements"]:
         screen_ids = [
@@ -504,6 +560,7 @@ def _prepare(conn, bundle, params, *, required_requirement_ids=None, enforce_exi
         "mappings": mappings,
         "approval_required": ["design", "plan"],
         "runs_per_task": runs_per_task(config),
+        **({"designs": designs} if designs else {}),
     }
 
 
@@ -546,7 +603,7 @@ def preview(canonical_db, studio_root, params):
         review_gate(studio, bundle["project"]["id"])
     with contextlib.closing(canonical_db.connect()) as conn:
         conn.execute("BEGIN")
-        return _prepare(conn, bundle, params)
+        return _prepare(conn, bundle, params, cache_root=cache_root_for(canonical_db))
 
 
 def commit(canonical_db, studio_root, params):
@@ -568,7 +625,7 @@ def commit(canonical_db, studio_root, params):
             studio.execute("BEGIN IMMEDIATE")
             bundle = _read_bundle(studio, params.get("source_studio_id"))
             review_gate(studio, bundle["project"]["id"])
-            prepared = _prepare(conn, bundle, params)
+            prepared = _prepare(conn, bundle, params, cache_root=cache_root_for(canonical_db))
             if prepared["preview_digest"] != params["preview_digest"]:
                 fail("미리보기 이후 원본·대상·매핑이 변경되었습니다.", ErrorCode.STALE_VERSION)
             existing = conn.execute(
@@ -599,10 +656,11 @@ def commit(canonical_db, studio_root, params):
             studio.close()
 
 
-def _write_handoff(conn, db, bundle, prepared, key):
-    from agent_dev.adapters.secrets import registered_secrets
+def _write_handoff(conn, db, bundle, prepared, key, wording=None):
+    from agent_dev.adapters.secrets import strict_secrets
 
-    repo = WorkflowRepository(db, secrets=tuple(registered_secrets(db.path.parent)))
+    # D-20: the handoff document is written into the dev workspace masked with the full list.
+    repo = WorkflowRepository(db, secrets=tuple(strict_secrets(db.path.parent)))
     selection = prepared["selection"]
     project_id, design_id, plan_id = (
         selection["project_id"],
@@ -617,7 +675,33 @@ def _write_handoff(conn, db, bundle, prepared, key):
         + bundle["project"]["brief"]
         + "\n## Acceptance\n"
         + canonical(bundle["spec_payload"])
-        + "\n## Constraints\nExplicit design and plan approval required. Registered module paths and verification gates only.\n### Studio mock snapshot\n"
+        + "\n## Constraints\nExplicit design and plan approval required. Registered module paths and verification gates only.\n"
+        + (
+            # Registered secrets are masked before the notes are encoded (encoding would hide them).
+            "### Studio reference notes\n" + NOTES_RULE + "\n" + notes_json(redact(bundle["source"]["notes"], repo.secrets)) + "\n"
+            if bundle["source"].get("notes")
+            else ""
+        )
+        + (
+            # T-22 2/2: a wording change tells the follow-up tasks exactly which texts changed.
+            "### Wording change (Studio)\n" + WORDING_RULE + "\n"
+            + canonical({"pairs": wording["pairs"], "fields": wording["fields"], "field_count": wording["field_count"]})
+            + "\n"
+            if wording
+            else ""
+        )
+        + (
+            # T-28 3/4: fixed fields only (ids, digests, provider, screen ids); no free text.
+            "### Approved screen designs\n" + DESIGNS_RULE + "\n" + canonical(prepared["designs"]) + "\n"
+            if prepared.get("designs")
+            else ""
+        )
+        + "### Studio mock snapshot\n"
+        + (
+            "The mock's `style` is the project's design direction used for review previews, not extra scope.\n"
+            if bundle["mock_payload"].get("style")
+            else ""
+        )
         + canonical(bundle["mock_payload"])
     )
     content = redact(content, repo.secrets)
@@ -653,6 +737,8 @@ def _write_handoff(conn, db, bundle, prepared, key):
             "pending_tasks": pending,
             "profile_version": selection["profile_version"],
             "preview_digest": prepared["preview_digest"],
+            # T-28 3/4: which approved designs this handoff carried (target profile).
+            **({"approved_designs": prepared["designs"]} if prepared.get("designs") else {}),
         },
     )
     conn.execute(

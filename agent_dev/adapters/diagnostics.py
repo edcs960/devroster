@@ -9,7 +9,7 @@ import sys
 import time
 from pathlib import Path
 
-from agent_dev.adapters.secrets import registered_secrets
+from agent_dev.adapters.secrets import registered_secrets, unreadable_values
 from agent_dev.adapters.state.sqlite.database import SCHEMA_VERSION, Database
 from agent_dev.adapters.windows_launch import windows_command
 from agent_dev.adapters.workspace import configuration_root, metadata
@@ -55,7 +55,7 @@ def codex_model_check(config):
 
 
 def diagnose(root: Path, *, check_auth=False, fix_permissions=False, protect_credentials=False):
-    from agent_dev.adapters.workflow_runtime import project_root
+    from agent_dev.adapters.workspace_locator import project_root
 
     root = configuration_root(root)
     workspace = project_root(root)
@@ -163,6 +163,13 @@ def diagnose(root: Path, *, check_auth=False, fix_permissions=False, protect_cre
             )
             stale = db.rows(
                 "SELECT p.id FROM phase_attempts p LEFT JOIN leases l ON l.resource=p.lease_resource WHERE p.state='running' AND (l.resource IS NULL OR l.token<>p.lease_token OR l.expires_at<=?)",
+                (time.time(),),
+            )
+            # A task left running with no live task lease stopped before (or between) attempts
+            # (T-54): running it again settles it. A dead command row alone is not a warning.
+            stale += db.rows(
+                "SELECT t.id FROM tasks t LEFT JOIN leases l ON l.resource='task:'||t.id WHERE t.state='running' AND (l.resource IS NULL OR l.expires_at<=?) "
+                "AND NOT EXISTS (SELECT 1 FROM phase_attempts p WHERE p.task_id=t.id AND p.state='running')",
                 (time.time(),),
             )
             add(
@@ -323,6 +330,9 @@ def diagnose(root: Path, *, check_auth=False, fix_permissions=False, protect_cre
             "실행 전에 설정 화면에서 빠진 환경변수 값을 다시 입력해주세요.",
         )
     runners = profile.get("runners", [])
+    from agent_dev.adapters.global_ai import selected_tools
+
+    shared_ai = selected_tools(profile) is not None
     for runner in runners:
         provider = runner.get("provider", "")
         if provider in API_PROVIDERS:
@@ -358,6 +368,19 @@ def diagnose(root: Path, *, check_auth=False, fix_permissions=False, protect_cre
                 model_message,
                 "CLI에서 사용할 수 있는 모델을 확인해 설정에서 모델을 고른 뒤 저장하고, 새 작업부터 적용해주세요.",
             )
+        if provider == "claude_cli" and check_auth and available and command:
+            # The --settings deny rules work on every version; blocking reads and writes outside
+            # the work folder needs Claude Code 2.1.257 / 2.1.314 or later (T-30).
+            version = claude_version(command[0])
+            if version is not None and version < (2, 1, 314):
+                add(
+                    f"runner_version:{runner.get('id', provider)}",
+                    "warn",
+                    "이 Claude Code 버전은 작업 폴더 밖 "
+                    + ("읽기·쓰기" if version < (2, 1, 257) else "쓰기")
+                    + " 차단 설정을 지원하지 않습니다. 비밀 파일 차단 규칙은 적용됩니다.",
+                    "Claude Code를 2.1.314 이상으로 업데이트해주세요.",
+                )
         state, message = (
             "warn",
             "로그인 상태를 확인하지 않았습니다. 프로필의 로그인 표시는 신고값입니다.",
@@ -386,14 +409,20 @@ def diagnose(root: Path, *, check_auth=False, fix_permissions=False, protect_cre
                 )
             except (OSError, ValueError, subprocess.TimeoutExpired):
                 state, message = "fail", "로그인 확인에 실패했거나 시간이 초과되었습니다."
-        add(
-            f"auth:{runner.get('id', provider)}",
-            state,
-            message,
-            "DevRoster 전용 로그인을 진행한 뒤 상태를 다시 확인해주세요.",
-        )
+        fix = "DevRoster 전용 로그인을 진행한 뒤 상태를 다시 확인해주세요."
+        ready = state != "fail"
+        if provider == "gemini_cli" and enabled:
+            # Judged from local files whether or not check_auth (no process), in the environment
+            # the run would get (with the shared key when the project uses the shared tools).
+            from agent_dev.adapters.gemini_login import login_state, probe_environment, status_of
+
+            login = login_state(probe_environment(api_environment, shared=shared_ai))
+            state, message, fix = status_of(login["kind"]), login["label"] + ". " + login["cause"], login["action"]
+            ready = login["ready"]
+        add(f"auth:{runner.get('id', provider)}", state, message, fix)
         # A failed login is already reported above; one item per problem (first-use review).
-        if runner.get("authenticated") is not True and state != "fail":
+        # Gemini: only when it is ready but the saved profile does not say so yet.
+        if runner.get("authenticated") is not True and state != "fail" and ready:
             add(
                 f"runner_policy:{runner.get('id', provider)}",
                 "warn",
@@ -487,6 +516,46 @@ def diagnose(root: Path, *, check_auth=False, fix_permissions=False, protect_cre
     except (OSError, ValueError, DomainError):
         add("credential_storage", "warn", "공통 인증 값의 보관 위치를 확인하지 못했습니다.")
     try:
+        # The same for this project's environment values and OAuth tokens.
+        from agent_dev.adapters import environment, os_vault
+        from agent_dev.adapters.integration_oauth import IntegrationOAuth
+
+        oauth = IntegrationOAuth(root)
+        moved = {"moved": 0, "left": 0}
+        if protect_credentials:
+            for report in (environment.protect_existing(root), oauth.protect_existing()):
+                moved["moved"] += report["moved"]
+        env, tokens = environment.storage_report(root), oauth.storage_report()
+        counts = {key: env[key] + tokens[key] for key in ("file", "protected", "unreadable")}
+        if counts["unreadable"]:
+            add(
+                "project_credential_storage",
+                "warn",
+                f"OS 보안 저장소에서 읽지 못한 이 프로젝트의 환경변수·OAuth 토큰이 {counts['unreadable']}개 있습니다.",
+                "키체인 잠금을 확인해주세요. 다른 컴퓨터·계정에서 옮겨온 설정이면 프로젝트 설정에서 값을 다시 입력하고, OAuth 연결은 다시 인증해주세요.",
+            )
+        elif counts["file"] and os_vault.vault() is not None:
+            add(
+                "project_credential_storage",
+                "warn",
+                f"파일에 그대로 적혀 있는 이 프로젝트의 환경변수·OAuth 토큰이 {counts['file']}개 있습니다."
+                + (" OS 보안 저장소로 옮기지 못했습니다." if protect_credentials else ""),
+                "값이 아주 길면 옮길 수 없습니다. 그 밖에는 키체인 잠금을 확인한 뒤 다시 실행해주세요."
+                if protect_credentials
+                else "devroster doctor --protect-credentials로 OS 보안 저장소로 옮겨주세요.",
+            )
+        else:
+            add(
+                "project_credential_storage",
+                "pass",
+                f"이 프로젝트의 환경변수·OAuth 토큰 {moved['moved']}개를 OS 보안 저장소로 옮겼습니다."
+                if moved["moved"]
+                else f"이 프로젝트의 환경변수·OAuth 토큰 {counts['protected']}개를 OS 보안 저장소에, "
+                f"{counts['file']}개를 파일에 보관하고 있습니다.",
+            )
+    except (OSError, ValueError, DomainError):
+        add("project_credential_storage", "warn", "이 프로젝트의 환경변수·OAuth 토큰 보관 위치를 확인하지 못했습니다.")
+    try:
         free = shutil.disk_usage(workspace if workspace.exists() else workspace.parent).free
         add(
             "disk",
@@ -496,6 +565,49 @@ def diagnose(root: Path, *, check_auth=False, fix_permissions=False, protect_cre
         )
     except OSError:
         add("disk", "warn", "디스크 사용량을 확인하지 못했습니다.")
+    try:
+        from agent_dev.adapters.environment import short_secret_keys, unclassified_keys
+
+        plain = unclassified_keys(root)
+        if plain:
+            # T-27: until classified, values whose name does not look secret are masked on screens
+            # and in records but not in what is sent to AI tools, commits and PRs.
+            add(
+                "environment_classification",
+                "warn",
+                "환경변수가 아직 비밀값/일반 설정으로 분류되지 않았습니다. 이름만으로 비밀값인지 알 수 없는 값은 "
+                "화면·기록에서는 가려지지만 AI·커밋·PR로 보낼 때는 가려지지 않습니다: " + ", ".join(plain[:10]),
+                "설정 화면의 환경변수 단계에서 비밀값/일반 설정을 표시하고 '이 표시대로 분류 확정' 뒤 저장해주세요.",
+            )
+        short = short_secret_keys(root)
+        if short:
+            add(
+                "short_secrets",
+                "warn",
+                "6자보다 짧은 비밀값은 프롬프트·커밋 문구의 같은 글자까지 가릴 수 있습니다: " + ", ".join(short[:10]),
+                "일반 설정이라면 설정 화면에서 일반 설정으로 표시하고, 비밀값이라면 더 긴 값으로 바꿔주세요.",
+            )
+    except (DomainError, OSError, ValueError):
+        pass
+    missing = unreadable_values(root)
+    if missing:
+        # D-20: such a value is missing from the mask list, so outbound work waits for it.
+        add(
+            "secret_masking",
+            "warn",
+            "비밀값 가리기 목록이 완전하지 않습니다(OS 보안 저장소에서 읽지 못함): " + ", ".join(missing[:10])
+            + ". AI 실행·Studio 생성·드리프트 검사·게시·백업·슬랙 전송은 다시 입력할 때까지 거부됩니다.",
+            "키체인 잠금을 확인하거나, AI·환경 설정(공유 인증은 공통 설정)에서 값을 다시 입력해주세요.",
+        )
+    trusted_projects = codex_trusted_projects()
+    if trusted_projects:
+        add(
+            "codex_project_trust",
+            "warn",
+            f"앱 전용 Codex 설정에 신뢰한 프로젝트가 {trusted_projects}개 있습니다. 그 프로젝트의 저장소 "
+            ".codex/config.toml이 Codex 실행에 적용될 수 있습니다.",
+            "직접 신뢰한 것이 아니면 앱 전용 Codex 홈의 config.toml에서 [projects.…] 항목을 지워주세요.",
+        )
     failed = sum(check["status"] == "fail" for check in checks)
     return redact(
         {
@@ -511,3 +623,35 @@ def diagnose(root: Path, *, check_auth=False, fix_permissions=False, protect_cre
         },
         registered_secrets(root),
     )
+
+
+def claude_version(command: str) -> tuple[int, int, int] | None:
+    """``claude --version`` as numbers (cached per executable like the other help checks)."""
+    import re
+
+    from agent_dev.core.cli_home import isolated_environment
+    from agent_dev.runners.common import cli_help
+
+    try:
+        result = cli_help(command, ["--version"], env=isolated_environment(), timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    found = re.search(r"(\d+)\.(\d+)\.(\d+)", result.stdout)
+    return tuple(int(part) for part in found.groups()) if result.returncode == 0 and found else None  # type: ignore[return-value]
+
+
+def codex_trusted_projects() -> int:
+    """Projects the app-private Codex settings trust (T-58): Codex applies a repository's own
+    .codex/config.toml only for those. DevRoster never writes such an entry; read only."""
+    import tomllib
+
+    from agent_dev.core.cli_home import cli_homes
+    from agent_dev.core.io import UnsafeFile, read_regular_file
+
+    try:
+        data = tomllib.loads(read_regular_file(cli_homes()["CODEX_HOME"] / "config.toml", 1_000_000).decode("utf-8"))
+    except (OSError, UnsafeFile, UnicodeDecodeError, ValueError):
+        return 0
+    projects = data.get("projects")
+    rows = projects.values() if isinstance(projects, dict) else ()
+    return sum(1 for row in rows if isinstance(row, dict) and row.get("trust_level") == "trusted")

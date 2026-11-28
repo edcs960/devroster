@@ -7,7 +7,7 @@ import time
 
 import pytest
 
-from agent_dev.adapters import bounded_process
+from agent_dev.adapters import bounded_process, process_group
 
 pytestmark = pytest.mark.skipif(sys.platform != "darwin", reason="libc waitid fallback is macOS-only")
 
@@ -16,27 +16,27 @@ pytestmark = pytest.mark.skipif(sys.platform != "darwin", reason="libc waitid fa
 def libc_only(monkeypatch):
     """Simulate Python 3.11/3.12 on macOS even when the interpreter has os.waitid."""
     monkeypatch.delattr(os, "waitid", raising=False)
-    function = bounded_process._libc_waitid()
+    function = process_group._libc_waitid()
     assert function is not None
-    monkeypatch.setattr(bounded_process, "_LIBC_WAITID", function)
+    monkeypatch.setattr(process_group, "_LIBC_WAITID", function)
     return function
 
 
 def test_exited_pid_observes_exit_without_reaping(libc_only):
     process = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(0.3)"])
     try:
-        assert bounded_process._exited_pid(process.pid) == 0
+        assert process_group._exited_pid(process.pid) == 0
         deadline = time.monotonic() + 10
-        while bounded_process._exited_pid(process.pid) == 0:
+        while process_group._exited_pid(process.pid) == 0:
             assert time.monotonic() < deadline
             time.sleep(0.02)
         # Still a zombie: the PID cannot be reused until we reap it.
-        assert bounded_process._exited_pid(process.pid) == process.pid
+        assert process_group._exited_pid(process.pid) == process.pid
         assert process.returncode is None
     finally:
         process.wait()
     with pytest.raises(ChildProcessError):
-        bounded_process._exited_pid(process.pid)
+        process_group._exited_pid(process.pid)
 
 
 def test_run_bounded_works_with_libc_fallback(libc_only, tmp_path):

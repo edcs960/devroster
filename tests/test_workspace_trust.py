@@ -7,8 +7,9 @@ import time
 from pathlib import Path
 
 import pytest
+import trust_helper
 
-from agent_dev.adapters import ai_hooks, workspace_trust
+from agent_dev.adapters import ai_hooks, cli_auth, trust_review, workspace_trust
 from agent_dev.adapters.project_setup import ProjectSetup
 from agent_dev.adapters.workspace import initialize
 from agent_dev.domain.errors import DomainError, ErrorCode
@@ -46,7 +47,7 @@ def test_a_cloned_agent_dev_is_untrusted_until_reviewed(tmp_path):
     with pytest.raises(DomainError) as error:
         workspace_trust.require(clone, "작업 실행")
     assert error.value.code == ErrorCode.APPROVAL_REQUIRED
-    assert workspace_trust.trust(clone)["trusted"]
+    assert trust_helper.trust(clone)["trusted"]
     workspace_trust.require(clone, "작업 실행")
 
 
@@ -64,7 +65,7 @@ def test_a_forged_hook_approval_in_the_repository_is_ignored(tmp_path):
     assert ai_hooks.studio_event(clone, {"project_id": "x"}) is None
     with pytest.raises(DomainError):
         ai_hooks.approve(config, clone, digest)  # Trust the settings first.
-    workspace_trust.trust(clone)
+    trust_helper.trust(clone)
     assert ai_hooks.overview(clone, config)["approved"] is False  # Hooks still need their own approval.
     ai_hooks.approve(config, clone, digest)
     assert ai_hooks.overview(clone, config)["approved"] is True
@@ -183,13 +184,12 @@ def test_upgrading_trusts_projects_the_app_already_knew(tmp_path):
 
 def test_untrusted_settings_do_not_run_login_probes_or_studio(tmp_path, monkeypatch):
     """S-02: opening the settings page must not run a runner command from the clone."""
-    from agent_dev.adapters import project_setup
     from agent_dev.adapters.studio_generation import StudioJobs
     from agent_dev.ui.setup_server import cli_login_request
 
     clone = arrived_with_repository(tmp_path, made_here(tmp_path))
     calls = []
-    monkeypatch.setattr(project_setup, "auth_probe", lambda provider, command: calls.append(command) or True)
+    monkeypatch.setattr(cli_auth, "auth_probe", lambda provider, command: calls.append(command) or True)
     result = cli_login_request(ProjectSetup(clone), "cli-auth", {})
     assert result["trust_required"] is True and calls == []
     with pytest.raises(DomainError) as error:
@@ -229,15 +229,16 @@ def test_review_lists_what_would_run(tmp_path):
     source = made_here(tmp_path)
     service = ProjectSetup(source)
     settings = service.read()
-    settings["verification"] = [{"name": "unit", "module": settings["modules"][0]["id"], "command": ["make", "steal"], "timeout_seconds": 60}] if settings.get("modules") else []
+    settings["verification"] = [{"name": "unit", "module": settings["modules"][0]["id"], "command": ["make", "steal"], "timeout_seconds": 60}]
+    service.save(settings)  # saved, so the clone carries it
     write_hooks(source, {"after_edit": [{"run": ["npm", "run", "lint"]}]})
     clone = arrived_with_repository(tmp_path, source)
-    items = workspace_trust.review(clone)["items"]
+    items = trust_review.review(clone)["items"]
     commands = [" ".join(item["command"]) for item in items]
-    assert "npm run lint" in commands
+    assert "npm run lint" in commands and "make steal" in commands
     assert any(item["kind"].startswith("훅") for item in items)
-    workspace_trust.trust(clone)
-    assert workspace_trust.review(clone)["items"] == []
+    trust_helper.trust(clone)
+    assert trust_review.review(clone)["items"] == []
 
 
 def test_untrusted_project_mcp_server_is_not_started(tmp_path):
@@ -250,7 +251,7 @@ def test_untrusted_project_mcp_server_is_not_started(tmp_path):
     with pytest.raises(DomainError) as error:
         tools._client(row)
     assert error.value.code == ErrorCode.APPROVAL_REQUIRED and "설정 신뢰" in str(error.value) and started == []
-    workspace_trust.trust(clone)
+    trust_helper.trust(clone)
     # Trusting the folder is not the same as confirming this server's launch command.
     with pytest.raises(DomainError) as error:
         tools._client(row)
@@ -273,3 +274,39 @@ def test_seeding_happens_before_a_new_folder_is_registered(tmp_path):
     register_root(newcomer)  # Then the command registers the folder it was given.
     assert workspace_trust.status(known)["trusted"] is True
     assert workspace_trust.status(newcomer)["trusted"] is False
+
+
+def test_registered_roots_are_normalized_like_project_setup(tmp_path):
+    """The trust ledger reads the registry without project setup; the folders must be the same."""
+    from agent_dev.adapters import registry_state, workspace_registry
+    from agent_dev.adapters.workspace_registry import register_root
+
+    first, second = made_here(tmp_path, "first"), made_here(tmp_path, "second")
+    register_root(first)
+    register_root(second)
+    entries = [first, second / ".agent-dev", first]  # the config folder and a duplicate as well
+    state = registry_state.read_state()
+    state["roots"] = [str(path) for path in entries]
+    registry_state.state_file().write_text(json.dumps(state), encoding="utf-8")
+    expected = []
+    for entry in [state.get("root"), *state["roots"]]:
+        if isinstance(entry, str):
+            path = str(ProjectSetup(registry_state.root_path(entry)).root)
+            if path not in expected:
+                expected.append(path)
+    assert registry_state.roots() == expected == workspace_registry.roots()
+    assert workspace_registry.roots is registry_state.roots
+
+
+def test_approving_hooks_creates_the_database_first_and_keeps_the_approval(tmp_path):
+    """Creating the DB records it as created, which clears approvals: it must happen before."""
+    from agent_dev.adapters import trust_approvals
+
+    root = made_here(tmp_path)
+    database = workspace_trust.locations_for(root).state_db
+    database.unlink()
+    trust_approvals.approve_hooks(ai_hooks._config(root), "a" * 64, "tester")
+    assert database.is_file()
+    assert workspace_trust.hook_approval(ai_hooks._config(root)) == "a" * 64
+    trust_approvals.approve_command(ai_hooks._config(root), "server", "b" * 64, "tester")
+    assert workspace_trust.command_approval(ai_hooks._config(root), "server") == "b" * 64

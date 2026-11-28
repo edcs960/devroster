@@ -4,7 +4,8 @@ GitHub Actions does not run for this repository, so pull requests are checked
 locally. The lint and typing scopes are read from the workflow file itself, so the two
 cannot drift apart. Steps, in workflow order:
 
-    ruff (CI scope) -> pyright --pythonplatform Linux -> pytest -> wheel build -> scripts/smoke_wheel.py
+    ruff (CI scope) -> pyright --pythonplatform Linux -> pytest under coverage -> coverage floors
+    -> wheel build -> scripts/smoke_wheel.py
 
 Usage:
     python scripts/ci_local.py                      # use the current interpreter
@@ -47,6 +48,20 @@ def scope(commands, tool):
         if words and words[0] == tool:
             return words[2:] if tool == "ruff" else words[1:]
     raise SystemExit(f"{tool} step not found in {WORKFLOW}")
+
+
+def test_commands(python):
+    """The tests step: the suite in parallel workers under coverage, then the coverage floors.
+
+    pytest-xdist runs the suite on every core (`-n auto`; PYTEST_XDIST_AUTO_NUM_WORKERS lowers it)
+    and pytest-cov measures each worker and combines the data into one .coverage (T-91).
+    Kept equal to the quality job's test lines (tests/test_coverage_floor.py compares them),
+    apart from the interpreter path and the JUnit report the workflow uploads.
+    """
+    return [
+        [str(python), "-m", "pytest", "-q", "-n", "auto", "--dist", "loadgroup", "--cov", "--cov-report="],
+        [str(python), "scripts/coverage_floor.py"],
+    ]
 
 
 def environment_python(requested, workdir):
@@ -98,7 +113,7 @@ def main(argv=None):
             "typing": [
                 tool(python, "pyright") + ["--pythonplatform", "Linux", *scope(commands, "pyright")]
             ],
-            "tests": [[str(python), "-m", "pytest", "-q"]],
+            "tests": test_commands(python),
             "wheel": [[str(python), "-m", "build", "--wheel", "--outdir", str(dist)]],
         }
         for step in STEPS:

@@ -19,6 +19,8 @@ class IntegrationWeb(LocalWeb):
                 "connections": self._connections(),
                 "project": self.service.project,
             }
+        if action == "shared":
+            return self._shared()
         if action == "launch":
             return self.service.launch(query["id"])
         if action == "catalog":
@@ -41,12 +43,75 @@ class IntegrationWeb(LocalWeb):
         for row in rows:
             if row.get("transport") == "stdio" and row.get("command"):
                 row["launch_approved"] = self.service.launch(row)["approved"]
+            if row.get("shared"):
+                # A shared binding can be blocked now (disabled or missing) whatever the last
+                # check said; the page shows this before the stored check state (T-24 U10).
+                row["shared_state"] = self.service.shared_state(row)
         return rows
+
+    def _shared(self):
+        """What the "use a shared connection" dialog needs: shared definitions (visible keys
+        only), this project's credential names (no values) and the project's own rows."""
+        from agent_dev.adapters.credential_store import CredentialStore
+        from agent_dev.adapters.environment import load_entries, unreadable_keys
+        from agent_dev.adapters.shared_integrations import SharedIntegrations
+
+        connections = SharedIntegrations(self.root).versions()
+        for entry in connections:
+            for version in entry["versions"]:
+                name = version.get("credential_ref", "")
+                try:
+                    saved = bool(name) and CredentialStore.shared_key_saved(entry["connection_id"], name)
+                except DomainError:
+                    saved = False
+                version["credential_saved"] = saved
+        config = self.service.store.config
+        entries = load_entries(config)
+        names = set(entries["values"]) | set(entries["vault"])
+        if entries["settings"] is not None:  # never classified: every name stays a candidate
+            names -= set(entries["settings"])
+        try:
+            unreadable = set(unreadable_keys(config))
+        except DomainError:
+            unreadable = set(entries["vault"])
+        return {
+            "connections": connections,
+            "credential_keys": [
+                {"name": name, "readable": name not in unreadable} for name in sorted(names)
+            ],
+            "local": {
+                row["id"]: {
+                    "version": row["version"],
+                    "shared": (
+                        {"connection_id": row["shared"]["connection_id"], "version": row["shared"]["version"]}
+                        if row.get("shared")
+                        else None
+                    ),
+                }
+                for row in self.service.list()
+            },
+        }
 
     def post(self, action, payload):
         service = self.service
         if action == "approve-launch":
             return service.approve_launch(payload["id"], payload["digest"])
+        if action == "shared-bind":
+            # The same bind as /api/settings/connections/bind, for this server's own workspace
+            # only: the page never names a root.
+            from agent_dev.adapters.shared_integrations import SharedIntegrations
+            from agent_dev.adapters.workspace_locator import configuration_root, workspace_locations
+
+            return SharedIntegrations(self.root).bind(
+                workspace_locations(configuration_root(self.root)).workspace_id,
+                payload["local_id"],
+                payload["connection_id"],
+                payload["version"],
+                payload["scopes"],
+                payload["operations"],
+                payload["expected_version"],
+                credential_ref=payload.get("credential_ref", ""),
+            )
         if action == "configure":
             return service.configure(payload["config"], payload.get("expected_version", 0))
         if action == "check":

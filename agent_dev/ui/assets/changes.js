@@ -1,12 +1,15 @@
 /* Every request and submit is bound to the complete selected input generation. */
 (() => {
   'use strict';
+  // Success feedback (T-24 K27): a toast, or the result line when the shared UI is missing.
+  // `next` stays on the result line; without the shared UI the success sentence goes there too.
+  const toast = (message, next = '') => { const line = document.getElementById('changes-result'); if (globalThis.DevRosterUI) { line.textContent = next; globalThis.DevRosterUI.toast(message); } else line.textContent = next ? message + ' ' + next : message; };
 // Readable failure text: network/parse errors become a Korean hint, server messages pass through.
   const errText = error => globalThis.DevRosterUI ? globalThis.DevRosterUI.errorMessage(error) : (error?.message || String(error));
   const $ = id => document.getElementById(id);
   const stale = Symbol('superseded');
   let generation = 0, detailGeneration = 0, detailId = '', token = '', selectedProject = '';
-  let context = {}, preview = null, frozenPreviewInput = null;
+  let context = {}, preview = null, frozenPreviewInput = null, wordingDraft = null;
   const show = (id, visible) => { $(id).hidden = !visible; };
   const node = (tag, value, className) => {
     const el = document.createElement(tag);
@@ -61,19 +64,40 @@
   function source() { return (context.sources || []).find(s => s.id === $('form-source').value); }
   function oldImport() { return (context.imports || []).find(i => i.id === $('form-import').value); }
   const stateLabel = s => ({proposed:'제안됨', applied:'적용됨', rejected:'거부됨', unknown:'미확정', changed:'변경', removed:'삭제', excluded:'이유 있는 제외'})[s] || s;
-  function deltaTable(container, delta) {
+  // T-22 2/2: why a wording change re-proves a requirement whose own text may be the same.
+  const scopeLabel = reason => reason === 'requirement' ? '요구사항 문구 변경' : reason === 'screen' ? '화면 문구 변경으로 재검증' : String(reason || '').startsWith('unfinished:') ? `미완료 작업 ${reason.slice(11)}와 함께 재검증` : '';
+  function deltaTable(container, delta, scope = {}) {
     container.replaceChildren();
     for (const [id, state] of Object.entries(delta || {})) {
       const row = node('div', undefined, 'delta-row');
       row.append(node('strong', id), node('span', ({added:'추가',unchanged:'동일'})[state] || stateLabel(state), 'delta-badge ' + state));
+      if (scope[id]) row.append(node('small', scopeLabel(scope[id])));
       container.append(row);
     }
   }
+  function wordingSummary(container, summary) {
+    container.replaceChildren(node('h3', '문구 수정'));
+    const pairs = node('ul', undefined, 'wording-pairs');
+    for (const pair of summary.pairs || []) pairs.append(node('li', `‘${pair.old}’ → ‘${pair.new}’`));
+    container.append(pairs);
+    if (summary.affected) {
+      const list = node('ul', undefined, 'wording-affected');
+      for (const item of summary.affected) list.append(node('li', `${item.id}${item.title ? ' · ' + item.title : ''} · ${scopeLabel(item.reason)}`));
+      container.append(node('h4', '다시 증명할 요구사항'), list);
+    }
+    if (summary.fields?.length) {
+      const fields = node('details'), list = node('ul');
+      fields.append(node('summary', `바뀐 칸 ${summary.field_count}곳`));
+      for (const f of summary.fields) list.append(node('li', f.where === 'document' ? `문서 ${f.id}` : `${f.id} ${f.field}: ‘${f.before}’ → ‘${f.after}’`));
+      fields.append(list); container.append(fields);
+    }
+  }
+  function draftTasks(src) { return wordingDraft ? wordingDraft.handoff.tasks : src.handoff.tasks; }
   function selectedTasks() {
     const src = source();
     if (!src) return [];
     return [...$('form-task-mapping').children].filter(row => row.querySelector('[data-selected]').checked).map(row => {
-      const original = src.handoff.tasks.find(t => t.id === row.dataset.taskId);
+      const original = draftTasks(src).find(t => t.id === row.dataset.taskId);
       const checks = kind => [...row.querySelectorAll(`[data-${kind}]:checked`)].map(el => el.value);
       const mappings = [...row.querySelectorAll('[data-selector]')].filter(el => el.value).map(el => ({
         requirement_id: el.dataset.req, criteria_ids: [el.dataset.criterion], gate: el.dataset.gate, target: el.value,
@@ -113,11 +137,11 @@
     if (!src || !src.finalized || !imp) return;
     const old = Object.fromEntries((context.import_requirements || []).filter(r => r.import_id === imp.id).map(r => [r.requirement_id, r.content_digest]));
     const repos = Object.keys(profile().repositories || {});
-    for (const task of src.handoff.tasks) {
+    for (const task of draftTasks(src)) {
       const req = src.requirements.find(r => task.requirement_ids.includes(r.id));
       const row = node('fieldset', undefined, 'task-mapping'); row.dataset.taskId = task.id;
       const legend = node('legend'), check = document.createElement('input');
-      check.type = 'checkbox'; check.dataset.selected = ''; check.checked = old[req.id] !== src.digests[req.id];
+      check.type = 'checkbox'; check.dataset.selected = ''; check.checked = !!wordingDraft || old[req.id] !== src.digests[req.id];
       legend.append(check, node('span', `${req.id} · ${req.title}`)); row.append(legend);
       row.append(node('small', `작업 ${task.id} · ${old[req.id] === src.digests[req.id] ? '동일 요구사항' : old[req.id] ? '변경 요구사항' : '추가 요구사항'}`));
       const label = node('label', '모듈'), module = document.createElement('select'); module.dataset.module = '';
@@ -134,7 +158,7 @@
   }
   function chooseSource() {
     const src = source();
-    $('form-source-status').textContent = src ? src.finalized ? `현재 확정 revision · bundle ${src.bundle_digest.slice(0, 12)} · 전체 화면 승인 / 미해결 의견 0 / 활성 생성 작업 0` : src.error : 'Studio 원본을 선택하세요.';
+    $('form-source-status').textContent = src ? src.finalized ? `현재 확정 revision · bundle ${src.bundle_digest.slice(0, 12)} · 전체 화면 승인 / 미해결 수정 요청 0 / 활성 생성 작업 0` : src.error : 'Studio 원본을 선택하세요.';
     drawTasks(); $('form-impact-list').replaceChildren();
   }
   async function allBootstrap(projectId, g, d = detailGeneration) {
@@ -150,7 +174,7 @@
     return merged;
   }
   async function loadProject(projectId, initial = false) {
-    selectedProject = projectId; const g = invalidate(); ++detailGeneration; detailId = '';
+    selectedProject = projectId; const g = invalidate(); ++detailGeneration; detailId = ''; dropWordingDraft();
     show('changes-detail', false); $('change-detail-placeholder').hidden=false; show('changes-loading', true); show('changes-error', false); show('changes-retry', false);
     $('changes-result').textContent = ''; $('changes-result-links').replaceChildren();
     try {
@@ -190,12 +214,6 @@
       card.append(node('h3',change.reason),node('p',`${stateLabel(change.state)} · ${change.actor} · v${change.version}`));
       const actions = node('div',undefined,'change-card-actions');
       const detail = node('button','상세 보기'); detail.onclick = () => loadDetail(change.id,change.project_id); actions.append(detail);
-      if (change.state === 'proposed') {
-        const apply = node('button','변경 적용'); apply.onclick = () => mutateChange('apply',change);
-        const reject = node('button','거부'); reject.className = 'secondary'; reject.onclick = () => { loadDetail(change.id,change.project_id); $('reject-reason').focus(); };
-        const confirm = node('button','거부 확정'); confirm.className = 'secondary'; confirm.onclick = () => mutateChange('reject',change);
-        actions.append(apply,reject,confirm);
-      }
       card.append(actions); list.append(card);
     }
   }
@@ -204,7 +222,7 @@
     if (!valid(g)) return;
     context.changes = data.changes; renderList(data.changes);
   }
-  function renderImpacts(container, impacts, editable = false) {
+  function renderImpacts(container, impacts, editable = false, evidenceScope = null) {
     container.replaceChildren();
     if (!impacts.length) container.append(node('p','기록된 변경·삭제 영향 없음. 추가 요구사항은 새 후속 계획에서 검증합니다.'));
     for (const impact of impacts) {
@@ -217,6 +235,8 @@
       evidence.append(node('p','추론 후보는 실제 요구사항 검증 범위에 포함하지 않습니다.'));
       for (const candidate of impact.inferred_candidates || []) evidence.append(node('p',`추론: ${candidate.task_id} · ${candidate.reason}`));
       item.append(evidence);
+      // T-24 K9: from a change to that requirement's evidence.
+      if (evidenceScope?.import_id) { const link = node('a','요구사항 근거 보기'); link.href = '/traceability?' + new URLSearchParams({project_id:evidenceScope.project_id, import_id:evidenceScope.import_id, requirement_id:impact.requirement_id}); item.append(link); }
       if (editable) {
         const taskLabel = node('label','실제 영향 작업'), task = document.createElement('select'); task.dataset.impactTask = '';
         const authentic = context.tasks.filter(t => { const d = JSON.parse(t.definition_json); return d.requirement_ids?.includes(impact.requirement_id) && t.plan_id === oldImport().plan_id; });
@@ -234,16 +254,54 @@
       container.append(item);
     }
   }
+  function completionList(completion) {
+    const box = node('section', undefined, 'wording-completion');
+    box.append(node('h3', completion.done ? '문구 수정 반영 완료' : '문구 수정 반영 진행'));
+    const list = node('ul');
+    for (const item of completion.items) {
+      const li = node('li', undefined, item.done ? 'done' : 'todo');
+      li.append(node('span', item.done ? '완료' : '남음', 'delta-badge ' + (item.done ? 'unchanged' : 'changed')), node('span', item.label));
+      if (item.detail) li.append(node('small', item.detail));
+      list.append(li);
+    }
+    box.append(list);
+    return box;
+  }
+  async function loadWordingDraft(studioId = '') {
+    const g = invalidate();
+    try {
+      const query = {project_id:selectedProject};
+      if (studioId) query.studio_id = studioId;
+      const data = await request('wording-draft?' + new URLSearchParams(query), undefined, g);
+      if (!valid(g)) return;
+      wordingDraft = data;
+      $('changes-preview-form').open = true;
+      $('form-import').value = data.source_import_id; chooseImport();
+      $('form-source').value = data.new_studio_id; chooseSource();
+      $('form-reason').value = data.reason;
+      wordingSummary($('form-wording-summary'), data.summary); show('form-wording-summary', true);
+      $('form-actor').focus();
+    } catch (error) {
+      if (valid(g)) { wordingDraft = null; show('form-wording-summary', false); }
+      errorAt('form-error', error, g);
+      if (valid(g)) { $('changes-preview-form').open = true; }
+    }
+  }
+  function dropWordingDraft() { wordingDraft = null; show('form-wording-summary', false); }
   async function loadDetail(id, projectId) {
-    const g = generation, d = ++detailGeneration, focusOrigin = document.activeElement; detailId = id;
+    const g = generation, d = ++detailGeneration, focusOrigin = document.activeElement;
+    // A rejection reason belongs to one change: opening another change starts empty.
+    if (id !== detailId) { $('reject-reason').value = ''; $('reject-actor').value = ''; clearDecisionErrors(); currentChange = null; show('change-decision', false); }
+    detailId = id;
     show('changes-error',false);
     try {
       const data = await request('detail?' + new URLSearchParams({change_id:id,project_id:projectId}),undefined,g,d);
       if (!valid(g,d) || detailId !== id) return;
       for(const card of $('changes-list').children)card.setAttribute('aria-current',String(card.dataset.changeId===id));
       const content = $('changes-detail-content'); content.replaceChildren(node('h3',data.change.reason),node('p',`${stateLabel(data.change.state)} · v${data.change.version} · ${data.change.actor}`));
-      const proposal=JSON.parse(data.change.proposal_json);const comparison=node('section',undefined,'change-comparison');comparison.append(node('h3','원본 ↔ 제안 비교'));const columns=node('div',undefined,'change-original-columns');for(const [label,digests] of [['확정 원본',proposal.before_digests],['제안',proposal.after_digests]]){const panel=node('section');panel.append(node('h4',label));for(const [rid,dg] of Object.entries(digests||{})){const old=context.import_requirements.find(r=>r.import_id===data.change.source_import_id&&r.requirement_id===rid);const content=old?JSON.parse(old.content_json):null;const mapping=proposal.handoff?.mappings?.find(r=>r.requirement_id===rid);panel.append(node('strong',rid+' · '+(label==='확정 원본'?content?.title||'원본 자료 없음':mapping?.title||'제안 자료 없음')),node('p','digest '+String(dg).slice(0,16)));}columns.append(panel);}comparison.append(columns,node('p','현재 응답의 요구사항 제목·digest 비교입니다. 원문 코드 diff나 변경 적용 결과를 의미하지 않습니다.','changes-meta'));content.append(comparison);const delta = node('div',undefined,'delta-table'); deltaTable(delta,data.delta); content.append(node('h3','변경 분류'),delta,node('h3','영향 받는 작업·근거'));
-      const impacts = node('div'); renderImpacts(impacts,data.impacts); content.append(impacts);
+      const proposal=JSON.parse(data.change.proposal_json);const comparison=node('section',undefined,'change-comparison');comparison.append(node('h3','원본 ↔ 제안 비교'));const columns=node('div',undefined,'change-original-columns');for(const [label,digests] of [['확정 원본',proposal.before_digests],['제안',proposal.after_digests]]){const panel=node('section');panel.append(node('h4',label));for(const [rid,dg] of Object.entries(digests||{})){const old=context.import_requirements.find(r=>r.import_id===data.change.source_import_id&&r.requirement_id===rid);const content=old?JSON.parse(old.content_json):null;const mapping=proposal.handoff?.mappings?.find(r=>r.requirement_id===rid);panel.append(node('strong',rid+' · '+(label==='확정 원본'?content?.title||'원본 자료 없음':mapping?.title||'제안 자료 없음')),node('p','digest '+String(dg).slice(0,16)));}columns.append(panel);}comparison.append(columns,node('p','현재 응답의 요구사항 제목·digest 비교입니다. 원문 코드 diff나 변경 적용 결과를 의미하지 않습니다.','changes-meta'));content.append(comparison);const delta = node('div',undefined,'delta-table'); deltaTable(delta,data.delta,data.wording?.scope); if (data.wording) { const box = node('section',undefined,'wording-summary'); wordingSummary(box,{...data.wording,affected:Object.entries(data.wording.scope || data.wording.affected || {}).map(([id,reason]) => ({id,reason}))}); content.append(box); } if (data.completion) content.append(completionList(data.completion)); content.append(node('h3','변경 분류'),delta,node('h3','영향 받는 작업·근거'));
+      const impacts = node('div'); renderImpacts(impacts,data.impacts,false,{project_id:data.change.project_id,import_id:data.change.source_import_id}); content.append(impacts);
+      currentChange = data.change; show('change-decision', data.change.state === 'proposed');
       resultLinks(data.change); show('changes-detail',true); $('change-detail-placeholder').hidden=true;
       if (document.activeElement === focusOrigin || document.activeElement === document.body) $('changes-detail').focus();
     } catch (error) { errorAt('changes-error',error,g,d); }
@@ -252,7 +310,12 @@
     const src = source();
     if (!selectedProject || !oldImport() || !src?.finalized || !$('form-module').value || !$('form-reason').value.trim() || !$('form-actor').value.trim()) throw new Error('프로젝트·기존 인계·새 확정 원본·프로파일·모듈·이유·작성자를 선택하세요.');
     const decisions = [], followups = [];
-    for (const row of $('form-impact-list').children) {
+    const rows = [...$('form-impact-list').children].filter(row => row.dataset.requirement);
+    if (wordingDraft && !rows.length) {
+      // First preview of a wording change: the server-made decisions (refined after the preview).
+      decisions.push(...wordingDraft.impact_decisions); followups.push(...wordingDraft.followup_mapping);
+    }
+    for (const row of rows) {
       if (!row.dataset.requirement) continue;
       const tid = row.querySelector('[data-impact-task]').value || null;
       const disposition = row.querySelector('[data-disposition]').value;
@@ -262,7 +325,7 @@
       const target = row.querySelector('[data-followup]').value;
       if (target) followups.push({requirement_id:row.dataset.requirement,task_id:tid,followup_task_id:target});
     }
-    return {project_id:selectedProject,source_import_id:oldImport().id,new_studio_id:src.id,reason:$('form-reason').value.trim(),actor:$('form-actor').value.trim(),
+    return {...(wordingDraft ? {kind:'wording'} : {}),project_id:selectedProject,source_import_id:oldImport().id,new_studio_id:src.id,reason:$('form-reason').value.trim(),actor:$('form-actor').value.trim(),
       handoff:{...src.handoff,profile_version:Number($('form-profile').value),tasks:selectedTasks()},
       impact_decisions:decisions,followup_mapping:followups,unchanged_followup_reason:$('form-unchanged-reason').value.trim()};
   }
@@ -273,7 +336,7 @@
       const data = await request('preview',payload,g);
       if (!valid(g)) return;
       preview = data; frozenPreviewInput = JSON.parse(JSON.stringify(data.selection));
-      deltaTable($('form-delta-table'),data.delta); renderImpacts($('form-impact-list'),data.impacts,true);
+      deltaTable($('form-delta-table'),data.delta,data.wording?.scope); renderImpacts($('form-impact-list'),data.impacts,true);
       $('form-preview-digest').textContent = '미리보기: ' + data.preview_digest;
       show('form-preview-result',true); $('form-propose-btn').disabled = false;
     } catch (error) { errorAt('form-error',error,g); }
@@ -287,48 +350,110 @@
       const result = await request('propose',payload,g);
       if (!valid(g)) return;
       invalidate(); const next = generation;
-      $('changes-result').textContent = '변경 제안 저장됨. 현재 작업·승인·실행에는 영향이 없습니다.';
+      toast('변경 제안을 저장했습니다. 현재 작업·승인·실행에는 영향이 없습니다.');
       await refreshList(next);
       if (!valid(next)) return;
       await loadDetail(result.change_id,result.project_id);
       if (!valid(next)) return;
     } catch (error) { if (valid(g)) { preview = frozenPreviewInput = null; $('form-propose-btn').disabled = true; show('form-preview-result',false); } errorAt('form-error',error,g); }
   }
-  async function mutateChange(action, change) {
-    const g = generation, d = detailGeneration;
-    const payload = {project_id:change.project_id,change_id:change.id,expected_version:change.version,request_id:action.toUpperCase() + '-' + crypto.randomUUID()};
-    if (action === 'reject') { payload.reason = $('reject-reason').value.trim(); payload.actor = $('reject-actor').value.trim(); }
+  let currentChange = null, deciding = false;
+  const applyKeys = new Map();  // (change, version) → request_id: a retried apply is the same request
+  function clearDecisionErrors() { for (const id of ['reject-reason','reject-actor']) { $(id).removeAttribute('aria-invalid'); $(id).removeAttribute('aria-describedby'); $(id + '-error')?.remove(); } }
+  function decisionError(id, message) { const box = node('p', message, 'field-error'); box.id = id + '-error'; box.setAttribute('role','alert'); $(id).after(box); $(id).setAttribute('aria-invalid','true'); $(id).setAttribute('aria-describedby', box.id); }
+  // T-24 K8: one lock for apply and reject; the target is fixed when the dialog opens and checked
+  // again right before sending (another change, a closed detail or another project sends nothing).
+  async function decide(action) {
+    if (deciding || !currentChange) return;
+    const change = currentChange, d = detailGeneration, project = selectedProject;
+    if (change.project_id !== project) return;  // only a change of the project on screen
+    clearDecisionErrors();
+    const reason = $('reject-reason').value.trim(), actor = $('reject-actor').value.trim();
+    if (action === 'reject' && (!reason || !actor)) {
+      if (!reason) decisionError('reject-reason','거부 이유를 입력해주세요.');
+      if (!actor) decisionError('reject-actor','거부 작성자를 입력해주세요.');
+      $(!reason ? 'reject-reason' : 'reject-actor').focus(); return;
+    }
+    deciding = true; for (const id of ['change-apply','change-reject']) $(id).disabled = true;
     try {
-      const result = await request(action,payload,g,d);
+      const facts = `변경 ${change.id} · v${change.version} · 프로젝트 ${change.project_id}\n사유: ${change.reason}`;
+      const ok = action === 'apply'
+        ? await globalThis.DevRosterUI.confirmAction('이 변경 요청을 적용할까요?', facts + '\n적용하면 새 인계(요구사항 개정)와 새 설계·계획 초안이 만들어집니다. 설계와 계획을 승인해야 후속 작업이 생깁니다.', '변경 적용', {danger:false})
+        : await globalThis.DevRosterUI.confirmAction('이 변경 요청을 거부할까요?', facts + `\n거부 이유: ${reason}\n작성자: ${actor}`, '거부 확정');
+      if (!ok || d !== detailGeneration || detailId !== change.id || currentChange?.id !== change.id || selectedProject !== project || change.project_id !== selectedProject) return;
+      const key = change.id + ':' + change.version;
+      if (action === 'apply' && !applyKeys.has(key)) applyKeys.set(key, 'APPLY-' + crypto.randomUUID());
+      const payload = {project_id:change.project_id,change_id:change.id,expected_version:change.version,request_id:action === 'apply' ? applyKeys.get(key) : 'REJECT-' + crypto.randomUUID()};
+      if (action === 'reject') { payload.reason = reason; payload.actor = actor; }
+      const g = generation;
+      let result;
+      try { result = await request(action,payload,g,d); }
+      catch (error) {
+        if (error === stale) return;
+        errorAt('changes-error',error,g,d);
+        // A failed rejection shows the latest state (it may have been decided elsewhere) and keeps the reason it failed.
+        if (action === 'reject' && detailId === change.id) { await loadDetail(change.id,change.project_id); if (detailId === change.id) errorAt('changes-error',error,generation,detailGeneration); }
+        return;
+      }
       if (!valid(g,d)) return;
-      $('changes-result').textContent = action === 'apply' ? '변경 적용됨. 새 설계 승인 후 계획을 승인해야 후속 작업이 생성됩니다.' : '변경 요청이 거부되었습니다.';
+      applyKeys.delete(key);
+      // Success is a toast (T-24 K27); the next step after an apply stays readable next to its links.
+      if (action === 'apply') toast('변경을 적용했습니다.', '새 설계를 승인한 뒤 계획을 승인해야 후속 작업이 생성됩니다.');
+      else toast('변경 요청을 거부했습니다.');
       resultLinks(result);
       await refreshList(g);
       if (!valid(g,d)) return;
       await loadDetail(change.id,change.project_id);
-      if (!valid(g)) return;
-    } catch (error) { errorAt('changes-error',error,g,d); }
+    } finally {
+      deciding = false; for (const id of ['change-apply','change-reject']) $(id).disabled = false;
+    }
   }
+  $('change-apply').onclick = () => decide('apply');
+  $('change-reject').onclick = () => decide('reject');
   $('changes-form').addEventListener('submit',event => event.preventDefault());
   $('changes-form').addEventListener('input',invalidate);
   $('changes-form').addEventListener('change',event => { if (!['form-project','form-import','form-source','form-profile','form-module'].includes(event.target.id)) invalidate(); });
-  for (const id of ['changes-project-select','form-project']) $(id).addEventListener('change',() => { try { if ($(id).value) localStorage.setItem('devroster.home.project',$(id).value); } catch {} loadProject($(id).value); });
-  $('form-import').addEventListener('change',() => { invalidate(); chooseImport(); });
-  $('form-source').addEventListener('change',() => { invalidate(); chooseSource(); });
+  for (const id of ['changes-project-select','form-project']) $(id).addEventListener('change',() => { linkedOpen = null; try { if ($(id).value) localStorage.setItem('devroster.home.project',$(id).value); } catch {} loadProject($(id).value); });
+  $('form-import').addEventListener('change',() => { invalidate(); dropWordingDraft(); chooseImport(); });
+  $('form-source').addEventListener('change',() => { invalidate(); dropWordingDraft(); chooseSource(); });
+  $('form-wording-load').addEventListener('click',() => loadWordingDraft());
   $('form-profile').addEventListener('change',() => { invalidate(); options($('form-module'),Object.keys(profile().repositories || {}).map(r => [r,r]),Object.keys(profile().repositories || {})[0]); drawTasks(); });
   $('form-module').addEventListener('change',() => { invalidate(); drawTasks(); });
   $('changes-state-filter').addEventListener('change',() => { invalidate(); renderList(context.changes || []); });
   $('changes-filter-apply').addEventListener('click',() => renderList(context.changes || []));
   $('form-preview-btn').onclick = previewChange; $('form-propose-btn').onclick = proposeChange;
-  $('changes-detail-close').onclick = () => { ++detailGeneration; detailId = ''; show('changes-detail',false); $('change-detail-placeholder').hidden=false; };
-  for (const id of ['reject-reason','reject-actor']) $(id).addEventListener('input',() => { ++generation; });
+  $('changes-detail-close').onclick = () => { ++detailGeneration; detailId = ''; currentChange = null; show('changes-detail',false); $('change-detail-placeholder').hidden=false; };
+  for (const id of ['reject-reason','reject-actor']) $(id).addEventListener('input',() => { ++generation; $(id).removeAttribute('aria-invalid'); $(id).removeAttribute('aria-describedby'); $(id + '-error')?.remove(); });
   $('changes-retry').onclick = () => loadProject(selectedProject,!$('form-project').options.length);
   // Open on the project the user worked with last (shared with home), else the first one.
   const remembered = (() => { try { return localStorage.getItem('devroster.home.project') || ''; } catch { return ''; } })();
   const requested = new URLSearchParams(location.search).get('project_id') || '';
+  const wantedChange = new URLSearchParams(location.search).get('change_id') || '';
+  const linkNotice = text => { $('changes-link-notice').textContent = text; show('changes-link-notice', true); };
+  // T-24 K9: /changes?change_id=… opens that change in its own project. An explicit project that does
+  // not hold it is reported, never swapped for another project or another change.
+  let linkedOpen = null;  // the running deep link; a project chosen by the user cancels it
+  async function openLinkedChange(ids) {
+    const run = linkedOpen = {};
+    if (requested && !ids.includes(requested)) { linkNotice(`요청한 프로젝트 ${requested}을(를) 찾을 수 없습니다.`); return; }
+    let found;
+    try { found = await request('detail?' + new URLSearchParams({change_id:wantedChange, ...(requested ? {project_id:requested} : {})}), undefined, generation); }
+    catch (error) { if (error === stale || linkedOpen !== run) return; linkNotice(requested ? `변경 요청 ${wantedChange}이(가) 프로젝트 ${requested}에 없습니다.` : `변경 요청 ${wantedChange}을(를) 찾을 수 없습니다.`); return; }
+    if (linkedOpen !== run) return;
+    const owner = found.change.project_id;
+    if (!ids.includes(owner)) { linkNotice(`변경 요청 ${wantedChange}의 프로젝트를 열 수 없습니다.`); return; }
+    if (selectedProject !== owner) await loadProject(owner);
+    if (linkedOpen !== run || selectedProject !== owner) return;
+    await loadDetail(wantedChange, owner);
+  }
   loadProject('',true).then(() => {
     const ids = (context.projects || []).map(p => p.id);
+    if (wantedChange) return openLinkedChange(ids);
     const pick = [requested, remembered, ids[0]].find(id => id && ids.includes(id));
     if (pick && !selectedProject) return loadProject(pick);
+  }).then(() => {
+    // Opened from Studio after a wording edit of a handed-off project (T-22 2/2).
+    const studioId = new URLSearchParams(location.search).get('wording');
+    if (studioId && selectedProject) return loadWordingDraft(studioId);
   });
 })();

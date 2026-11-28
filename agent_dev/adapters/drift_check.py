@@ -14,6 +14,7 @@ until the check of the verified code has no open high finding (mode "block").
 from __future__ import annotations
 
 import json
+import logging
 import tempfile
 import threading
 import time
@@ -23,7 +24,7 @@ from agent_dev.adapters.development_review import ReviewContext, collect
 from agent_dev.adapters.state.sqlite.store import identifier
 from agent_dev.adapters.worktrees import evidence_digest
 from agent_dev.domain import criteria_tests, drift, review_scorecard
-from agent_dev.domain.content import digest, redact
+from agent_dev.domain.content import digest, holds_value, outbound_strings, redact
 from agent_dev.domain.errors import DomainError, ErrorCode
 
 
@@ -65,8 +66,28 @@ def requirements(db, task_id):
     return criteria_tests.attach(result, named_tests(db, task_id)) if result else result
 
 
-def diff_text(context):
-    """Scoped unified diffs (private files and out-of-scope paths already excluded)."""
+def _ids(value):
+    """Every ``id`` value inside requirements (kept unmasked: findings are matched by them)."""
+    if isinstance(value, dict):
+        return [str(v) for k, v in value.items() if k == "id"] + [i for v in value.values() for i in _ids(v)]
+    if isinstance(value, list):
+        return [i for item in value for i in _ids(item)]
+    return []
+
+
+def _outbound_requirements(value, secrets):
+    """Content masked for sending; ``id`` values kept as they are (checked before, they match
+    findings to requirements)."""
+    if isinstance(value, dict):
+        return {k: v if k == "id" else _outbound_requirements(v, secrets) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_outbound_requirements(item, secrets) for item in value]
+    return outbound_strings(value, secrets) if isinstance(value, str) else value
+
+
+def diff_text(context, outbound=()):
+    """Scoped unified diffs (private files and out-of-scope paths already excluded); each patch is
+    masked with ``outbound`` (the send boundary list) first, then like stored content."""
     collected = collect(context, include_patches=True)
     parts, files, size, truncated = [], [], 0, not collected["complete"]
     for module in collected["modules"]:
@@ -75,7 +96,7 @@ def diff_text(context):
                 continue
             files.append(entry["path"])
             text = entry.get("_patch", b"").decode("utf-8", errors="replace")
-            block = f"--- {module['id']}/{entry['path']} ({entry['status']})\n{context.public(text)}\n"
+            block = f"--- {module['id']}/{entry['path']} ({entry['status']})\n{context.public(outbound_strings(text, outbound))}\n"
             if size + len(block) > drift.MAX_DIFF_CHARS:
                 truncated = True
                 block = block[: max(0, drift.MAX_DIFF_CHARS - size)]
@@ -86,9 +107,13 @@ def diff_text(context):
     return "".join(parts), files, truncated
 
 
-def reviewer(config_root, developer):
-    """Another model family than the developer when one is enabled, else the developer's own."""
+def reviewer(config_root, developer, trust=None):
+    """Another model family than the developer when one is enabled, else the developer's own.
+
+    An untrusted repository (D-32) never picks Codex: ``trust`` is the scope of the final call.
+    """
     from agent_dev.adapters.project_setup import ai_defaults
+    from agent_dev.adapters.repository_trust import RepositoryTrustRefused, allows
     from agent_dev.adapters.studio_generation import runner_config
     from agent_dev.domain.model_routing import select_model
     from agent_dev.domain.role_policy import independent_family
@@ -97,6 +122,9 @@ def reviewer(config_root, developer):
     enabled = [p for p, row in ai["runners"].items() if row.get("enabled")]
     if not enabled:
         raise DomainError(ErrorCode.CAPABILITY_UNAVAILABLE, "사용 중인 AI 도구가 없습니다. AI 도구를 먼저 설정해주세요.")
+    enabled = [p for p in enabled if allows(p, trust)]
+    if not enabled:
+        raise RepositoryTrustRefused()
     others = [p for p in enabled if developer and independent_family(p) != independent_family(developer)]
     provider = (others or [ai["provider"] if ai["provider"] in enabled else enabled[0]])[0]
     config = runner_config(config_root, ai, provider)
@@ -117,7 +145,7 @@ def _events(db, task_id, kinds):
     ]
 
 
-def notebook(db, task_id, prefer=""):
+def notebook(db, task_id, prefer="", secrets=()):
     """What the owner already rebutted or accepted in this task's earlier checks, with the reason."""
     rows = _events(db, task_id, ("DriftChecked", "DriftFindingProcessed"))
     findings = drift.decided(
@@ -135,6 +163,7 @@ def notebook(db, task_id, prefer=""):
             for f in findings
         ],
         prefer=prefer,
+        secrets=secrets,
     )
 
 
@@ -159,17 +188,43 @@ def _verified(db, task_id):
     return runs[0]["policy_digest"] if runs and runs[0]["state"] == "passed" else ""
 
 
+STOPPED = "드리프트 검사가 중단되었습니다. 다시 검사해주세요."
+START_GRACE = 30  # seconds between recording a start and taking its lease (D8)
+
+
+def _current(db, task_id, rows, lease=None):
+    """(current check, running, stopped): only the latest start counts (T-54). It runs while its
+    own lease lives (the lease row names it), or for a short grace before it could take the
+    lease; it stopped when it is unfinished and neither holds. Earlier unfinished starts were
+    replaced and never make the current check look busy."""
+    starts = [r for r in rows if r["_kind"] == "DriftStarted"]
+    if not starts:
+        return None, False, False
+    current = starts[-1]
+    if any(r["_kind"] in {"DriftChecked", "DriftFailed"} and r["id"] == current["id"] for r in rows):
+        return current, False, False
+    now = time.time()
+    if lease is None:
+        lease = db.rows("SELECT holder,expires_at FROM leases WHERE resource=?", ("drift:" + task_id,))
+    if lease and lease[0]["holder"] == current["id"]:
+        running = lease[0]["expires_at"] > now  # it had the lease: an ended lease means it stopped
+    else:
+        running = now - current["_at"] < START_GRACE
+    running = running and now - current["_at"] < 1800
+    return current, running, not running
+
+
 def status(db, task_id):
     rows = _events(db, task_id, ("DriftStarted", "DriftChecked", "DriftFailed", "DriftFindingProcessed"))
-    finished = {r["id"] for r in rows if r["_kind"] in {"DriftChecked", "DriftFailed"}}
-    running = next((r for r in reversed(rows) if r["_kind"] == "DriftStarted" and r["id"] not in finished), None)
+    _check, running, stopped = _current(db, task_id, rows)
     failure = next((r for r in reversed(rows) if r["_kind"] == "DriftFailed"), None)
     checks = [r for r in rows if r["_kind"] == "DriftChecked"]
     decisions = [r for r in rows if r["_kind"] == "DriftFindingProcessed"]
+    failed = failure["message"] if failure and (not checks or failure["_at"] > checks[-1]["_at"]) else ""
     result = {
-        "running": bool(running) and time.time() - running["_at"] < 1800,
+        "running": running,
         "latest": drift.view(checks, decisions),
-        "failure": failure["message"] if failure and (not checks or failure["_at"] > checks[-1]["_at"]) else "",
+        "failure": STOPPED if stopped else failed,
         "categories": drift.CATEGORIES,
     }
     reqs = requirements(db, task_id)
@@ -221,6 +276,10 @@ def start(config_root, db, task_id, secrets=(), language="Korean", generator=Non
     from agent_dev.adapters import workspace_trust
 
     workspace_trust.require(config_root, "드리프트 검사")
+    from agent_dev.adapters.secrets import require_readable
+
+    # D-20: the diff goes to an AI masked with the full list only (the one that passed the check).
+    secrets = tuple(set(secrets) | set(require_readable(config_root)))
     context = ReviewContext(db, task_id, secrets)
     if status(db, task_id)["running"]:
         raise DomainError(ErrorCode.POLICY_VIOLATION, "드리프트 검사가 이미 진행 중입니다.")
@@ -230,31 +289,64 @@ def start(config_root, db, task_id, secrets=(), language="Korean", generator=Non
             ErrorCode.INVALID_INPUT,
             "이 작업에 연결된 요구사항이 없습니다. Studio에서 개발 인계한 작업만 드리프트를 검사할 수 있습니다.",
         )
-    diff, files, truncated = diff_text(context)
-    if not files:
-        raise DomainError(ErrorCode.INVALID_INPUT, "검사할 코드 변경이 없습니다.")
     usage = db.rows(
         "SELECT payload_json FROM events WHERE aggregate_id=? AND kind='RunnerUsage' ORDER BY version DESC LIMIT 1",
         (task_id,),
     )
     developer = json.loads(usage[0]["payload_json"]).get("provider", "") if usage else ""
-    provider, model, config = reviewer(config_root, developer)
+    from agent_dev.adapters.repository_trust import TrustScope, marked
+
+    # The selection and the call use the same scope: the task's snapshot and its latest profile.
+    project = db.rows("SELECT project_id FROM tasks WHERE id=?", (task_id,))[0]["project_id"]
+    trust = TrustScope(str(db.path), project, marked(context.resolved))
+    provider, model, config = reviewer(config_root, developer, trust)
+    # T-27 2/2: requirement texts were stored before a value may have been registered, so they
+    # are masked right before sending (ids stay: findings are matched by them). Module ids and
+    # file paths head each diff block unmasked (findings name them), so a secret in one stops
+    # the check instead. The diff is masked for sending before the stored-content masking, which
+    # could otherwise cut an escape in half and hide a value from the search.
+    from agent_dev.adapters.secrets import boundary
+    from agent_dev.adapters.studio_generation import credential_values
+
+    outbound = boundary(config_root, credential_values(config), context.secrets)
+    diff, files, truncated = diff_text(context, outbound)
+    if not files:
+        raise DomainError(ErrorCode.INVALID_INPUT, "검사할 코드 변경이 없습니다.")
+    if holds_value([*files, *context.resolved.get("repositories", {}), *_ids(reqs)], outbound):
+        raise DomainError(
+            ErrorCode.POLICY_VIOLATION,
+            "모듈 이름, 파일 경로나 요구사항·수용 기준 ID에 비밀값이 들어 있어 드리프트 검사를 AI에 보내지 않았습니다.",
+        )
     check_id = "DRIFT-" + identifier()
     # The check counts for exactly this code and these gates (see drift.gate).
     checked = evidence(context.resolved)
-    context.store.event(
-        task_id,
-        "DriftStarted",
-        {"id": check_id, "provider": provider, "model": model, "files": len(files), "truncated": truncated},
-    )
-    data = {"requirements": reqs, "diff": diff, "language": language}
-    earlier = redact(notebook(db, task_id), context.secrets)
+    with context.store.db.transaction() as connection:
+        # Checked again on the write transaction itself: two starts can never both pass (T-54).
+        if _running_on(connection, task_id):
+            raise DomainError(ErrorCode.POLICY_VIOLATION, "드리프트 검사가 이미 진행 중입니다.")
+        context.store._event(
+            connection,
+            task_id,
+            "DriftStarted",
+            {"id": check_id, "provider": provider, "model": model, "files": len(files), "truncated": truncated},
+        )
+    # The diff and earlier decisions are masked again with the boundary list too: it also finds
+    # values written in their JSON-escaped form (a secret pasted into source as a JSON string).
+    data = {
+        "requirements": _outbound_requirements(reqs, outbound),
+        "diff": diff,
+        "language": language,
+    }
+    earlier = redact(outbound_strings(notebook(db, task_id, secrets=outbound), outbound), context.secrets)
     if earlier:
         data["decided"] = earlier
+    # Everything the reviewer receives (the output language from the settings included) is masked
+    # once more as a whole; ids were checked above and stay as they are.
+    data = _outbound_requirements(data, outbound)
     criteria = {c["id"] for r in reqs for c in r["acceptance"]}
     worker = threading.Thread(
         target=_run,
-        args=(context, task_id, check_id, data, provider, model, config, {r["id"] for r in reqs}, criteria, files, truncated, generator, checked),
+        args=(context, task_id, check_id, data, provider, model, config, {r["id"] for r in reqs}, criteria, files, truncated, generator, checked, trust),
         name="devroster-drift",
         daemon=True,
     )
@@ -264,42 +356,65 @@ def start(config_root, db, task_id, secrets=(), language="Korean", generator=Non
     return status(db, task_id)
 
 
-def _run(context, task_id, check_id, data, provider, model, config, req_ids, criteria, files, truncated, generator, checked=""):
+def _run(context, task_id, check_id, data, provider, model, config, req_ids, criteria, files, truncated, generator, checked="", trust=None):
     from agent_dev.adapters.state.sqlite.safety import ExecutionSafety
     from agent_dev.adapters.studio_generation import cli_generate
     from agent_dev.domain.execution_limits import safe_usage
+    from agent_dev.domain.usage_record import valid as valid_detail
 
     store, reports = context.store, []
     started = time.monotonic()
 
-    def report(used_provider, used_model, usage):
-        reports.append((used_provider, used_model, usage))
+    from agent_dev.adapters.ai_calls import call_record
 
+    def report(used_provider, used_model, usage, *, detail=None, failed=False):
+        # The record is made now, so the call keeps its own time (written with the check's end).
+        reports.append((used_provider, used_model, usage, detail, call_record(
+            used_provider, used_model or model, usage, detail or {}, failed=failed, purpose="drift",
+            attempt_id=check_id, phase_id="drift",
+        )))  # fmt: skip
+
+    def failed(exc):
+        message = str(exc) if isinstance(exc, DomainError) else "드리프트 검사에 실패했습니다. AI 도구 로그인·키를 확인해주세요."
+        return "DriftFailed", {"id": check_id, "message": message[:500], "cause": type(exc).__name__}
+
+    acquired = False
     try:
         workspace = Path(tempfile.mkdtemp(prefix="devroster-drift-"))
-        with ExecutionSafety(store).lease("drift:" + task_id, ttl=120) as lease:
-            grant = dict(lease, db=str(context.db.path), runner_config=config, usage_sink=report)
-            output = (generator or cli_generate)("drift", data, provider, model, workspace, grant)
-        findings = drift.parse(output, req_ids, criteria, set(files))
-        store.event(
-            task_id,
-            "DriftChecked",
-            {
-                "id": check_id,
-                "provider": provider,
-                "model": model,
-                "files": len(files),
-                "truncated": truncated,
-                "findings": findings,
-                "evidence": checked,
-            },
-        )
-    except Exception as exc:  # noqa: BLE001 -- the screen shows a safe reason, never provider output.
-        message = str(exc) if isinstance(exc, DomainError) else "드리프트 검사에 실패했습니다. AI 도구 로그인·키를 확인해주세요."
-        store.event(task_id, "DriftFailed", {"id": check_id, "message": message[:500], "cause": type(exc).__name__})
+        with ExecutionSafety(store).lease("drift:" + task_id, ttl=120, holder=check_id) as lease:
+            acquired = True
+            if not _owned(store, lease, task_id, check_id):
+                return  # replaced while waiting for the lease: no AI call, nothing recorded
+            grant = dict(
+                lease, db=str(context.db.path), runner_config=config, usage_sink=report,
+                trust_scope=trust,
+            )  # fmt: skip
+            try:
+                output = (generator or cli_generate)("drift", data, provider, model, workspace, grant)
+                findings = drift.parse(output, req_ids, criteria, set(files))
+                kind, payload = "DriftChecked", {
+                    "id": check_id, "provider": provider, "model": model, "files": len(files),
+                    "truncated": truncated, "findings": findings, "evidence": checked,
+                }  # fmt: skip
+            except Exception as exc:  # noqa: BLE001 -- the screen shows a safe reason, never provider output.
+                kind, payload = failed(exc)
+            _record_owned(store, lease, task_id, check_id, kind, payload)  # inside the lease: fenced
+    except Exception as exc:  # noqa: BLE001 -- the lease could not be taken (or was lost on the way out)
+        if not acquired:
+            # Never taken: say so if this is still the current check. A check that held its lease
+            # already wrote (or was refused) inside it; a lost heartbeat after that adds nothing.
+            _record_owned(store, None, task_id, check_id, *failed(exc))
     finally:
         seconds = round(time.monotonic() - started, 3)
-        for used_provider, used_model, usage in reports:
+        unsaved = []
+        for *_call, record in reports:
+            # One record per call (T-26); the RunnerUsage rows below say the check has them.
+            try:
+                store.event(task_id, "AICallUsage", record)
+            except Exception:  # The first RunnerUsage row carries it instead (never a zero).
+                unsaved.append(record)
+                logging.getLogger(__name__).exception("Drift check call usage could not be recorded")
+        for index, (used_provider, used_model, usage, detail, _record) in enumerate(reports):
             store.event(
                 task_id,
                 "RunnerUsage",
@@ -308,11 +423,73 @@ def _run(context, task_id, check_id, data, provider, model, config, req_ids, cri
                     "phase_id": "drift",
                     "provider": used_provider,
                     "usage": safe_usage(usage),
+                    **({"usage_detail": valid} if (valid := valid_detail(detail or {})) else {}),
                     "selection": {"model": used_model or model},
                     "runner_seconds": seconds,
                     "ai_call": True,
+                    "usage_mode": "calls",
+                    **({"unsaved_calls": unsaved[:50]} if unsaved and index == 0 else {}),
                 },
             )
+        thresholds = getattr(store, "record_usage_thresholds", None)
+        if reports and thresholds:
+            # A drift check's calls count toward the task's budget alerts like any other call.
+            try:
+                thresholds(task_id, _resolved(context.db, task_id).get("usage_policy"))
+            except Exception:
+                logging.getLogger(__name__).exception("Budget alerts could not be checked after a drift check")
+
+
+def _running_on(connection, task_id):
+    """Whether the current check is running, read on ``connection`` (inside a transaction)."""
+    rows = [
+        dict(json.loads(payload), _kind=kind, _at=created_at)
+        for kind, payload, created_at in connection.execute(
+            "SELECT kind,payload_json,created_at FROM events WHERE aggregate_id=? "
+            "AND kind IN ('DriftStarted','DriftChecked','DriftFailed') ORDER BY version",
+            (task_id,),
+        ).fetchall()
+    ]
+    lease = [
+        {"holder": holder, "expires_at": expires_at}
+        for holder, expires_at in connection.execute(
+            "SELECT holder,expires_at FROM leases WHERE resource=?", ("drift:" + task_id,)
+        ).fetchall()
+    ]
+    return _current(None, task_id, rows, lease)[1]
+
+
+def _is_current(connection, task_id, check_id):
+    row = connection.execute(
+        "SELECT payload_json FROM events WHERE aggregate_id=? AND kind='DriftStarted' ORDER BY version DESC LIMIT 1",
+        (task_id,),
+    ).fetchone()
+    return bool(row) and json.loads(row[0]).get("id") == check_id
+
+
+def _owned(store, lease, task_id, check_id):
+    """True while ``lease`` still holds the drift lease and the check is still the current one."""
+    with store.db.transaction() as connection:
+        try:
+            store.assert_lease(connection, lease)
+        except DomainError:
+            return False
+        return _is_current(connection, task_id, check_id)
+
+
+def _record_owned(store, lease, task_id, check_id, kind, payload):
+    """Write a check's result only if it still owns its lease (when it had one) and is still the
+    current check: a late, replaced check never lands after the current one's result (T-54)."""
+    with store.db.transaction() as connection:
+        if lease is not None:
+            try:
+                store.assert_lease(connection, lease)
+            except DomainError:
+                return False
+        if not _is_current(connection, task_id, check_id):
+            return False
+        store._event(connection, task_id, kind, payload)
+        return True
 
 
 def decide(db, task_id, check_id, finding_id, state, note=""):

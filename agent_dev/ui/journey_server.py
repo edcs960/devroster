@@ -13,6 +13,14 @@ from agent_dev.domain.errors import DomainError, ErrorCode
 from agent_dev.ui.local_web import LocalWeb
 
 
+def _link(path, **params):
+    """A same-origin link with every value URL-encoded (shared with task guidance, T-24 K2·K3)."""
+    from agent_dev.adapters.task_guidance import link
+
+    return link(path, **params)
+
+
+
 class JourneyWeb(LocalWeb):
     prefix = page = "home"
     page_assets: ClassVar = {
@@ -80,15 +88,11 @@ class JourneyWeb(LocalWeb):
         raise DomainError(ErrorCode.INVALID_INPUT, "실행 기능을 찾을 수 없습니다.")
 
     def _execution_enabled(self):
+        from agent_dev.adapters.task_guidance import execution_enabled
         from agent_dev.adapters.workspace_locator import settings_root
 
         # Resolve again: a project first saved after the app opened has a new settings folder.
-        path = settings_root(self._root) / "config/runtime.json"
-        try:
-            flags = json.loads(path.read_text(encoding="utf-8")).get("orchestrator_v2", {})
-        except (OSError, ValueError):
-            return False
-        return flags.get("execute") is True
+        return execution_enabled(settings_root(self._root))
 
     def _home_bootstrap(self, query):
         empty = {
@@ -205,6 +209,10 @@ class JourneyWeb(LocalWeb):
             "SELECT id,title,state,version FROM tasks WHERE project_id=? AND state NOT IN ('completed','cancelled') ORDER BY CASE state WHEN 'running' THEN 0 WHEN 'verifying' THEN 1 WHEN 'user_review' THEN 2 ELSE 3 END,rowid DESC LIMIT 20",
             (project_id,),
         )
+        from agent_dev.adapters.task_guidance import annotate
+        from agent_dev.adapters.workspace_locator import settings_root
+
+        tasks = annotate(db, [dict(row) for row in tasks], settings_root(self._root), self._root)
         current = tasks[0] if tasks else None
         tables = {r["name"] for r in db.rows("SELECT name FROM sqlite_master WHERE type='table'")}
         imports = (
@@ -225,81 +233,18 @@ class JourneyWeb(LocalWeb):
             draft = drafts[0]
             primary = (
                 {
-                    "href": "/agent?operation=design.approve&design_id="
-                    + draft["design_id"]
-                    + "&version="
-                    + str(draft["design_version"]),
+                    "href": _link("/agent", operation="design.approve", design_id=draft["design_id"], version=str(draft["design_version"])),
                     "label": "설계 명시적으로 승인하기",
                 }
                 if draft["design_state"] != "approved"
                 else {
-                    "href": "/agent?operation=plan.approve&plan_id=" + draft["id"],
+                    "href": _link("/agent", operation="plan.approve", plan_id=draft["id"]),
                     "label": "계획 명시적으로 승인하기",
                 }
             )
-        elif current and current["state"] == "blocked" and (
-            gate := db.rows(
-                "SELECT node_id FROM workflow_node_runs WHERE task_id=? AND state='awaiting_approval' ORDER BY generation DESC LIMIT 1",
-                (current["id"],),
-            )
-        ):
-            # A workflow gate waits for the user; that is a normal step, not a failure.
-            primary = {
-                "href": "/workflows?task=" + current["id"],
-                "label": "단계 승인하기 · " + gate[0]["node_id"],
-            }
-        elif current and current["state"] in {"pr_ready", "user_review"}:
-            # After verification: publish (commit locally or open PRs), review, then complete.
-            published = db.rows(
-                "SELECT id,repository FROM publish_records WHERE task_id=? ORDER BY rowid DESC LIMIT 1",
-                (current["id"],),
-            )
-            definition = db.rows("SELECT definition_json FROM tasks WHERE id=?", (current["id"],))
-            module = (
-                json.loads(definition[0]["definition_json"]).get("handoff_scope", {}).get("module_id")
-                if definition
-                else None
-            )
-            if not published:
-                primary = {
-                    "href": "/agent?operation=task.publish&task_id="
-                    + current["id"]
-                    + ("&repository=" + module if module else ""),
-                    "label": "변경 게시하기 · 검증한 변경을 작업 브랜치에 커밋",
-                }
-            elif current["state"] == "pr_ready":
-                primary = {
-                    "href": "/agent?operation=task.review&task_id=" + current["id"],
-                    "label": "게시 결과 확인하기",
-                }
-            else:
-                primary = {
-                    "href": "/agent?operation=task.complete&task_id="
-                    + current["id"]
-                    + "&publish_id="
-                    + published[0]["id"],
-                    "label": "작업 완료하기 · 기본 브랜치에 반영",
-                }
-        elif current and current["state"] == "ready" and not self._execution_enabled():
-            primary = {
-                "href": "/agent?operation=task.explain&task_id=" + current["id"],
-                "label": "실행이 꺼져 있어 시작할 수 없습니다 · 켜는 방법 확인하기",
-            }
         elif current:
-            operation, label = {
-                "verifying": ("task.verify", "현재 작업 검증하기"),
-                "pr_ready": ("task.review", "개발 근거·검토 확인하기"),
-                "user_review": ("task.review", "사용자 검토 근거 확인하기"),
-                "blocked": ("task.explain", "막힌 이유와 재개 조건 확인하기"),
-                "waiting_for_capacity": ("task.explain", "실행 도구 대기 상태 확인하기"),
-                "running": ("task.explain", "실행 중인 작업 확인하기"),
-                "approval_pending": ("task.explain", "작업 승인 조건 확인하기"),
-                "feedback_required": ("task.explain", "피드백·새 계획 확인하기"),
-            }.get(current["state"], ("task.run", "현재 작업 실행 준비하기"))
-            primary = {
-                "href": "/agent?operation=" + operation + "&task_id=" + current["id"],
-                "label": label,
-            }
+            # T-24 K3: the same next action the work room shows (shared rules, task_guidance).
+            primary = {"href": current["next"]["href"], "label": current["next"]["label"]}
         else:
             primary = {"href": "/studio", "label": "기획·화면 확정하고 개발 계획 준비하기"}
         public_profile = (

@@ -40,7 +40,7 @@ REA(Reverse Engineer Anything)는 이미 만들어진 앱·바이너리가 실�
 
 ### 웹
 
-1. 메뉴 **설정·자료 → 외부 도구 연결**(`/integrations`)을 연다.
+1. 메뉴 **이 프로젝트 설정 → 외부 도구 연결**(`/integrations`)을 연다.
 2. 카탈로그 **앱·바이너리 분석** 묶음에서 **REA (Reverse Engineer Anything)** 를 고른다.
 3. 연결 ID(예: `rea`)와 범위 이름(예: `legacy-app`)을 넣고 저장한다. 범위 이름은 이 연결을 어떤 분석에 쓸지 구분하는 이름이며, 도구 단계에서 같은 이름을 고른다.
 4. **실행 확인**을 눌러 실제로 실행할 `rea` 경로와 인수(`mcp`)를 보고 허용한다. 확인 전에는 서버를 시작하지 않는다.
@@ -61,7 +61,7 @@ devroster integration check rea --root /path/to/project
 
 ## 4. 개발 흐름에 도구 단계 넣기
 
-1. 메뉴 **개발 흐름**(`/workflows`)에서 분석 결과가 필요한 역할 **앞**에 도구 단계를 추가한다. 보통 Planner 다음, Architect 앞이다.
+1. 메뉴 **이 프로젝트 설정 → 개발 흐름 정의**(`/workflows`)에서 분석 결과가 필요한 역할 **앞**에 도구 단계를 추가한다. 보통 Planner 다음, Architect 앞이다.
 2. 단계 설정:
 
 | 항목 | 값 |

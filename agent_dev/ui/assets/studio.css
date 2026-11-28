@@ -109,6 +109,15 @@
 .page-studio .markdown-table { overflow: auto; margin: 14px 0; border: 1px solid var(--c-border); border-radius: var(--r-md); }
 .page-studio .markdown table { border-collapse: collapse; width: 100%; font-size: var(--fs-sm); }
 .page-studio .markdown-table tr:last-child td { border-bottom: 0; }
+/* T-24 K14: in the fixed-height three-column layout every column scrolls inside itself; the
+   editor's text area shrinks instead of pushing the bottom controls out of the frame. */
+@media (min-width: 1024px) {
+  .page-studio .spec-layout > * { min-height: 0; }
+  .page-studio .document-editor { overflow: hidden; }
+  .page-studio .document-editor > :not(#document-body):not(#document-preview) { flex: none; }
+  .page-studio #document-body { min-height: 0; overflow: auto; }
+  .page-studio #document-preview { min-height: 0; }
+}
 .page-studio .spec-inspector { display: flex; flex-direction: column; gap: 14px; padding: 16px; border-left: 1px solid var(--c-border); background: var(--c-surface-2); overflow-y: auto; min-width: 0; min-height: 0; }
 .page-studio .spec-inspector > h3 { margin: 0; font-size: var(--fs-sm); }
 .page-studio .questions { display: grid; gap: 12px; padding: 14px; border-radius: var(--r-md); border: 1px solid var(--c-warning-border); background: var(--c-warning-bg); }
@@ -159,6 +168,17 @@
 .page-studio .screen-comments table { font-size: var(--fs-sm); }
 .page-studio .screen-comments td p { margin: 0 0 6px; color: var(--c-text); }
 .page-studio .orphan-comments { margin-top: 12px; }
+/* T-17: notes do not block approval; several comments close with one memo. */
+.page-studio .comment-card.note { border-style: dashed; border-color: var(--c-info-border); background: var(--c-info-bg); }
+.page-studio .comment-kind { display: grid; gap: 4px; margin: 0 0 8px; padding: 0; border: 0; }
+.page-studio .comment-kind legend { font-size: var(--fs-xs); color: var(--c-text-3); margin-bottom: 4px; }
+.page-studio .comment-kind label { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px; font-size: var(--fs-sm); }
+.page-studio .comment-batch { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 12px; padding: 10px 12px; border: 1px solid var(--c-border); border-radius: var(--r-md); background: var(--c-surface-2); }
+.page-studio .comment-batch label { display: flex; align-items: center; gap: 6px; font-size: var(--fs-sm); }
+.page-studio .comment-batch input:not([type]) { flex: 1 1 220px; min-width: 0; }
+.page-studio .comment-batch .field-error { flex-basis: 100%; margin: 0; color: var(--c-danger); font-size: var(--fs-xs); }
+.page-studio #screen-comments-list:focus { outline: none; }
+.page-studio #handoff-status > .check-row.info::before { background: var(--c-info); }
 
 /* 4. Handoff */
 .page-studio .handoff-workbench { display: grid; grid-template-columns: minmax(0, 1fr) 380px; gap: 20px; align-items: start; }
@@ -266,3 +286,42 @@
 .review-finding p { margin: 0; font-size: var(--fs-sm); }
 .review-finding .finding-actions { display: flex; flex-wrap: wrap; gap: var(--sp-2); align-items: center; }
 .review-finding .finding-actions input { flex: 1 1 220px; min-width: 0; }
+
+/* T-22 1/2: wording edit — find/replace pairs, preview of every change, one confirmation. */
+.wording-panel h2 { margin: 0 0 var(--sp-1); font-size: var(--fs-md); }
+.wording-pairs { display: grid; gap: var(--sp-2); }
+.wording-pair { display: flex; flex-wrap: wrap; align-items: flex-end; gap: var(--sp-2) var(--sp-3); }
+.wording-pair .field { flex: 1 1 220px; min-width: 0; margin: 0; }
+.wording-pair input { width: 100%; }
+.wording-actions { margin: var(--sp-3) 0; }
+.wording-result { display: grid; gap: var(--sp-3); }
+.wording-result:empty { display: none; }
+.wording-summary { margin: 0; font-weight: var(--fw-semibold); }
+.wording-section h3 { margin: 0 0 var(--sp-1); font-size: var(--fs-sm); }
+.wording-section ul { margin: 0; padding-left: var(--sp-4); display: grid; gap: var(--sp-2); font-size: var(--fs-sm); }
+.wording-section li { overflow-wrap: anywhere; }
+.wording-diff { display: flex; flex-wrap: wrap; gap: var(--sp-1) var(--sp-2); margin-top: var(--sp-1); }
+.wording-before { color: var(--c-danger); background: var(--c-danger-bg); padding: 0 var(--sp-1); border-radius: var(--r-sm); white-space: pre-wrap; overflow-wrap: anywhere; min-width: 0; }
+.wording-after { color: var(--c-success); background: var(--c-success-bg); padding: 0 var(--sp-1); border-radius: var(--r-sm); white-space: pre-wrap; overflow-wrap: anywhere; min-width: 0; }
+.wording-arrow { color: var(--c-text-3); }
+.wording-confirm { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--sp-2) var(--sp-3); margin-top: var(--sp-3); padding-top: var(--sp-3); border-top: 1px solid var(--c-border); }
+.wording-confirm .check { margin: 0; }
+/* T-22 2/2: wording edit of a handed-off project. */
+.wording-handed, .wording-followup { margin: 0; padding: var(--sp-2) var(--sp-3); border: 1px solid var(--c-info-border); border-radius: var(--r-sm); background: var(--c-info-bg); overflow-wrap: anywhere; }
+.wording-followup { margin-bottom: var(--sp-3); }
+/* T-23 2/2: previewing a design direction on the mock. */
+.mock-style-bar { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2); margin: var(--sp-2) 0; padding: var(--sp-2) var(--sp-3); border: 1px solid var(--c-info-border); border-radius: var(--r-sm); background: var(--c-info-bg); }
+.mock-style-bar span { flex: 1 1 220px; min-width: 0; overflow-wrap: anywhere; }
+#mock-style-hint { margin: var(--sp-1) 0 var(--sp-2); }
+
+/* Approved designs linked to a screen (T-28 3/4). */
+.page-studio .design-badge { margin-left: var(--sp-2); padding: 0 6px; border-radius: var(--r-sm); background: var(--c-accent-soft, var(--c-sunken)); color: var(--c-text-2); font-size: var(--fs-xs); font-weight: var(--fw-medium); }
+.page-studio .screen-design { display: flex; flex-direction: column; gap: var(--sp-2); margin-top: var(--sp-3); padding: var(--sp-3); border: 1px solid var(--c-border); border-radius: var(--r-md); min-width: 0; }
+.page-studio .screen-design h3 { margin: 0; font-size: var(--fs-sm); }
+.page-studio .screen-design p { margin: 0; overflow-wrap: anywhere; }
+.page-studio .screen-design img { display: block; max-width: 100%; max-height: 240px; object-fit: contain; border: 1px solid var(--c-border); border-radius: var(--r-sm); background: var(--c-sunken); }
+
+/* T-24 K15: handoff steps (target and where each step is stored) */
+.page-studio .handoff-steps { display: grid; gap: var(--sp-2); margin: 0 0 var(--sp-3); padding-left: var(--sp-5); }
+.page-studio .handoff-step { display: grid; gap: 2px; }
+.page-studio .handoff-step-where, .page-studio .handoff-step-status { font-size: var(--fs-sm); color: var(--c-text-3); overflow-wrap: anywhere; }

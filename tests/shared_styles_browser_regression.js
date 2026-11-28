@@ -15,6 +15,11 @@ const {chromium} = require(process.argv[3]);
         const response = await page.goto(process.argv[2] + '/' + route);
         assert.equal(response.status(), 200);
         await page.locator('#app-menu-toggle').click();
+        // The close button can open right under the pointer that pressed the toggle (390px): a
+        // :hover background would then depend on timing. Move the pointer away, then measure the
+        // settled styles (opening also starts focus transitions) (T-91).
+        await page.mouse.move(0, 0);
+        await page.waitForFunction(() => document.getAnimations().every(animation => animation.playState !== 'running'));
         const menu = await page.locator('#app-menu').evaluate(panel => {
           const styles = element => {
             const css = getComputedStyle(element), rect = element.getBoundingClientRect();

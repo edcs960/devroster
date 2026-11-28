@@ -11,11 +11,12 @@ from __future__ import annotations
 import json
 import time
 
-from agent_dev.adapters import price_catalog
+from agent_dev.adapters.execution_cost import cost, task_policy  # noqa: F401 - kept importable here
 from agent_dev.adapters.state.sqlite.store import WorkflowRepository
+from agent_dev.adapters.usage_events import usage_calls  # noqa: F401 - kept importable here
 from agent_dev.domain.content import redact
 from agent_dev.domain.errors import DomainError, ErrorCode
-from agent_dev.domain.usage_policy import estimate
+from agent_dev.domain.status import STATE_LABEL
 
 TERMINAL = {"completed", "cancelled"}
 EVENT_LABELS = {
@@ -24,6 +25,7 @@ EVENT_LABELS = {
     "PhaseStarted": "단계 시작",
     "PhaseFinished": "단계 종료",
     "RunnerUsage": "AI 실행 기록",
+    "AICallUsage": "AI 호출 사용량",
     "RunnerSelected": "AI 도구·모델 선택",
     "ExecutionBlocked": "실행 차단",
     "VerificationFinished": "검증 완료",
@@ -41,14 +43,9 @@ EVENT_LABELS = {
 SAFE_FIELDS = {
     "phase_id", "state", "from", "to", "code", "reason", "provider", "attempt_id",
     "gate", "passed", "decision", "kind", "threshold", "session_id", "generation",
-    "runner_seconds", "node_id",
+    "runner_seconds", "node_id", "purpose", "failed",
 }
-STATE_LABELS = {
-    "planned": "계획됨", "approval_pending": "승인 대기", "ready": "실행 준비", "running": "실행 중",
-    "blocked": "차단됨", "waiting_for_capacity": "AI 사용량 대기", "verifying": "검증 중",
-    "pr_ready": "게시 준비", "user_review": "사용자 검토", "feedback_required": "피드백 필요",
-    "completed": "완료", "cancelled": "취소됨",
-}
+STATE_LABELS = STATE_LABEL  # the shared wording (T-24 K3)
 
 # Screen wording for explain() reason codes; the CLI keeps the original English text.
 NEXT_ACTIONS = {
@@ -62,7 +59,8 @@ NEXT_ACTIONS = {
     "VERIFICATION_FAILED": ("최근 필수 검증이 통과하지 않았습니다.", "검증 근거를 확인하고 수정한 뒤 다시 검증하세요."),
     "SNAPSHOT_RELOCATION": ("다른 작업 공간의 폴더를 가리키는 과거 실행 조건입니다.", "대상 저장소 설정을 확인하고 새 계획·작업을 승인하세요. 과거 작업은 이어서 실행하지 않습니다."),
     "RUNNER_CONFIGURATION": ("승인된 실행 조건에 사용 가능한(로그인된) AI 도구가 없습니다.", "AI 도구 설정을 확인하고 작업을 새로 승인하세요. 승인된 실행 조건은 바뀌지 않습니다."),
-    "WORKFLOW_APPROVAL_PENDING": ("단계 승인을 기다리고 있습니다. 오류가 아닙니다.", "개발 흐름 화면에서 결과를 확인하고 승인·반려한 뒤 이어서 실행하세요. (/workflows?task={task})"),
+    "WORKFLOW_APPROVAL_PENDING": ("단계 승인을 기다리고 있습니다. 오류가 아닙니다.", "작업실의 '실행 상태·단계 승인'에서 결과를 확인하고 승인·반려한 뒤 이어서 실행하세요. 개발 흐름 화면의 실행 탭에서도 할 수 있습니다."),
+    "EXECUTION_STOPPED": ("실행이 중간에 멈췄습니다. 실행하던 프로그램이 끝나 단계가 완료되지 않았습니다.", "이어서 실행하면 멈춘 단계부터 다시 합니다. 그 단계가 권한 밖 파일을 바꿨다면 먼저 확인을 요청합니다. (devroster task resume {task})"),
     "TASK_BLOCKED": ("작업이 차단되었습니다.", "최근 기록에서 원인을 해결한 뒤 이어서 실행하세요. (devroster task resume {task})"),
     "VERIFICATION_PENDING": ("단계 실행이 끝났고 완료 확인(검증)이 남았습니다.", "검증을 실행하세요. (devroster task verify {task})"),
     "REVIEW_PENDING": ("검증을 통과했습니다. 게시와 완료 처리가 남았습니다.", "변경 검토 후 게시하고 완료하세요. 로컬 완료면 완료할 때 기본 브랜치에 병합되고, GitHub 방식이면 PR·CI 통과가 필요합니다."),
@@ -103,48 +101,6 @@ def _safe(payload, secrets):
     if usage is not None:
         values["usage"] = {k: v for k, v in usage.items() if isinstance(v, int)}
     return redact(values, secrets)
-
-
-def usage_calls(db, task_id):
-    """Recorded canonical calls; each attempt is one call (call_id = attempt id)."""
-    rows = db.rows(
-        "SELECT payload_json,created_at FROM events WHERE aggregate_id=? AND kind='RunnerUsage' ORDER BY version",
-        (task_id,),
-    )
-    calls = []
-    for row in rows:
-        payload = json.loads(row["payload_json"])
-        if payload.get("ai_call") is False:
-            # A session member shares another node's call; counting it would add an unpriced call.
-            continue
-        selection = payload.get("selection") if isinstance(payload.get("selection"), dict) else {}
-        calls.append(
-            {
-                "call_id": payload.get("attempt_id"),
-                "provider": payload.get("provider") or "",
-                "model": selection.get("model") or "",
-                "usage": payload.get("usage") if isinstance(payload.get("usage"), dict) else {},
-                "created_at": row["created_at"],
-                "source": "canonical",
-            }
-        )
-    return calls
-
-
-def task_policy(repository, task_id):
-    try:
-        resolved = repository.snapshot(task_id)["resolved"]
-    except DomainError:
-        return None
-    return price_catalog.resolve(resolved.get("usage_policy"))
-
-
-def cost(db, task_id):
-    repository = WorkflowRepository(db)
-    policy = task_policy(repository, task_id)
-    summary = estimate(policy, usage_calls(db, task_id))
-    summary["studio_calls"] = "Studio 생성 사용량은 작업과 연결된 기록이 없어 합산하지 않습니다."
-    return summary
 
 
 def _stages(db, task, resolved):
@@ -213,14 +169,14 @@ def view(root, task_id, cursor=0, now=None):
     if type(cursor) is not int or cursor < 0:
         raise DomainError(ErrorCode.INVALID_INPUT, "cursor를 확인해주세요.")
     db, secrets = queries.db, queries.secrets
-    explained = queries.explain(task_id)
+    now = time.time() if now is None else now
+    explained = queries.explain(task_id, now=now)  # the same clock as the lease shown below
     task = db.rows("SELECT * FROM tasks WHERE id=?", (task_id,))[0]
     repository = WorkflowRepository(db)
     try:
         resolved = repository.snapshot(task_id)["resolved"] if task["snapshot_id"] else {}
     except DomainError:
         resolved = {}
-    now = time.time() if now is None else now
     counts, stages = _stages(db, task, resolved)
     events = db.rows(
         "SELECT version,kind,payload_json,created_at FROM events WHERE aggregate_id=? AND version>? ORDER BY version LIMIT 100",

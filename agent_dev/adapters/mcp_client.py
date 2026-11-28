@@ -12,7 +12,7 @@ import ssl
 import threading
 import time
 from collections import OrderedDict, deque
-from typing import NoReturn
+from typing import Any, NoReturn, cast
 from urllib.parse import urlencode, urlsplit
 
 from agent_dev.adapters.stdio_transport import StdioTransport, TransportTimeout
@@ -91,7 +91,47 @@ def request_remote(
     timeout: float = 30,
     local=False,
     cancel=None,
+) -> tuple[int, dict, Any]:
+    status, response_headers, value = _exchange(
+        url,
+        payload=payload,
+        form=form,
+        headers=headers,
+        method=method,
+        timeout=timeout,
+        local=local,
+        cancel=cancel,
+    )
+    return status, response_headers, cast(Any, value)
+
+
+def request_bytes(url, *, max_bytes: int, timeout: float = 30, local=False) -> bytes:
+    """The body of a 200 GET, read up to ``max_bytes`` (T-28 design assets). Same address checks
+    as ``request_remote``: one DNS lookup, TLS against the host name, redirects refused."""
+    _status, _headers, value = _exchange(
+        url, timeout=timeout, local=local, raw=True, max_bytes=max_bytes
+    )
+    if not isinstance(value, bytes):
+        fail("자료를 받지 못했습니다.")
+    return value
+
+
+def _exchange(
+    url,
+    *,
+    payload=None,
+    form=None,
+    headers=None,
+    method="GET",
+    timeout: float = 30,
+    local=False,
+    cancel=None,
+    raw=False,
+    max_bytes=MAX_BYTES,
 ):
+    """One request to the address ``remote_address`` checked (no second DNS lookup, TLS checked
+    against the original host name, redirects refused). ``raw`` returns the body bytes of a 200
+    response, read up to ``max_bytes``."""
     deadline = time.monotonic() + timeout
     parsed, ip, port = remote_address(url, local=local, timeout=timeout)
     connection = http.client.HTTPConnection(parsed.hostname, port, timeout=timeout)
@@ -159,6 +199,15 @@ def request_remote(
             fail("MCP 응답 오류 또는 허용되지 않은 리다이렉트입니다.")
         media = response.getheader("Content-Type", "").split(";")[0]
         response_headers = dict(response.getheaders())
+        if raw:
+            if response.status != 200:
+                fail("자료를 받지 못했습니다.")
+            body = response.read(max_bytes + 1)
+            if time.monotonic() >= deadline:
+                raise TransportTimeout()
+            if len(body) > max_bytes:
+                fail("받은 자료가 크기 한도를 넘었습니다.", ErrorCode.INVALID_INPUT)
+            return response.status, response_headers, body
         if media == "text/event-stream":
             chunks, total = [], 0
             while True:

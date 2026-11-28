@@ -18,7 +18,7 @@ from pathlib import Path, PurePosixPath
 from typing import NoReturn
 from zipfile import ZIP_DEFLATED, BadZipFile, ZipFile
 
-from agent_dev.adapters.secrets import registered_secrets
+from agent_dev.adapters.secrets import strict_secrets
 from agent_dev.adapters.state.sqlite.database import Database
 from agent_dev.adapters.workspace import configuration_root, metadata
 from agent_dev.domain.content import canonical as canonical_json
@@ -28,6 +28,8 @@ from agent_dev.domain.errors import DomainError, ErrorCode
 MAX_BYTES = 512 * 1024 * 1024
 MAX_FILE = 64 * 1024 * 1024
 MAX_FILES = 10000
+# How long a capture waits for another writer before it gives up (tests shorten it).
+BUSY_TIMEOUT_SECONDS = 10
 DB_PATHS = {"canonical": ".agent-dev/state.db", "studio": ".agent-dev/studio/studio.db"}
 V3_TABLES = {
     "handoff_imports",
@@ -111,6 +113,18 @@ def safe_name(name):
     ):
         return
     if (
+        len(path.parts) == 3
+        and path.parts[:2] == (".agent-dev", "design-approvals")
+        and re.fullmatch(r"[a-f0-9]{64}\.json", path.name)
+    ):
+        return
+    if (
+        len(path.parts) == 3
+        and path.parts[:2] == (".agent-dev", "design-assets")
+        and re.fullmatch(r"[a-f0-9]{64}\.(png|jpg|webp|html)", path.name)
+    ):
+        return
+    if (
         len(path.parts) == 4
         and path.parts[:2] == (".agent-dev", "integration-artifacts")
         and re.fullmatch(r"[A-Za-z0-9_-]{1,100}", path.parts[2])
@@ -172,7 +186,8 @@ def validate_database(path, secrets=(), *, kind="canonical", progress=lambda: No
                 }
                 if kind == "studio":
                     version = sql.execute("PRAGMA user_version").fetchone()[0]
-                    required = known
+                    # comment_kinds came later (T-17); a backup without it has only change requests.
+                    required = known - {"comment_kinds"}
                     supported = {1}
                 else:
                     if "schema_versions" not in tables:
@@ -287,14 +302,13 @@ def _quiescent(sql, kind, self_request=None):
             "SELECT 1 FROM jobs WHERE state IN('queued','running') LIMIT 1"
         ).fetchone()
     else:
-        busy = any(
+        from agent_dev.adapters.state.sqlite.safety import live_commands
+
+        # A command row whose lease ended was left by a stopped process (T-54): not activity.
+        busy = live_commands(sql, now, own_key) > 0 or any(
             sql.execute(query, parameters).fetchone()
             for query, parameters in [
                 ("SELECT 1 FROM tasks WHERE state IN('running','verifying') LIMIT 1", ()),
-                (
-                    "SELECT 1 FROM commands WHERE state IN('queued','running') AND key<>? LIMIT 1",
-                    (own_key,),
-                ),
                 ("SELECT 1 FROM phase_attempts WHERE state IN('queued','running') LIMIT 1", ()),
             ]
         )
@@ -317,10 +331,13 @@ def _quiescent(sql, kind, self_request=None):
         reject("Workspace has active execution/jobs or leases; finish/recover it before backup.")
 
 
-def _portable_artifacts(workspace, canonical, *, progress=lambda: None, cache=None):
+def _portable_artifacts(
+    workspace, canonical, *, progress=lambda: None, cache=None, strict=False
+):
     """Only cache records with validated content and persisted read provenance are portable.
 
-    Records are keyed by their logical ``.agent-dev/<folder>/...`` bundle path.
+    Records are keyed by their logical ``.agent-dev/<folder>/...`` bundle path. Approved design
+    assets (T-28) are bytes; ``strict`` (restore) also refuses assets no approval refers to.
     """
     cache = workspace / ".agent-dev" if cache is None else cache
     boundary = workspace if cache.is_relative_to(workspace) else cache
@@ -404,7 +421,93 @@ def _portable_artifacts(workspace, canonical, *, progress=lambda: None, cache=No
                 ):
                     reject("Design reference digest or source provenance differs.")
             records[name] = value
+    required = set()
+    if canonical:
+        # Every profile version: a handoff can freeze an earlier one that a run still uses.
+        for row in Database(canonical, read_only=True).rows(
+            "SELECT content_json FROM project_profile_versions"
+        ):
+            value = json.loads(row["content_json"]).get("approved_designs", [])
+            required.update(str(key) for key in value if isinstance(value, list))
+    _approved_designs(cache, boundary, records, progress, strict, required)
     return records
+
+
+def _approved_designs(cache, boundary, records, progress, strict, required=()):
+    """Approved designs (T-28): each record matches its digest and the integration reads it was
+    made from; each asset matches its hash name, type and size. A hash proves integrity only;
+    the approval itself is the profile revision and this record."""
+    from agent_dev.adapters import design_assets
+
+    approvals, assets = cache / "design-approvals", cache / "design-assets"
+    for base in (approvals, assets):
+        if base.is_symlink():
+            reject("Artifact directory contains a symlink.")
+    referenced = set()
+    for path in sorted(approvals.glob("*")) if approvals.exists() else []:
+        progress()
+        if path.is_symlink():
+            reject("Artifact contains a symlink.")
+        if not path.is_file() or path.suffix != ".json":
+            continue
+        _regular(path, boundary)
+        if path.stat().st_size > 1_000_000:
+            reject("Artifact exceeds the size limit.")
+        value = json.loads(path.read_text(encoding="utf-8"))
+        if (
+            not isinstance(value, dict)
+            or value.get("trust") != "untrusted_data"
+            or value.get("id") != path.stem
+            or digest({k: v for k, v in value.items() if k != "id"}) != path.stem
+            or not isinstance(value.get("structure"), dict)
+            or not isinstance(value.get("assets"), list)
+        ):
+            reject("Approved design digest or provenance differs.")
+        for entry in value["structure"].values():
+            source = records.get(
+                ".agent-dev/integration-artifacts/"
+                + str(value.get("connection_id"))
+                + "/"
+                + str(entry.get("digest") if isinstance(entry, dict) else "")
+                + ".json"
+            )
+            if not source or not (
+                entry.get("content") == source.get("content")
+                or entry.get("truncated") is True
+                and isinstance(entry.get("content"), str)
+                and canonical_json(source.get("content")).encode().startswith(
+                    entry["content"].encode()
+                )
+            ):
+                reject("Approved design source provenance differs.")
+        for asset in value["assets"]:
+            name = asset.get("name") if isinstance(asset, dict) else None
+            if not isinstance(name, str) or not re.fullmatch(r"[a-f0-9]{64}\.(png|jpg|webp|html)", name):
+                reject("Approved design asset name is invalid.")
+            source = assets / name
+            if source.is_symlink() or not source.is_file():
+                reject("Approved design asset is missing.")
+            _regular(source, boundary)
+            if source.stat().st_size > 5 * 1024 * 1024:
+                reject("Artifact exceeds the size limit.")
+            data = source.read_bytes()
+            try:
+                design_assets.verify(data, name)
+            except DomainError:
+                reject("Approved design asset differs from its name.")
+            referenced.add(name)
+            records[".agent-dev/design-assets/" + name] = data
+        records[".agent-dev/design-approvals/" + path.name] = value
+    missing = {key for key in required if ".agent-dev/design-approvals/" + key + ".json" not in records}
+    if missing:
+        reject("An approved design the project uses is missing.")
+    # Assets no record refers to (an interrupted approval) are left out of a new backup; a bundle
+    # that carries one is refused on restore.
+    for path in sorted(assets.glob("*")) if assets.exists() else []:
+        if path.is_symlink():
+            reject("Artifact contains a symlink.")
+        if strict and path.is_file() and path.name not in referenced:
+            reject("Bundle contains an approved design asset no approval refers to.")
 
 
 def create_bundle(root: Path, destination: Path, *, self_request=None, capture_guard=None):
@@ -438,7 +541,7 @@ def create_bundle(root: Path, destination: Path, *, self_request=None, capture_g
         _regular(path, database_boundary)
     if self_request and "canonical" not in databases:
         reject("Web backup identity requires its canonical command database.")
-    secrets = registered_secrets(root)
+    secrets = strict_secrets(root)  # D-20: the archive is checked against the full list only
     destination.parent.mkdir(parents=True, exist_ok=True)
     try:
         with tempfile.TemporaryDirectory(
@@ -521,12 +624,12 @@ def create_bundle(root: Path, destination: Path, *, self_request=None, capture_g
                             sqlite3.connect(
                                 source.as_uri() + "?mode=rw",
                                 uri=True,
-                                timeout=10,
+                                timeout=BUSY_TIMEOUT_SECONDS,
                                 isolation_level=None,
                             )
                         )
                     )
-                    sql.execute("PRAGMA busy_timeout=10000")
+                    sql.execute(f"PRAGMA busy_timeout={int(BUSY_TIMEOUT_SECONDS * 1000)}")
                     sql.execute("BEGIN IMMEDIATE")
                     _quiescent(sql, kind, self_request if kind == "canonical" else None)
                     writers[kind] = sql
@@ -599,7 +702,8 @@ def create_bundle(root: Path, destination: Path, *, self_request=None, capture_g
                 )
                 for name, value in records.items():
                     physical = cache / name.removeprefix(".agent-dev/")
-                    if json.loads(read(physical)) != value:
+                    current = read(physical)
+                    if (current if isinstance(value, bytes) else json.loads(current)) != value:
                         reject("Artifact changed during capture; retry when idle.")
                     boundary = workspace if cache.is_relative_to(workspace) else cache
                     add(name, source=physical, immutable=True, boundary=boundary)
@@ -715,7 +819,11 @@ def _manifest(archive):
     if manifest["format_version"] == 1:
         required.add(DB_PATHS["canonical"])
         if DB_PATHS["studio"] in paths or any(
-            "/design-references/" in p or "/integration-artifacts/" in p for p in paths
+            "/design-references/" in p
+            or "/integration-artifacts/" in p
+            or "/design-approvals/" in p
+            or "/design-assets/" in p
+            for p in paths
         ):
             reject("Format1 cannot contain Studio or integration caches.")
     else:
@@ -742,7 +850,12 @@ def _manifest(archive):
             e
             for e in entries
             if e["path"].startswith(
-                (".agent-dev/design-references/", ".agent-dev/integration-artifacts/")
+                (
+                    ".agent-dev/design-references/",
+                    ".agent-dev/integration-artifacts/",
+                    ".agent-dev/design-approvals/",
+                    ".agent-dev/design-assets/",
+                )
             )
         ]
         if (
@@ -807,8 +920,12 @@ def _stage(archive, stage):
             _regular(source, stage / "output")
             if content_digest(source.read_bytes()) != artifact["digest"]:
                 reject("Registered artifact is missing or its digest differs.")
-    _portable_artifacts(stage, canonical if canonical.exists() else None)
+    _portable_artifacts(stage, canonical if canonical.exists() else None, strict=True)
     for entry in manifest["entries"]:
+        if entry["path"].startswith(".agent-dev/design-assets/") and not entry["path"].endswith(
+            ".html"
+        ):
+            continue  # images: checked by hash and signature above, not text
         if entry["path"] not in DB_PATHS.values() and changed_secret(
             (stage / entry["path"]).read_text(encoding="utf-8", errors="replace"), ()
         ):

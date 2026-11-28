@@ -158,7 +158,7 @@ class SetupWeb:
                 self.send(handler, ai_write(parsed.path, payload, owner=self.token))
                 return
             if parsed.path in SETTINGS_WRITES:
-                self.send(handler, settings_write(parsed.path, payload))
+                self.send(handler, settings_write(self, parsed.path, payload))
                 return
             if parsed.path in {PRICES, PRICES + "/refresh"}:
                 from agent_dev.adapters import price_catalog
@@ -235,11 +235,13 @@ class SetupWeb:
                         )
                 result = ai_rules.overview(service.root)
             elif parsed.path in {"/api/setup/trust", "/api/setup/trust/approve"}:
-                from agent_dev.adapters import workspace_trust
+                from agent_dev.adapters import trust_review
 
                 if parsed.path.endswith("approve"):
-                    workspace_trust.trust(service.config)
-                result = workspace_trust.review(service.config)
+                    # Only what the user read: the digest of the list they saw (T-58).
+                    result = trust_review.approve(service.config, payload.get("digest"), "local-user")
+                else:
+                    result = trust_review.review(service.config)
             elif parsed.path in {"/api/setup/hooks", "/api/setup/hooks/approve"}:
                 from agent_dev.adapters import ai_hooks
 
@@ -287,10 +289,11 @@ class SetupWeb:
 
 # The automatic price list of API models (adapters/price_catalog.py): status, setting, refresh.
 PRICES = "/api/setup/prices"
-SETTINGS_READS = {"/api/settings/global", "/api/settings/effective"}
+SETTINGS_READS = {"/api/settings/global", "/api/settings/effective", "/api/settings/projects"}
 SETTINGS_WRITES = {
     "/api/settings/global",
     "/api/settings/apply-global",
+    "/api/settings/apply-global/preview",  # computes only; behind the token like every POST
     "/api/settings/connections",
     "/api/settings/connections/disable",
     "/api/settings/connections/bind",
@@ -324,6 +327,10 @@ def first_shared_ai(root, result):
 
     if GlobalAi().read()["revision"]:
         return result
+    from agent_dev.adapters.workspace_trust import is_trusted
+
+    if not is_trusted(root):  # a cloned folder's tools never become everyone's unreviewed (T-58)
+        return dict(result, shared_ai={"skipped": "trust_required"})
     report = ai_tools_service.import_project(root, apply=True)
     return dict(result, settings=ProjectSetup(root).read(), shared_ai=report)
 
@@ -331,14 +338,20 @@ def first_shared_ai(root, result):
 def ai_write(path, payload, owner=None):
     """AI tools screen; key values are accepted but never returned."""
     from agent_dev.adapters import ai_tools_service as service
+    from agent_dev.adapters.global_ai import GlobalAi
 
     if path == "/api/settings/ai":
         return service.save(payload["values"], payload["expected_revision"])
     if path == "/api/settings/ai/auth-check":
-        return {"auth": service.check_auth()}
+        return {"auth": service.check_auth(), "gemini_login": service.gemini_login_state()}
     if path == "/api/settings/ai/key":
         keys = service.set_key(payload["name"], payload.get("value"), delete=payload.get("delete") is True)
-        return {"keys": keys, "key_sources": service.key_sources()}
+        return {
+            "keys": keys,
+            "key_sources": service.key_sources(),
+            "auth": GlobalAi().auth(),
+            "gemini_login": service.gemini_login_state(),
+        }
     if path == "/api/settings/ai/import":
         return service.import_project(Path(payload["root"]), apply=payload.get("apply") is True)
     operation = {"login": "start", "login-status": "status", "login-cancel": "cancel"}[
@@ -347,15 +360,67 @@ def ai_write(path, payload, owner=None):
     return service.login(operation, payload, owner=owner)
 
 
+def settings_target(web, requested):
+    """The project a shared-settings apply may act on: this workspace or a registered project.
+
+    One procedure for the project list, effective values, preview and apply: an absolute path,
+    resolved, that is the current workspace or in the registry; the configuration location is
+    chosen by the server (the remembered one for other projects), and the source folder that
+    service resolves must be the requested one.
+    """
+    from agent_dev.adapters.workspace_registry import configuration_for, roots
+
+    current = ProjectSetup(web.root)
+    if requested in (None, ""):
+        return current
+    if not isinstance(requested, str) or not Path(requested).is_absolute():
+        raise DomainError(ErrorCode.INVALID_INPUT, "반영할 프로젝트 경로가 올바르지 않습니다.")
+    path = Path(requested).expanduser().resolve()
+    if path == Path(current.root).resolve():
+        return current
+    if str(path) not in {str(Path(root).expanduser().resolve()) for root in roots()}:
+        raise DomainError(ErrorCode.INVALID_INPUT, "등록되지 않은 프로젝트입니다. 프로젝트 설정에서 먼저 등록해주세요.")
+    if not path.is_dir():
+        raise DomainError(ErrorCode.INVALID_INPUT, "프로젝트 폴더가 없거나 이동되었습니다.")
+    service = ProjectSetup(configuration_for(str(path)))
+    if Path(service.root).resolve() != path:
+        raise DomainError(ErrorCode.INVALID_INPUT, "프로젝트 설정 위치가 이 폴더와 맞지 않습니다.")
+    return service
+
+
+def settings_projects(web):
+    """Registered projects with whether the latest shared settings still need applying."""
+    from agent_dev.adapters.workspace_registry import project_list
+
+    listing = project_list(web.root)
+    rows = []
+    for row in listing["projects"]:
+        row: dict[str, object] = {**row, "pending_global": False, "applied_global_revision": None, "profile_version": None}
+        if row.get("available"):
+            try:
+                effective = settings_target(web, row["root"]).effective()
+                row.update(
+                    pending_global=effective["pending_global"],
+                    applied_global_revision=(effective["applied"] or {}).get("global_revision"),
+                    profile_version=effective["profile_version"],
+                )
+            except (OSError, ValueError, KeyError, RuntimeError, DomainError, sqlite3.Error) as exc:
+                row.update(available=False, error=str(exc))
+        rows.append(row)
+    return {"active_root": listing["active_root"], "projects": rows}
+
+
 def settings_read(web, parsed):
     """Shared settings, connection definitions and locations; never credential values."""
     from agent_dev.adapters.global_settings import GlobalSettings
     from agent_dev.adapters.shared_integrations import SharedIntegrations
     from agent_dev.adapters.workspace_locator import location_report
 
+    if parsed.path == "/api/settings/projects":
+        return settings_projects(web)
     if parsed.path == "/api/settings/effective":
-        root = Path(parse_qs(parsed.query).get("root", [str(web.root)])[0])
-        return dict(ProjectSetup(root).effective(), location=location_report(root))
+        service = settings_target(web, parse_qs(parsed.query).get("root", [""])[0])
+        return dict(service.effective(), root=str(service.root), location=location_report(Path(service.root)))
     return {
         "token": web.token,
         "settings": GlobalSettings().read(),
@@ -364,7 +429,7 @@ def settings_read(web, parsed):
     }
 
 
-def settings_write(path, payload):
+def settings_write(web, path, payload):
     """Each route calls the P3/P4/P6 service; no settings logic lives in the web layer."""
     from agent_dev.adapters import storage_migration
     from agent_dev.adapters.global_settings import GlobalSettings
@@ -374,12 +439,23 @@ def settings_write(path, payload):
 
     if path == "/api/settings/global":
         return GlobalSettings().save(payload["values"], payload["expected_revision"])
-    if path == "/api/settings/apply-global":
-        result = ProjectSetup(Path(payload["root"])).apply_global(
+    if path == "/api/settings/apply-global/preview":
+        return settings_target(web, payload["root"]).apply_global_preview(
             payload["global_revision"],
             payload["expected_revision"],
             overrides=payload.get("overrides"),
             templates=payload.get("templates") is True,
+        )
+    if path == "/api/settings/apply-global":
+        digest_value = payload.get("preview_digest")
+        if digest_value is not None and not isinstance(digest_value, str):
+            raise DomainError(ErrorCode.INVALID_INPUT, "미리보기 정보가 올바르지 않습니다.")
+        result = settings_target(web, payload["root"]).apply_global(
+            payload["global_revision"],
+            payload["expected_revision"],
+            overrides=payload.get("overrides"),
+            templates=payload.get("templates") is True,
+            preview_digest=digest_value,
         )
         return {k: result[k] for k in ("profile_version", "global_revision", "warnings")}
     if path == "/api/settings/storage/plan":
@@ -434,8 +510,7 @@ def worktree_cleanup(root, apply, selected):
 
 def cli_login_request(service, operation, payload, owner=None):
     """App-private CLI login: commands come from the saved runner settings only."""
-    from agent_dev.adapters import cli_login, workspace_trust
-    from agent_dev.adapters.project_setup import auth_probe
+    from agent_dev.adapters import cli_auth, cli_login, workspace_trust
 
     runners = service.read()["ai"]["runners"]
     folder = getattr(service, "config", getattr(service, "root", None))
@@ -452,7 +527,7 @@ def cli_login_request(service, operation, payload, owner=None):
         return str(runners.get(provider, {}).get("command") or provider.removesuffix("_cli"))
 
     if operation == "cli-auth":
-        return {p: auth_probe(p, command(p)) for p in cli_login.LOGIN_ARGS}
+        return {p: cli_auth.auth_probe(p, command(p)) for p in cli_login.LOGIN_ARGS}
     if operation == "cli-login":
         provider = str(payload.get("provider", ""))
         return cli_login.start(
@@ -462,5 +537,5 @@ def cli_login_request(service, operation, payload, owner=None):
         payload.get("job_id"), owner=owner_scope
     )
     if job["done"]:
-        job["logged_in"] = cli_login.auth_result(job["job_id"], auth_probe, owner=owner_scope)
+        job["logged_in"] = cli_login.auth_result(job["job_id"], cli_auth.auth_probe, owner=owner_scope)
     return job

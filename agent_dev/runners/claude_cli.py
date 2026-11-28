@@ -2,15 +2,15 @@
 
 from __future__ import annotations
 
-import subprocess
 from copy import deepcopy
 from pathlib import Path
 
-from agent_dev.adapters.windows_launch import windows_command
-from agent_dev.core.cli_home import RUNNER_NOTE, claude_settings_file, isolated_environment
+from agent_dev.core.cli_home import RUNNER_NOTE, claude_settings_file
 from agent_dev.core.models import AgentConfig, PipelineStep, Task
 from agent_dev.core.paths import PROJECT_ROOT
+from agent_dev.domain.errors import DomainError, ErrorCode
 from agent_dev.domain.model_routing import select_model
+from agent_dev.domain.session_ids import valid as valid_session
 from agent_dev.runners.common import (
     ClaudeUsageLimitError,
     ensure_mcp_servers,
@@ -18,7 +18,12 @@ from agent_dev.runners.common import (
     load_cli_env_files,
     resolve_project_path,
 )
-from agent_dev.storage.process_registry import ProcessRegistry
+
+# No user/project/local settings file: only the --settings file below (managed policy still
+# applies on its own). Always passed, exactly once; not configurable.
+SETTING_SOURCES = ""
+# Isolation options only the runner sets; extra_args may not repeat or override them.
+RUNNER_ONLY_OPTIONS = frozenset({"--setting-sources", "--strict-mcp-config", "--settings", "--append-system-prompt"})
 
 
 class ClaudeResumeUnavailableError(RuntimeError):
@@ -40,6 +45,7 @@ class ClaudeCliRunner:
         self.inline_instruction = config.get("inline_instruction", "Return one Harness Control JSON result. Follow the approved phase scope.\n")
         self.collect_usage = bool(config.get("collect_usage", False))
         self.last_usage = {}
+        self.last_usage_detail = {}
         # Set per invocation by the caller; last_session_id is read back after run().
         self.resume_session_id = ""
         self.last_session_id = ""
@@ -57,6 +63,8 @@ class ClaudeCliRunner:
         ]
         self.inject_shared_mcp = bool(config.get("inject_shared_mcp", True))
         self.required_mcp_servers = dict(config.get("required_mcp_servers", {}))
+        # This workspace's credential files and folders (paths only), denied to the tools (T-30).
+        self.sensitive_locations = dict(config.get("sensitive_locations") or {})
 
     def isolation_args(self) -> list[str]:
         """DevRoster MCP servers, app-private settings, no project instruction files."""
@@ -64,39 +72,39 @@ class ClaudeCliRunner:
         shared = PROJECT_ROOT / ".mcp.json"
         if self.inject_shared_mcp and shared.is_file() and str(shared) not in self.mcp_config:
             args.extend(["--mcp-config", str(shared)])
-        args.append("--strict-mcp-config")
-        if self.supports_option("--setting-sources"):
-            args.extend(["--setting-sources", "user"])
+        args.extend(["--strict-mcp-config", "--setting-sources", SETTING_SOURCES])
         # claudeMdExcludes keeps project CLAUDE.md/AGENTS.md/rules out even with OAuth
         # login (--bare would need an API key); the internal note replaces them.
         args.extend(
             [
                 "--settings",
-                str(claude_settings_file(self.workspace_path, PROJECT_ROOT, *self.add_dirs)),
+                str(
+                    claude_settings_file(
+                        self.workspace_path,
+                        PROJECT_ROOT,
+                        *self.add_dirs,
+                        work_roots=[self.workspace_path, *self.add_dirs],
+                        sensitive=self.sensitive_locations,
+                    )
+                ),
                 "--append-system-prompt",
                 RUNNER_NOTE,
             ]
         )
         return args
 
-    def supports_option(self, option: str) -> bool:
-        if getattr(self, "_help_text", None) is None:
-            try:
-                completed = subprocess.run(
-                    windows_command([self.command, "--help"]),
-                    env=isolated_environment(self.process_env),
-                    capture_output=True,
-                    text=True, encoding="utf-8", errors="replace",
-                    timeout=15,
-                    check=False,
-                )
-                self._help_text = completed.stdout + completed.stderr
-            except Exception:  # noqa: BLE001 - best effort; skip optional flags when unknown
-                self._help_text = ""
-        return option in self._help_text
+    def check_extra_args(self) -> None:
+        """The isolation options appear once, from isolation_args(); extra_args (changed by
+        callers after construction) may not add them in either `--x v` or `--x=v` form."""
+        for arg in self.extra_args:
+            if str(arg).split("=", 1)[0] in RUNNER_ONLY_OPTIONS:
+                raise DomainError(ErrorCode.POLICY_VIOLATION, "실행 인수에 격리 설정 옵션을 직접 넣을 수 없습니다.")
 
     def run(self, task: Task, agent: AgentConfig, step: PipelineStep, prompt: str) -> str:
+        self.check_extra_args()
         self.last_usage = {}
+        self.last_usage_detail = {}
+        self.call_started = False  # True once the provider process exists (a call that counts).
         self.last_session_id = ""
         self.last_selection = select_model(self.model_config, task.to_dict(), step.step_id)
         self.ensure_required_mcp_servers(step)
@@ -116,6 +124,8 @@ class ClaudeCliRunner:
         if self.last_selection["effort"]:
             command.extend(["--effort", self.last_selection["effort"]])
         if self.resume_session_id:
+            if not valid_session(self.resume_session_id):
+                raise DomainError(ErrorCode.POLICY_VIOLATION, "이어하기 대화 ID 형식이 올바르지 않아 실행하지 않았습니다.")
             command.extend(["--resume", self.resume_session_id])
         for path in self.add_dirs:
             command.extend(["--add-dir", str(path)])
@@ -124,67 +134,21 @@ class ClaudeCliRunner:
         command.extend(self.isolation_args())
         command.extend(self.extra_args)
 
-        if self.lease_config:
-            import os
-            import sys
+        from agent_dev.runners import process as lifecycle
 
-            from agent_dev.adapters import process_guard
-            grant = self.lease_config
-            command = [sys.executable, process_guard.__file__, "--parent", str(os.getpid()),
-                       "--db", grant["db"], "--resource", grant["resource"],
-                       "--holder", grant["holder"], "--token", str(grant["token"]), "--", *command]
-
-        process = subprocess.Popen(
-            windows_command(command),
-            env=isolated_environment(self.process_env),
-            cwd=self.workspace_path,
-            text=True, encoding="utf-8", errors="replace",
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-        )
-        registry = ProcessRegistry(Path(self.process_registry_path)) if self.process_registry_path else ProcessRegistry()
-        registry.register(
-            task_id=task.task_id,
-            phase=step.step_id,
-            pid=process.pid,
-            command=command,
-            kind="claude_cli",
-        )
-        try:
-            live = getattr(self, "live_log", None)
-            if live is not None:
-                from agent_dev.runners.common import stream_communicate
-
-                stdout, stderr = stream_communicate(process, instruction, self.timeout_seconds, live.write)
-            else:
-                stdout, stderr = process.communicate(input=instruction, timeout=self.timeout_seconds)
-        except subprocess.TimeoutExpired:
-            # Give the lease supervisor a chance to terminate the provider tree.
-            process.terminate()
-            try:
-                process.communicate(timeout=5)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.communicate()
-            raise
-        except KeyboardInterrupt:
-            process.terminate()
-            try:
-                process.communicate(timeout=5)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.communicate()
-            raise
-        finally:
-            registry.unregister(process.pid)
-
-        if process.returncode != 0:
+        live = getattr(self, "live_log", None)
+        run = lifecycle.launch(
+            self, command, kind="claude_cli", task_id=task.task_id, phase=step.step_id,
+            input_text=instruction, on_line=live.write if live is not None else None,
+        )  # fmt: skip
+        stdout, stderr = run.stdout, run.stderr
+        if run.returncode != 0:
+            self._keep_usage(stdout)  # A failed run may still report what it used.
             message = "\n".join(
                 [
                     "Claude CLI execution failed.",
                     f"Command: {' '.join(command[:2])} ...",
-                    f"Return Code: {process.returncode}",
+                    f"Return Code: {run.returncode}",
                     "stdout:",
                     stdout.strip() or "(empty)",
                     "stderr:",
@@ -197,12 +161,34 @@ class ClaudeCliRunner:
                 raise ClaudeResumeUnavailableError(message)
             raise RuntimeError(message)
         if self.collect_usage:
-            from agent_dev.runners.usage import claude_result, claude_session
+            from agent_dev.runners.usage import claude_detail, claude_result, claude_session
 
             result, self.last_usage = claude_result(stdout)
             self.last_session_id = claude_session(stdout)
+            self.last_usage_detail = claude_detail(
+                stdout,
+                self.last_selection.get("model", ""),
+                resumed=bool(self.resume_session_id),
+                session=self.last_session_id,
+            )
             return result
         return stdout.strip()
+
+    def _keep_usage(self, stdout):
+        """Usage the provider reported in ``stdout`` of a run that did not succeed; never guessed."""
+        if isinstance(stdout, bytes):
+            stdout = stdout.decode("utf-8", "replace")
+        if not self.collect_usage or not stdout:
+            return
+        from agent_dev.runners.usage import claude_detail, claude_result
+
+        try:
+            self.last_usage = claude_result(stdout)[1]
+            self.last_usage_detail = claude_detail(
+                stdout, self.last_selection.get("model", ""), resumed=bool(self.resume_session_id)
+            )
+        except (ValueError, TypeError, AttributeError):
+            pass
 
     def ensure_required_mcp_servers(self, step: PipelineStep) -> None:
         ensure_mcp_servers(

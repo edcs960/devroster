@@ -10,6 +10,7 @@ moves task state or relaxes publish gates.
 
 from __future__ import annotations
 
+import bisect
 import json
 import os
 import re
@@ -20,7 +21,8 @@ from typing import NoReturn
 from agent_dev.adapters.bounded_process import run_bounded
 from agent_dev.adapters.source_explorer import forbidden
 from agent_dev.adapters.state.sqlite.store import WorkflowRepository, identifier
-from agent_dev.adapters.worktrees import WorktreeManager
+from agent_dev.adapters.worktrees import WorktreeManager, foreign_commits
+from agent_dev.domain import weakening_signals as weakening
 from agent_dev.domain.content import content_digest, digest, redact
 from agent_dev.domain.errors import DomainError, ErrorCode
 
@@ -97,17 +99,24 @@ def _private(root: Path, path: str) -> bool:
     return False
 
 
+def _whole(raw: bytes) -> bytes:
+    """Only NUL-terminated records: a list cut by a read limit loses its partial last name."""
+    return raw[: raw.rfind(b"\0") + 1]
+
+
 def _name_status(raw: bytes):
-    fields = raw.split(b"\0")
+    fields = _whole(raw).split(b"\0")
     index = 0
     while index < len(fields) and fields[index]:
         status = fields[index].decode("ascii", "replace")
-        if status[:1] in {"R", "C"}:
+        width = 3 if status[:1] in {"R", "C"} else 2
+        if index + width >= len(fields) or not all(fields[index + 1 : index + width]):
+            return  # record cut by the read limit
+        if width == 3:
             yield status[:1], fields[index + 1], fields[index + 2]
-            index += 3
         else:
             yield status[:1], None, fields[index + 1]
-            index += 2
+        index += width
 
 
 class ReviewContext:
@@ -166,7 +175,7 @@ def _entries(root, binding):
     else:
         raw, cut = _bounded(root, ["ls-files", "-z", "--others", "--exclude-standard", "--"], budget)
         truncated |= cut
-        for name in raw.split(b"\0"):
+        for name in _whole(raw).split(b"\0"):
             if name:
                 yield "untracked", "A", None, name
     if truncated:
@@ -439,6 +448,16 @@ def bootstrap(context: ReviewContext):
     }
 
 
+def _foreign(context):
+    """Modules whose task branch holds commits DevRoster did not make (warning only)."""
+    found = {}
+    for module in sorted(context.bindings):
+        result = foreign_commits(context.bindings[module], context.task_id, context.secrets)
+        if result["count"] or result.get("error"):
+            found[module] = dict(result, commits=[dict(c, subject=context.public(c["subject"])) for c in result["commits"]])
+    return found
+
+
 def evidence(context: ReviewContext):
     collected = collect(context)
     return {
@@ -447,7 +466,256 @@ def evidence(context: ReviewContext):
         "verification": verification_state(context),
         "publish": _publish(context),
         "decisions": _decisions(context, collected),
+        "foreign_commits": _foreign(context),
     }
+
+
+SIGNAL_TEXT = 200
+# A run of 40+ base64 characters anywhere in a line (key bodies are often quoted, joined with
+# "\n" + or indented); long hashes are hidden too, which only costs example text.
+_KEY_CHUNK = re.compile(r"[A-Za-z0-9+/]{40,}")
+_KEY_TAIL = re.compile(r"[A-Za-z0-9+/]{1,80}={0,2}")
+_KEY_BEGIN = re.compile(r"-----BEGIN [A-Z ]{0,40}PRIVATE KEY-----")
+_KEY_END = re.compile(r"-----END [A-Z ]{0,40}PRIVATE KEY-----")
+
+
+def _multi_line_spans(text, secrets):
+    """Spans of registered multi-line secrets and private key blocks in ``text``, found in
+    one forward pass; a key block without its END line runs to the end of the text."""
+    spans = []
+    for secret in secrets:
+        start = text.find(secret)
+        while start != -1:
+            spans.append((start, start + len(secret)))
+            start = text.find(secret, start + len(secret))
+    position = 0
+    while True:
+        begin = _KEY_BEGIN.search(text, position)
+        if begin is None:
+            break
+        end = _KEY_END.search(text, begin.end())
+        if end is None:
+            spans.append((begin.start(), len(text)))
+            break
+        spans.append((begin.start(), end.end()))
+        position = end.end()
+    return spans
+
+
+def _mask_lines(context, lines):
+    """Mask one side of a file's changed lines before any rule or example sees them.
+
+    Each line is masked on its own (single-line secrets and tokens). Lines touched by a
+    registered multi-line secret or a private key block spanning consecutive lines are hidden
+    whole, as are lines holding any line of a registered multi-line secret or a bare key
+    chunk, because an unchanged neighbour may have split the block out of this diff.
+    Linear in the size of the lines."""
+    multi = [secret for secret in context.secrets if secret and "\n" in secret]
+    fragments = {part.strip() for secret in multi for part in secret.splitlines() if part.strip()}
+    hidden, run = set(), []
+
+    def flush():
+        if run:
+            text = "\n".join(t for _, t, _ in run)
+            starts, offset = [], 0
+            for _, t, _ in run:
+                starts.append(offset)
+                offset += len(t) + 1
+            # Mark covered line ranges, then sweep once (overlapping spans cost nothing extra).
+            marks = [0] * (len(run) + 1)
+            for begin, end in _multi_line_spans(text, multi):
+                first = bisect.bisect_right(starts, begin) - 1
+                last = bisect.bisect_right(starts, max(begin, end - 1)) - 1
+                if last > first or end == len(text):
+                    marks[first] += 1
+                    marks[last + 1] -= 1
+            depth = 0
+            for index in range(len(run)):
+                depth += marks[index]
+                if depth:
+                    hidden.add(run[index][2])
+        run.clear()
+
+    for position, (number, text) in enumerate(lines):
+        if run and number != run[-1][0] + 1:
+            flush()
+        run.append((number, text, position))
+    flush()
+    chunks = {lines[p][0] for p in range(len(lines)) if _KEY_CHUNK.search(lines[p][1])}
+    # The last line of a key body is short; next to a hidden key line, a line of nothing but
+    # base64 (after quotes, "\n", + and commas) is part of the same body.
+    tails = {
+        number
+        for number, text in lines
+        if number not in chunks
+        and {number - 1, number + 1} & chunks
+        and _KEY_TAIL.fullmatch(re.sub(r"\\n|[\s\"'`+,;]", "", text))
+    }
+    masked = []
+    for position, (number, text) in enumerate(lines):
+        if position in hidden or number in chunks or number in tails or any(f in text for f in fragments):
+            masked.append((number, "****"))
+        else:
+            masked.append((number, context.public(text)))
+    return masked
+
+
+def _final_entries(root, base):
+    """Base (or HEAD) against the working tree, then untracked files: the change's final state."""
+    raw, cut = _bounded(root, ["diff", *_DIFF, "--name-status", "-z", base, "--"], MAX_NAME_BYTES)
+    for status, old, new in _name_status(raw):
+        yield ("A" if status == "C" else status), (None if status == "C" else old), new
+    if cut:
+        yield None, None, None
+        return
+    raw, cut = _bounded(root, ["ls-files", "-z", "--others", "--exclude-standard", "--"], MAX_NAME_BYTES)
+    for name in _whole(raw).split(b"\0"):
+        if name:
+            yield "U", None, name
+    if cut:
+        yield None, None, None
+
+
+def _final_patch(root, base, status, path, old_path, limit):
+    """(patch, incomplete, bytes read). A cut patch loses its last, partial line, so a
+    registered secret split by the cut is never shown half (masking needs whole values)."""
+    if status == "U":
+        try:
+            fd = os.open(root / path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        except OSError:
+            return b"", True, 0
+        with os.fdopen(fd, "rb") as handle:
+            data = handle.read(limit + 1)
+        read = len(data)
+        if read > limit or b"\0" in data[:8000]:
+            return b"", True, read
+        lines = data.splitlines(keepends=True) or [b""]
+        body = b"".join(b"+" + line if line.endswith(b"\n") else b"+" + line + b"\n" for line in lines)
+        return f"@@ -0,0 +1,{len(lines)} @@\n".encode() + body, False, read
+    paths = [old_path, path] if old_path else [path]
+    patch, cut = _bounded(root, ["diff", *_DIFF, "-U0", base, "--", *paths], limit)
+    read = len(patch)
+    if b"\nBinary files " in b"\n" + patch:
+        return b"", True, read
+    if cut:
+        patch = patch[: patch.rfind(b"\n") + 1]
+    return patch, cut, read
+
+
+def weakening_signals(context: ReviewContext):
+    """Test-weakening warnings over the final state of every module (display only, no gate)."""
+    changes, unchecked, budget, read, masks = [], 0, MAX_TOTAL_BYTES, 0, {}
+    for module in sorted(context.bindings):
+        root, binding, allowed = context.binding(module)
+        base = binding.get("base_commit") or "HEAD"
+        for status, old_raw, new_raw in _final_entries(root, base):
+            if new_raw is None:
+                unchecked += 1  # the name list itself was cut; the count is a lower bound
+                continue
+            path, ok = _decode(new_raw)
+            old_path, old_ok = _decode(old_raw) if old_raw else (None, True)
+            if not ok or not old_ok or status not in {"A", "M", "D", "R", "T", "U"}:
+                continue
+            if not _in_scope(path, allowed) or old_path and not _in_scope(old_path, allowed):
+                continue
+            # A path that is gone or no longer a regular file is never read, so only private
+            # names hide it; a symlink in its place (or its folder's) must not hide the loss.
+            if any(forbidden(part) for name in (path, old_path) if name for part in PurePosixPath(name).parts):
+                continue
+            if status not in {"D", "T"} and _private(root, path):
+                continue
+            kinds = {weakening.kind_of(path), weakening.kind_of(old_path)} - {None}
+            if not kinds:
+                continue
+            change = weakening.FileChange(module, path, "A" if status == "U" else status, old_path)
+            if kinds == {"asset"} or status == "T":
+                change.incomplete = status == "T" and "test" in kinds
+                changes.append(change)
+                continue
+            if budget <= 0 or read >= MAX_FILES * 3:
+                unchecked += 1
+                continue
+            patch, cut, used = _final_patch(root, base, status, path, old_path, min(MAX_FILE_BYTES, budget))
+            budget -= max(used, 1)
+            read += 1
+            for hunk in _hunks(patch):
+                for line in hunk["lines"]:
+                    if line["kind"] == "del":
+                        change.removed.append((line["old"], line["text"]))
+                    elif line["kind"] == "add":
+                        change.added.append((line["new"], line["text"]))
+            # Rules read the raw lines (masking must never hide a skip or a removed assertion);
+            # only what is shown is masked, with the whole side in view for multi-line secrets.
+            masks[(module, path)] = {
+                "old": dict(_mask_lines(context, change.removed)),
+                "new": dict(_mask_lines(context, change.added)),
+            }
+            whole = True
+            if "shared_config" in kinds:
+                change.sections, used, whole = _sections(root, base, status, path, old_path, min(MAX_FILE_BYTES, budget))
+                budget -= used
+            change.incomplete = cut or not whole
+            changes.append(change)
+    result = weakening.signals(changes, unchecked)
+    fragments = {
+        part.strip() for secret in context.secrets if secret and "\n" in secret for part in secret.splitlines() if part.strip()
+    }
+
+    def shown(text):
+        if any(f in text for f in fragments) or _KEY_CHUNK.search(text):
+            return "****"
+        return context.public(text)[:SIGNAL_TEXT]
+
+    for item in result["items"]:
+        side_masks = masks.get((item["module"], item["path"]), {})
+        for example in item["examples"]:
+            masked = side_masks.get(example["side"], {}).get(example["line"])
+            # Mask the whole line first, then cut, so a secret across the cut is never half-shown.
+            example["text"] = masked[:SIGNAL_TEXT] if masked is not None else shown(example["text"])
+        for key in ("path", "old_path"):
+            if isinstance(item.get(key), str):
+                item[key] = context.public(item[key])
+        if item.get("moved_to"):
+            item["moved_to"] = [context.public(p) for p in item["moved_to"]]
+        for key in ("names", "added_names"):
+            if item.get(key):
+                item[key] = [shown(n) for n in item[key]]
+    return result
+
+
+_SECTION = re.compile(r"^\s*\[([^\]\n]{1,200})\]")
+
+
+def _sections(root, base, status, path, old_path, limit):
+    """For pyproject.toml / setup.cfg: the [section] each line of the old and new file sits in,
+    so a changed value inside [tool.pytest...] counts even when the line names nothing."""
+    texts, used = {}, 0
+    if status not in {"A", "U"} and limit > 0:
+        raw, cut = _bounded(root, ["cat-file", "blob", f"{base}:{old_path or path}"], limit)
+        used += len(raw)
+        texts["old"] = None if cut else raw
+    remaining = limit - used
+    if status != "D" and remaining > 0:
+        try:
+            fd = os.open(root / path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            with os.fdopen(fd, "rb") as handle:
+                raw = handle.read(remaining + 1)
+            used += len(raw)
+            texts["new"] = None if len(raw) > remaining else raw
+        except OSError:
+            texts["new"] = None
+    sections = {}
+    whole = all(raw is not None for raw in texts.values()) and len(texts) == (status not in {"A", "U"}) + (status != "D")
+    for side, raw in texts.items():
+        if raw is None:
+            continue
+        current = ""
+        for number, line in enumerate(raw.decode("utf-8", "replace").splitlines(), 1):
+            match = _SECTION.match(line)
+            if match:
+                current = match.group(1)
+            sections[(side, number)] = current
+    return sections, used, whole
 
 
 def _text(value, label, limit=MAX_BODY, required=True):

@@ -10,9 +10,16 @@ class Element {
   setAttribute(name, value) { this.attributes[name] = value; }
   addEventListener() {}
 }
-const pages = ['home', 'traceability', 'changes', 'studio', 'ai', 'setup', 'agent', 'usage', 'review', 'workflows', 'integrations', 'references', 'source', 'wiki', 'messengers'];
-// Merged or secondary routes highlight their menu owner (개발 현황 → 작업실, 공통 설정 → 프로젝트 설정).
-const aliases = {dashboard: 'agent', settings: 'setup'};
+const pages = ['home', 'studio', 'agent', 'review', 'traceability', 'deliverables', 'wiki', 'source', 'usage', 'setup', 'workflows', 'integrations', 'references', 'ai', 'settings', 'messengers'];
+// Routes without their own item highlight their owner (개발 현황 → 작업실, 요구사항 변경 → 요구사항). T-24 (D-28).
+const aliases = {dashboard: 'agent', changes: 'traceability'};
+// T-24: five groups by scope, in this order, with these items.
+const GROUPS = [
+  ['홈', ['/home']], ['기획', ['/studio']],
+  ['개발', ['/agent', '/review', '/traceability', '/deliverables', '/wiki', '/source', '/usage']],
+  ['이 프로젝트 설정', ['/setup', '/workflows', '/integrations', '/references']],
+  ['모든 프로젝트 공통', ['/ai', '/settings', '/messengers']],
+];
 for (const pathname of [...[...pages, ...Object.keys(aliases)].flatMap(page => ['/' + page, '/' + page + '/']), '/', '/studio//', '/studio/unknown', '/unknown/']) {
   const body = new Element('body');
   const ctx = {
@@ -29,6 +36,25 @@ for (const pathname of [...[...pages, ...Object.keys(aliases)].flatMap(page => [
   assert.equal(selected.length, expected ? 1 : 0, pathname + ' has exactly the expected current link');
   if (expected) assert.equal(selected[0].href, '/' + expected, pathname + ' points to its canonical route');
   assert.deepEqual(links.map(link => link.href).sort(), pages.map(page => '/' + page).sort(), 'menu destinations remain allowlisted');
+  // Group headings and item order.
+  const nav = descendants(body).find(node => node.tag === 'nav');
+  const order = []; let group = null;
+  for (const child of nav.children) { if (child.tag === 'h2') { group = [child.textContent, []]; order.push(group); } else if (child.tag === 'a') group[1].push(child.href); }
+  assert.deepEqual(order, GROUPS, 'five scope groups in order');
+  const labels = links.map(link => descendants(link).find(node => node.tag === 'span' && node.children.length === 0 && node.textContent)?.textContent);
+  assert.deepEqual(labels, ['프로젝트 홈', 'Studio', '작업실', '변경 검토', '요구사항', '납품 문서', '위키 승인', '소스 탐색', '사용량·진행',
+    '프로젝트 설정', '개발 흐름 정의', '외부 도구 연결', '화면 참고 자료', 'AI 도구', '공통 설정', '메신저'], 'the 16 approved labels');
+}
+// The header shows "group / page" for every route, aliases included.
+for (const [route, crumbs] of [['/settings', ['모든 프로젝트 공통', '공통 설정']], ['/changes', ['개발', '요구사항']], ['/wiki', ['개발', '위키 승인']], ['/dashboard', ['개발', '작업실']], ['/workflows', ['이 프로젝트 설정', '개발 흐름 정의']]]) {
+  const body = new Element('body');
+  const header = new Element('header'); header.dataset = {}; header.prepend = (...nodes) => header.children.unshift(...nodes); header.getBoundingClientRect = () => ({height: 56});
+  const ctx = {location: {pathname: route}, document: {body, getElementById() { return null; }, querySelector(selector) { return selector === 'body > .app-header' ? header : null; }, createElement(tag) { return new Element(tag); }, documentElement: {style: {setProperty() {}}}}, window: {addEventListener() {}}};
+  if (brandingScript) vm.runInNewContext(brandingScript, ctx);
+  vm.runInNewContext(script, ctx);
+  const texts = node => [node.textContent, ...node.children.flatMap(texts)].filter(Boolean);
+  const shown = texts(header).filter(text => !['/', '☰'].includes(text));  // the separator and the icon-less toggle
+  assert.deepEqual(shown.slice(0, 2), crumbs, route + ' header crumbs');
 }
 console.log('Navigation canonical/trailing-slash and unknown-route regression passed');
 

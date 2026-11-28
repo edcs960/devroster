@@ -33,6 +33,7 @@ SECTION_LABELS = {
     "repositories": "저장소 정보",
     "task": "작업 정의",
     "design_reference_bundles_untrusted": "화면 참고 자료",
+    "approved_screen_designs_untrusted": "확정 화면 디자인",
     "tool_evidence_untrusted": "도구 결과",
     "operating_rules": "운영 규칙",
     "role_instruction": "역할 지시",

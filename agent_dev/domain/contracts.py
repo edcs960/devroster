@@ -42,6 +42,8 @@ class PhaseRequest:
     node_ids: tuple[str, ...] = ()
     # "<provider>:<session id>" of an earlier invocation to continue (ADR 0002 W4).
     resume_session: str = ""
+    # Why this call is made (T-26 call records): phase, repair, session, fallback, cross_check.
+    purpose: str = "phase"
 
 
 @dataclass(frozen=True)
@@ -52,6 +54,8 @@ class PhaseResult:
     selection: dict[str, Any] = field(default_factory=dict)
     # "<provider>:<session id>" a later invocation may resume; empty when unavailable.
     resume_session: str = ""
+    # Detailed usage record (domain/usage_record.py, schema 2); {} when the runner gives none.
+    usage_detail: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -61,6 +65,8 @@ class GateResult:
     required: bool = True
     exit_code: int | None = None
     evidence: str = ""
+    # "skipped_scope" when the gate did not run because its repository did not change.
+    status: str = ""
 
 
 @dataclass(frozen=True)

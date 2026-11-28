@@ -5,6 +5,7 @@ from pathlib import Path, PurePosixPath
 
 from agent_dev.domain.errors import DomainError, ErrorCode
 from agent_dev.domain.project_roles import custom_mode, is_custom
+from agent_dev.domain.sensitive_paths import secret_relative
 
 READ_ONLY = frozenset(
     {
@@ -120,6 +121,10 @@ def path_refusal(root, relative, role_policy):
     path = path.resolve()
     if not path.is_relative_to(registered_root):
         return "unsafe"
+    # Secret files and folders of the shared list are never a role's to change (T-30): checked on
+    # the path as written and as resolved, for every runner's code role.
+    if secret_relative(relative) or secret_relative(path.relative_to(registered_root).as_posix()):
+        return "unsafe"
     if role_policy["mode"] == "readonly":
         return "readonly"
     if role_policy.get("structured_kind") == "documents" and not (
@@ -222,7 +227,8 @@ def refusal_message(refused, role_policy, proposed=False, reverts=False):
         )
     if "unsafe" in refused:
         parts.append(
-            "누구도 바꿀 수 없는 경로(.git, 심볼릭 링크, 저장소 밖을 가리키는 경로)를 "
+            "누구도 바꿀 수 없는 경로(.git, 심볼릭 링크, 저장소 밖을 가리키는 경로, "
+            ".env·키 파일·secrets·credentials 같은 비밀 파일·폴더)를 "
             f"{did}: {listed(refused['unsafe'])}."
         )
     if "scope" in refused:

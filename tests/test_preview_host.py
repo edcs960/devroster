@@ -2,7 +2,6 @@
 
 import json
 import os
-import socket
 import subprocess
 import sys
 import threading
@@ -25,7 +24,9 @@ child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)"])
 open(pidfile, "w").write(f"{os.getpid()} {child.pid}")
 PAGE = b"""<!doctype html><html><body><h1 data-testid="title">Preview fixture</h1>
 <button data-testid="save">Save</button><input type="password" value="hunter2-value" aria-label="pw">
-<img src="http://external.invalid/x.png"></body></html>"""
+<img src="http://external.invalid/x.png">
+<script>console.error("fixture failed for user@example.test token=abc123def");console.warn("not collected");
+setTimeout(function(){console.error("late fixture error")},300);throw new Error("fixture boom");</script></body></html>"""
 class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == "/redirect":
@@ -38,9 +39,12 @@ http.server.ThreadingHTTPServer(("127.0.0.1", port), Handler).serve_forever()
 
 
 def free_port():
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
+    # The preview host starts its child server on this exact number later, so the socket cannot
+    # be kept. A number outside the OS ephemeral range, in a block of its own per xdist worker,
+    # cannot be handed to another test's port-0 server meanwhile (T-91).
+    from conftest import worker_port
+
+    return worker_port()
 
 
 def alive(pid):
@@ -248,6 +252,16 @@ def test_capture_comment_and_screen_decision_with_installed_browser(preview, mon
     assert {"title", "save"} <= set(elements)
     assert "hunter2-value" not in json.dumps(shot)
     assert any("external.invalid" in origin for origin in shot["blocked_origins"])
+    # T-18: the page's console errors and uncaught exception, masked; our own aborts are not listed.
+    texts = {row["text"]: row for row in shot["console"]}
+    assert "fixture failed for [이메일] token=[가림]" in texts and "late fixture error" in texts
+    assert any(row["kind"] == "exception" and "fixture boom" in row["text"] for row in shot["console"])
+    assert not any("Failed to load resource" in t for t in texts) and "not collected" not in texts
+    assert shot["console_total"] == 3 and shot["console_truncated"] is False
+    status, detail = call(p["server"], f"/api/review/preview-detail?task=T&capture={shot['id']}")
+    assert status == 200 and detail["console"] == shot["console"]
+    _, listed = call(p["server"], "/api/review/preview?task=T")
+    assert "console" not in listed["captures"][0] and listed["captures"][0]["console_total"] == 3
     status, image = call(p["server"], f"/api/review/preview-screenshot?task=T&capture={shot['id']}", raw=True)
     assert status == 200 and image.startswith(b"\x89PNG")
     save = elements["save"]["index"]
@@ -318,6 +332,9 @@ def test_capture_from_older_source_is_not_current_and_cannot_be_approved(preview
     assert status == 409
     status, _ = call(p["server"], "/api/review/preview-comment", {"task": "T", "capture_id": manifest["id"], "element": 0, "body": "x"}, p["web"].token)
     assert status == 409
+    # A capture from before T-18 has no console field and still reads as it is.
+    status, detail = call(p["server"], f"/api/review/preview-detail?task=T&capture={manifest['id']}")
+    assert status == 200 and "console" not in detail
     (capture_dir / f"{manifest['id']}.png").write_bytes(image + b"tampered")
     status, _ = call(p["server"], f"/api/review/preview-screenshot?task=T&capture={manifest['id']}", raw=True)
     assert status == 400
@@ -342,3 +359,108 @@ def test_restart_lost_session_is_read_as_ended_and_reconciled_on_start(preview):
     assert status == 200
     assert db.rows("SELECT state FROM preview_sessions WHERE id=?", (session["session_id"],))[0]["state"] == "stopped"
     call(p["server"], "/api/review/preview-stop", {"task": "T", "session_id": again["session_id"]}, p["web"].token)
+
+
+def test_stored_console_errors_cannot_be_changed_and_are_masked_again(preview):
+    from agent_dev.domain.content import content_digest, digest
+
+    p = preview
+    status, started = prepare_and_start(p, "launch")
+    assert status == 200
+    capture_dir = p["runtime"].store.db.path.parent / "preview" / "T"
+    capture_dir.mkdir(parents=True, exist_ok=True)
+    image = b"\x89PNG\r\n\x1a\nfake"
+    manifest = {
+        "id": "b" * 32, "session_id": started["session_id"], "generation": started["generation"], "service": "web",
+        "path": "/", "final_url": "", "viewport": {"width": 800, "height": 600}, "screen_digest": content_digest(image),
+        "source_digest": "0" * 64, "elements": [], "blocked_origins": [], "created_at": 1.0,
+        "console": [{"kind": "console", "text": "late-registered-secret-value leaked", "source": "", "count": 2}],
+        "console_total": 2, "console_truncated": False,
+    }  # fmt: skip
+    manifest["capture_digest"] = digest(manifest)
+    (capture_dir / f"{manifest['id']}.png").write_bytes(image)
+    path = capture_dir / f"{manifest['id']}.json"
+    path.write_text(json.dumps(manifest), encoding="utf-8")
+    from agent_dev.adapters import preview_host
+
+    context = preview_host.PreviewContext(p["runtime"].store.db, "T", ("late-registered-secret-value",))
+    detail = preview_host.capture_detail(context, manifest["id"])
+    assert "late-registered-secret-value" not in json.dumps(detail["console"])  # masked again when read
+    path.write_text(json.dumps(dict(manifest, console_total=0)), encoding="utf-8")  # edited after the fact
+    with pytest.raises(DomainError):
+        preview_host.capture_detail(context, manifest["id"])
+    call(p["server"], "/api/review/preview-stop", {"task": "T", "session_id": started["session_id"]}, p["web"].token)
+
+
+def test_the_review_screen_shows_console_errors_as_text(preview):
+    import shutil
+    from pathlib import Path
+
+    from agent_dev.domain.content import content_digest, digest
+
+    module = os.environ.get("AGENT_DEV_TEST_PLAYWRIGHT_MODULE")
+    executable = os.environ.get("AGENT_DEV_TEST_BROWSER_EXECUTABLE")
+    if not module or not executable or not shutil.which("node"):
+        pytest.skip("Opt in to installed Playwright/browser; no installation.")
+    p = preview
+    status, started = prepare_and_start(p, "launch")
+    assert status == 200
+    _, data = call(p["server"], "/api/review/preview?task=T")
+    capture_dir = p["runtime"].store.db.path.parent / "preview" / "T"
+    capture_dir.mkdir(parents=True, exist_ok=True)
+    image = b"\x89PNG\r\n\x1a\nfake"
+    long_word = "x" * 280
+    manifest = {
+        "id": "c" * 32, "session_id": started["session_id"], "generation": started["generation"], "service": "web",
+        "path": "/", "final_url": "", "viewport": {"width": 800, "height": 600}, "screen_digest": content_digest(image),
+        "source_digest": data["source_digest"], "elements": [], "blocked_origins": [], "created_at": 1.0,
+        "console": [
+            {"kind": "console", "text": "<img src=x onerror=alert(1)>", "source": "http://127.0.0.1/app.js:3", "count": 1},
+            {"kind": "exception", "text": "</details> javascript:alert(1)", "source": "", "count": 2},
+            {"kind": "console", "text": long_word, "source": "http://127.0.0.1/" + long_word[:150], "count": 1},
+        ],
+        "console_total": 4, "console_truncated": False,
+    }  # fmt: skip
+    manifest["capture_digest"] = digest(manifest)
+    (capture_dir / f"{manifest['id']}.png").write_bytes(image)
+    (capture_dir / f"{manifest['id']}.json").write_text(json.dumps(manifest), encoding="utf-8")
+    try:
+        result = subprocess.run(
+            ["node", str(Path(__file__).with_name("preview_console_browser.cjs")), module, executable,
+             f"http://127.0.0.1:{p['server'].server_port}"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120, check=False,
+        )  # fmt: skip
+        assert result.returncode == 0, result.stdout + result.stderr
+    finally:
+        call(p["server"], "/api/review/preview-stop", {"task": "T", "session_id": started["session_id"]}, p["web"].token)
+
+
+def test_worker_port_blocks_do_not_overlap(monkeypatch):
+    import pytest as _pytest
+    from conftest import worker_port
+
+    def block_of(name, count):
+        monkeypatch.setenv("PYTEST_XDIST_WORKER_COUNT", str(count))
+        if name:
+            monkeypatch.setenv("PYTEST_XDIST_WORKER", name)
+        else:
+            monkeypatch.delenv("PYTEST_XDIST_WORKER", raising=False)
+        size = min(500, (32000 - 20000) // count)
+        port = worker_port()
+        assert 20000 <= port < 32000
+        return (port - 20000) // size
+
+    # 10 workers: blocks of 500; 30 workers (beyond the old modulo of 24): still one block each.
+    for count in (10, 30):
+        blocks = {name: block_of(name, count) for name in [f"gw{i}" for i in range(count)]}
+        assert sorted(blocks.values()) == list(range(count)), count
+    assert block_of("", 1) == 0
+    monkeypatch.setenv("PYTEST_XDIST_WORKER", "gw0")
+    monkeypatch.setenv("PYTEST_XDIST_WORKER_COUNT", "1000")
+    with _pytest.raises(RuntimeError):
+        worker_port()
+    # A restarted worker gets a new, higher id: refused rather than sharing a live worker's block.
+    monkeypatch.setenv("PYTEST_XDIST_WORKER", "gw30")
+    monkeypatch.setenv("PYTEST_XDIST_WORKER_COUNT", "30")
+    with _pytest.raises(RuntimeError):
+        worker_port()

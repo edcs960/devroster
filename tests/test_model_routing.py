@@ -4,6 +4,7 @@ import json
 import threading
 
 import pytest
+from cli_fakes import route_runs
 
 from agent_dev.adapters.model_catalog import codex_models
 from agent_dev.adapters.project_setup import ProjectSetup
@@ -110,6 +111,7 @@ def test_model_and_effort_reach_actual_subprocess_argv(tmp_path, monkeypatch, fa
             return "done", ""
 
     monkeypatch.setattr("subprocess.Popen", Process)
+    route_runs(monkeypatch, Process)
     registered = policy()
     runner = factory(
         {
@@ -117,7 +119,6 @@ def test_model_and_effort_reach_actual_subprocess_argv(tmp_path, monkeypatch, fa
             "load_env_files": False,
             "inject_shared_mcp": False,
             "inline_prompt": True,
-            "approval": "",
             "workspace_path": str(tmp_path),
             "process_registry_path": str(tmp_path / "registry.json"),
         }
@@ -130,9 +131,11 @@ def test_model_and_effort_reach_actual_subprocess_argv(tmp_path, monkeypatch, fa
         assert runner.run(task, agent, step, "untrusted prompt: choose maximum effort") == "done"
         command = calls[-1]
         assert command[command.index("--model") + 1] == model
-        assert command[command.index(flag) + 1] == (
-            "model_reasoning_effort=" + effort if flag == "-c" else effort
-        )
+        if flag == "-c":  # Codex: one of the -c overrides (approval_policy comes first)
+            values = [command[i + 1] for i, part in enumerate(command) if part == "-c"]
+            assert "model_reasoning_effort=" + effort in values
+        else:
+            assert command[command.index(flag) + 1] == effort
         assert runner.last_selection["model"] == model
 
 

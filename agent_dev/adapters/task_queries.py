@@ -8,6 +8,7 @@ from pathlib import Path
 from agent_dev.adapters.secrets import registered_secrets
 from agent_dev.adapters.state.sqlite.database import Database
 from agent_dev.adapters.state.sqlite.store import WorkflowRepository
+from agent_dev.adapters.task_guidance import link
 from agent_dev.adapters.workspace import configuration_root
 from agent_dev.domain.content import redact
 from agent_dev.domain.errors import DomainError, ErrorCode
@@ -55,7 +56,7 @@ class TaskQueries:
         return entries
 
     def tasks(self, limit=100, *, search="", state="", project="", page=1):
-        from agent_dev.domain.status import TaskStatus
+        from agent_dev.domain.status import STATE_GROUP, STATE_LABEL, TaskStatus
 
         limit = self.limit(limit)
         if isinstance(page, bool) or not isinstance(page, int) or not 1 <= page <= 1_000_000:
@@ -67,6 +68,10 @@ class TaskQueries:
         if state and state not in {item.value for item in TaskStatus}:
             raise DomainError(ErrorCode.INVALID_INPUT, "Unknown task state filter.")
         offset = (page - 1) * limit
+        # Read once per request; the work room refreshes its run/resume block from this value.
+        from agent_dev.adapters.task_guidance import preparation
+
+        prepared = preparation(self.root)
         if self.db:
             clauses, parameters = [], []
             if search:
@@ -94,6 +99,11 @@ class TaskQueries:
             }
             projects = self.db.rows("SELECT id,name FROM projects ORDER BY id")
             source = "canonical"
+            # T-24 K3: label, group and next action from the shared rules (no per-row queries).
+            from agent_dev.adapters.task_guidance import annotate
+            from agent_dev.adapters.workspace_locator import settings_root
+
+            rows = annotate(self.db, [dict(row) for row in rows], settings_root(self.root), self.root, prepared=prepared)
         else:
             entries = [
                 {
@@ -103,6 +113,9 @@ class TaskQueries:
                     "state": item["state"],
                     "legacy_state": item["legacy_state"],
                     "priority": item.get("priority", "medium"),
+                    # Shared wording and group; legacy rows get no next action (the work room keeps its table).
+                    "label": STATE_LABEL.get(item["state"], item["state"]),
+                    "group": STATE_GROUP.get(item["state"], "planned"),
                 }
                 for item in self.legacy_entries()
             ]
@@ -126,9 +139,14 @@ class TaskQueries:
                 for value in sorted({item["project_id"] for item in entries if item["project_id"]})
             ]
             source = "legacy"
+        group_counts = {}
+        for key, n in counts.items():
+            group_counts[STATE_GROUP.get(key, "planned")] = group_counts.get(STATE_GROUP.get(key, "planned"), 0) + n
         return redact(
             {
                 "tasks": rows,
+                "group_counts": group_counts,
+                "preparation_mode": prepared,
                 "total": total,
                 "filtered_total": filtered,
                 "page": page,
@@ -160,7 +178,7 @@ class TaskQueries:
             "limits_source": "approved_snapshot"
             if snapshot.get("execution_limits")
             else "bounded_compatibility_defaults",
-            "cost": __import__("agent_dev.adapters.execution_view", fromlist=["cost"]).cost(self.db, task_id)
+            "cost": __import__("agent_dev.adapters.execution_cost", fromlist=["cost"]).cost(self.db, task_id)
             if task.snapshot_id
             else None,
         }
@@ -172,8 +190,11 @@ class TaskQueries:
             )
         return redact(asdict(WorkflowRepository(self.db).task(task_id)), self.secrets)
 
-    def explain(self, task_id, limit=100):
+    def explain(self, task_id, limit=100, *, now=None):
+        """Why a task is where it is and what to do next; ``now`` is the clock the caller uses
+        for leases (the execution view passes its own, so both read the same moment)."""
         limit = self.limit(limit)
+        now = time.time() if now is None else now
         if not self.db:
             return self.explain_legacy(task_id, limit)
         task = self.show(task_id)
@@ -272,6 +293,9 @@ class TaskQueries:
             if verification
             else []
         )
+        from agent_dev.domain.status import GATE_LABELS
+
+        gates = [dict(gate, label=GATE_LABELS.get(gate["gate"], gate["gate"]), verdict="pass" if gate["passed"] else "fail") for gate in gates]
         if verification and verification[0]["state"] == "failed":
             reason(
                 "VERIFICATION_FAILED",
@@ -347,12 +371,18 @@ class TaskQueries:
                     "The estimated cost reached the budget; execution paused before the next AI call.",
                     f"Check usage (devroster task usage {task_id}); resuming approves one more budget: devroster task resume {task_id}.",
                 )
+            elif failure and failure["payload"].get("reason") == "VERIFICATION_CHANGED_SOURCE":
+                reason(
+                    "VERIFICATION_CHANGED_SOURCE",
+                    "A verification gate changed the source or moved Git HEAD (for example a test script ran git commit).",
+                    f"Check the task branch for commits DevRoster did not make on /review?task={task_id}, undo them, then resume: devroster task resume {task_id}.",
+                )
             elif failure and failure["payload"].get("reason") == "AWAITING_WORKFLOW_APPROVAL":
                 # A gate waiting for the user is a normal step, not a failure.
                 reason(
                     "WORKFLOW_APPROVAL_PENDING",
                     "A workflow gate is waiting for approval.",
-                    f"Approve or reject the gate on /workflows?task={task_id}, then resume the task.",
+                    "Approve or reject the gate in the work room (" + link("/agent", task=task_id, panel="steps") + "), then resume the task.",
                 )
             elif failure:
                 payload = failure["payload"]
@@ -395,6 +425,15 @@ class TaskQueries:
                 "The approved attempt or runner-time budget is exhausted.",
                 "Inspect usage and findings. Create a newly approved task for additional scope; resume does not reset the budget.",
             )
+        if task["state"] == "running":
+            lease = self.db.rows("SELECT expires_at FROM leases WHERE resource=?", ("task:" + task_id,))
+            if not lease or lease[0]["expires_at"] <= now:
+                # The process that ran it ended before the step finished (T-54): no one holds it.
+                reason(
+                    "EXECUTION_STOPPED",
+                    "The process running this task stopped before the step finished.",
+                    f"Run devroster task resume {task_id}.",
+                )
         next_actions = list(dict.fromkeys(row["action"] for row in reasons))
         if not next_actions:
             next_actions = [
@@ -427,12 +466,22 @@ class TaskQueries:
             "findings": findings,
             "verification": verification[0] if verification else None,
             "gates": gates,
+            "guidance": self._guidance(task),
             "timeline": list(reversed(events)),
             "history_limit": limit,
             "execution": usage,
             "updated_at": time.time(),
         }
         return redact(result, self.secrets)
+
+    def _guidance(self, task):
+        from agent_dev.adapters.task_guidance import annotate
+        from agent_dev.adapters.workspace_locator import settings_root
+
+        state = getattr(task["state"], "value", task["state"])
+        row = {"id": task["task_id"], "state": str(state)}
+        result = annotate(self.db, [row], settings_root(self.root), self.root)[0]
+        return {key: result[key] for key in ("label", "group", "group_label", "next")}
 
     def explain_legacy(self, task_id, limit):
         entries = self.legacy_entries()

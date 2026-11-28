@@ -55,6 +55,7 @@ class SnapshotPhaseCatalog:
 
         from agent_dev.adapters.worktrees import (
             changed_repositories,
+            commit_fingerprint,
             evidence_digest,
             skipped_gate_evidence,
         )
@@ -77,6 +78,8 @@ class SnapshotPhaseCatalog:
         ]
         bindings = resolved.get("repositories", {})
         before = evidence_digest(bindings)
+        # Like final verification: a gate must not move HEAD either (D-19), not only file bytes.
+        commits_before = commit_fingerprint(bindings)
         changed = (
             changed_repositories(bindings)
             if resolved.get("verification", {}).get("scope") == "changed"
@@ -156,6 +159,15 @@ class SnapshotPhaseCatalog:
                     "evidence": "Verification modified executable source.",
                 }
             )
+        if commit_fingerprint(bindings) != commits_before:
+            results.append(
+                {
+                    "gate": "commit_unchanged",
+                    "passed": False,
+                    "required": True,
+                    "evidence": "Verification changed Git revision.",
+                }
+            )
         passed = bool(results) and all(r["passed"] for r in results if r.get("required", True))
         with self.repository.db.transaction() as sql:
             self.repository.assert_change_allowed(task_id, sql)
@@ -169,9 +181,10 @@ class SnapshotPhaseCatalog:
     def role_before(self, task_id, node_id):
         from agent_dev.adapters.role_execution import capture
 
-        return capture(self.repository.snapshot(task_id)["resolved"].get("repositories", {}))
+        # With the Git-ignored part (T-31): too many ignored items stop here, before the AI call.
+        return capture(self.repository.snapshot(task_id)["resolved"].get("repositories", {}), ignored=True)
 
-    def save_baseline(self, task_id, node_id, attempt_id, before, session=False):
+    def save_baseline(self, task_id, node_id, attempt_id, before, session=False, repair=False, node_ids=None):
         """Where this attempt started, so what it leaves behind can be checked or undone later.
 
         A session's baseline has its own name: the crash check judges one node's policy and
@@ -181,41 +194,133 @@ class SnapshotPhaseCatalog:
 
         if before is None:
             return
-        bindings = self.repository.snapshot(task_id)["resolved"].get("repositories", {})
-        try:
-            save_baseline(bindings, attempt_id + ("-session" if session else ""), before)
-        except (OSError, ValueError, subprocess.SubprocessError):
-            # Without a baseline the crash check is skipped; the run itself is unaffected.
-            self.repository.event(task_id, "AttemptBaselineSkipped", {"attempt_id": attempt_id, "node_id": node_id})
-
-    def _node_policy(self, resolved, node_id):
-        policy = resolved.get("role_policies", {}).get(node_id)
-        if policy:
-            return policy
-        from agent_dev.domain.role_policy import legacy_role
-        from agent_dev.domain.role_policy import policy as make_policy
-
-        phase = next((p for p in resolved.get("phases", []) if p.get("id") == node_id), {"id": node_id})
+        resolved = self.repository.snapshot(task_id)["resolved"]
         bindings = resolved.get("repositories", {})
-        return make_policy(
-            legacy_role({"id": node_id, "capabilities": list(phase.get("capabilities", []))}),
-            project_paths=resolved.get("allowed_paths", [])
-            or [p for b in bindings.values() for p in b.get("allowed_paths", [])],
+        key = attempt_id + ("-session" if session else "-repair" if repair else "")
+        policy, module = self.direct_policy(resolved, node_ids or [node_id], session=session, repair=repair)
+        try:
+            save_baseline(bindings, key, before, {"policy": policy, "module": module, "node_id": node_id})
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            # Without a baseline what this attempt leaves could not be checked after an error, so
+            # the role does not run (T-31, D9).
+            self.repository.event(task_id, "AttemptBaselineSkipped", {"attempt_id": attempt_id, "node_id": node_id})
+            raise DomainError(
+                ErrorCode.POLICY_VIOLATION,
+                f"이 단계가 시작한 상태를 저장하지 못해 AI 역할을 실행하지 않았습니다: {type(exc).__name__}. "
+                "작업 폴더 옆 .attempts 폴더의 쓰기 권한과 디스크 공간을 확인한 뒤 이어서 실행하세요.",
+            ) from None
+        # Its order among the task's baselines (event versions survive restarts, T-31 part 2).
+        self.repository.event(
+            task_id, "AttemptBaselineSaved",
+            {"baseline": key, "attempt_id": attempt_id, "node_id": node_id, "parent": attempt_id if repair else None},
+        )  # fmt: skip
+
+    def direct_policy(self, resolved, node_ids, session=False, repair=False):
+        """(policy, module) a stretch is judged with: the session union, or the node's own policy
+        as its direct check applies it (a structured role writes nothing itself), readonly for a
+        format repair. The normal check and the recovery check use this one function."""
+        from agent_dev.domain.role_policy import session_policy
+
+        nodes = {n["id"]: n for n in (resolved.get("workflow_graph") or {}).get("nodes", [])}
+        phases = {p["id"]: p for p in resolved.get("phases", [])}
+        modules = {(nodes.get(n) or phases.get(n) or {}).get("module") for n in node_ids} - {None}
+        module = next(iter(modules)) if len(modules) == 1 else None
+        if repair:
+            return {"mode": "readonly", "scopes": []}, module
+        if session:
+            policies = resolved.get("role_policies", {})
+            return session_policy([policies.get(n, {}) for n in node_ids]), module
+        policy = self.role_policy(resolved, node_ids[0])
+        return (dict(policy, mode="readonly") if policy.get("mode") == "structured" else policy), module
+
+    def role_policy(self, resolved, node_id):
+        """The node's role policy (a legacy phase's built from its capabilities)."""
+        role_policy = resolved.get("role_policies", {}).get(node_id, {})
+        if role_policy:
+            return role_policy
+        from agent_dev.domain.role_policy import legacy_role, policy
+
+        graph = resolved.get("workflow_graph")
+        node = next((n for n in (graph or {}).get("nodes", []) if n["id"] == node_id), {"id": node_id})
+        phase = next((p for p in resolved.get("phases", []) if p["id"] == node_id), node)
+        paths = resolved.get("allowed_paths", []) or list(
+            dict.fromkeys(p for b in resolved.get("repositories", {}).values() for p in b.get("allowed_paths", []))
         )
+        role_policy = policy(
+            legacy_role(phase),
+            project_paths=paths,
+            node_paths=phase.get("allowed_paths", []),
+            test_paths=resolved.get("test_paths", []),
+            document_paths=resolved.get("document_paths", []),
+        )
+        if role_policy["mode"] == "code" and "code.write" not in phase.get("capabilities", []):
+            role_policy["mode"] = "readonly"
+        return role_policy
 
     def _enforce(self, task_id, node_ids, before, role_policy, module, session=False):
         """``enforce``, and a refusal is recorded so the next run can put those files back."""
-        from agent_dev.adapters.role_execution import enforce, has_baseline, refused_changes
+        from agent_dev.adapters.ignored_watch import IgnoredChangesRefused, encode_held
+        from agent_dev.adapters.role_execution import (
+            enforce,
+            has_baseline,
+            refused_changes,
+        )
 
         bindings = self.repository.snapshot(task_id)["resolved"].get("repositories", {})
         attempt_id, key = self._baseline_key(task_id, node_ids, session)
         reverts = bool(key) and has_baseline(bindings, key)
+        report: dict = {}
+        # Every hold and check of one judgement is written in one transaction: a crash in the middle
+        # never leaves a stretch marked checked without its holds (or the other way round).
         try:
-            return enforce(bindings, before, role_policy, module, reverts=reverts), reverts
+            after = enforce(bindings, before, role_policy, module, reverts=reverts, report=report)
+        except IgnoredChangesRefused as refusal:
+            events = []
+            if refusal.held:
+                events.append(("IgnoredChangesHeld",
+                               {"baseline": key, "node_id": node_ids[0], "held": encode_held(refusal.held)}))  # fmt: skip
+            if refusal.git:
+                self.record_events(task_id, events)
+                raise  # no git command runs until the Git files are back (T-31)
+            refused = refused_changes(bindings, before, role_policy, module)
+            events += self._hold_events(node_ids[0], attempt_id, key if reverts else None, before, refused)
+            if refusal.complete:
+                events += self._checked_events(key, before, refusal.removed)
+            self.record_events(task_id, events)
+            raise
         except DomainError:
             refused = refused_changes(bindings, before, role_policy, module)
-            self._hold_refused(task_id, node_ids[0], attempt_id, key if reverts else None, before, refused)
+            events = self._hold_events(node_ids[0], attempt_id, key if reverts else None, before, refused)
+            self.record_events(task_id, events + self._checked_events(key, before, {}))  # judged: the holds undo it
             raise
+        self.record_events(task_id, self._checked_events(key, before, report.get("removed", {})))
+        return after, reverts
+
+    def _hold_events(self, node_id, attempt_id, baseline, before, refused):
+        from agent_dev.adapters.role_execution import refused_hold
+
+        return [("RefusedChangesHeld", refused_hold(node_id, attempt_id, baseline, before, refused))] if refused else []
+
+    def _checked(self, task_id, key, before, removed):
+        self.record_events(task_id, self._checked_events(key, before, removed))
+
+    def _checked_events(self, key, before, removed):
+        """This baseline (and its format repair's) was judged; what was removed (first 50)."""
+        from agent_dev.adapters.role_execution import IGNORED
+
+        if not isinstance(before, dict) or IGNORED not in before:
+            return []
+        # A file name need not be UTF-8: stored as text Python can always encode.
+        items = [
+            f"{name}:{path}".encode("utf-8", "replace").decode("utf-8")
+            for name, paths in (removed or {}).items() for path in paths
+        ]  # fmt: skip
+        # The node's check covers its whole start: the attempt and a format repair's stretch (the
+        # repair was refused right away when it changed files).
+        return [
+            ("AttemptChangesChecked", {"baseline": baseline, "removed": items[:50], "removed_count": len(items)})
+            for baseline in [key] + ([f"{key}-repair"] if key and not key.endswith(("-session", "-repair")) else [])
+        ]
 
     def _baseline_key(self, task_id, node_ids, session=False):
         """(attempt id, baseline name) of the attempt that is running one of ``node_ids``."""
@@ -230,22 +335,26 @@ class SnapshotPhaseCatalog:
     def _hold_refused(self, task_id, node_id, attempt_id, baseline, before, refused):
         if not refused:
             return
-        self.repository.event(
-            task_id,
-            "RefusedChangesHeld",
-            {
-                "attempt_id": attempt_id,
-                "node_id": node_id,
-                "baseline": baseline,
-                "paths": refused,
-                # Enough to tell on the next run whether the user already put a file back.
-                # A path that is not listed did not exist before the attempt.
-                "before": {
-                    name: {path: before[name][path] for path in paths if before.get(name, {}).get(path)}
-                    for name, paths in refused.items()
-                },
-            },
-        )
+        from agent_dev.adapters.role_execution import refused_hold
+
+        self.repository.event(task_id, "RefusedChangesHeld", refused_hold(node_id, attempt_id, baseline, before, refused))
+
+    def record_events(self, task_id, events):
+        """Several events in one transaction: all of them, or none (a recovery is never half
+        recorded, so it is judged again whole after a crash)."""
+        with self.repository.db.transaction() as sql:
+            for kind, payload in events:
+                self.repository._event(sql, task_id, kind, payload)
+
+    def settle_held_ignored(self, task_id):
+        from agent_dev.adapters.attempt_recovery import settle_held_ignored
+
+        settle_held_ignored(self, task_id)
+
+    def settle_unchecked(self, task_id):
+        from agent_dev.adapters.attempt_recovery import settle_unchecked
+
+        settle_unchecked(self, task_id)
 
     def discard_refused(self, task_id):
         """Put back what an earlier attempt changed outside what its role may change.
@@ -305,7 +414,8 @@ class SnapshotPhaseCatalog:
                     "되돌릴 기준이 저장되지 않아 자동으로 되돌릴 수 없습니다. "
                     "작업 폴더에서 그 변경을 직접 되돌린 뒤 이어서 실행하세요.",
                 )
-            backup = backup_dir(bindings, f"{payload.get('attempt_id') or version}-refused")
+            # One copy folder per baseline: stretches of one attempt never overwrite each other.
+            backup = backup_dir(bindings, f"{payload.get('baseline') or payload.get('attempt_id') or version}-refused")
             try:
                 restore_paths(bindings, baseline, left, backup)
             except (OSError, KeyError, subprocess.SubprocessError):
@@ -325,11 +435,13 @@ class SnapshotPhaseCatalog:
         not allowed to make: copy them aside and stop with INTERRUPTED_CHANGES; when the
         user resumes, put those paths back to where the attempt started and continue.
         """
+        self.settle_held_ignored(task_id)
+        self.settle_unchecked(task_id)
         self.discard_refused(task_id)
         from agent_dev.adapters.role_execution import (
+            capture,
             changed_since,
-            enforce,
-            load_baseline,
+            refused_between,
             restore_paths,
         )
 
@@ -352,35 +464,81 @@ class SnapshotPhaseCatalog:
             return
         resolved = self.repository.snapshot(task_id)["resolved"]
         bindings = resolved.get("repositories", {})
-        baseline = load_baseline(bindings, attempt_id)
-        if baseline is None:
+        chain = self._attempt_chain(task_id, bindings, attempt_id)
+        if not chain:
             return  # Started before baselines existed, or the baseline could not be written.
-        changed = changed_since(bindings, baseline["capture"])
+        changed = changed_since(bindings, chain[0][1]["capture"])
+        # Stretch by stretch (the attempt, its format repair, its session), each judged with the
+        # policy stored with its baseline: a repair may change nothing, a structured role writes
+        # nothing itself, a session may write what any member may (T-31 part 2).
+        now = capture(bindings)
+        stretches = []
+        for index, (key, baseline) in enumerate(chain):
+            end = chain[index + 1][1]["capture"] if index + 1 < len(chain) else now
+            if "policy" in baseline:
+                policy, module = baseline["policy"], baseline.get("module")
+            else:  # saved before policies were stored: the same direct policy as a check now
+                policy, module = self.direct_policy(resolved, [node_id])
+            refused = refused_between(bindings, baseline["capture"], end, policy, module)
+            if refused:
+                stretches.append((key, baseline, refused))
+        # A change made and undone (net nothing) still counts when a stretch may not make it.
+        for _, _, refused in stretches:
+            for name, paths in refused.items():
+                changed[name] = sorted(set(changed.get(name, [])) | set(paths))
         record = {"attempt_id": attempt_id, "node_id": node_id, "paths": changed}
         if not changed:
             self.repository.event(task_id, "InterruptedChangesNone", record)
             return
         if "InterruptedChangesHeld" in handled:
-            # The user resumed after the stop: undo only what the crashed role was not allowed to do.
-            restore_paths(bindings, baseline, changed, handled["InterruptedChangesHeld"]["backup"])
+            # The user resumed after the stop: undo what each stretch was not allowed to do, the
+            # latest stretch first, each back to where that stretch started. The copy made at the
+            # stop stays as it was: each stretch keeps what it replaces in its own folder.
+            backup = Path(handled["InterruptedChangesHeld"]["backup"])
+            for key, baseline, refused in reversed(stretches):
+                restore_paths(bindings, baseline, refused, backup / "replaced" / key)
             self.repository.event(task_id, "InterruptedChangesDiscarded", record)
             return
-        graph = {n["id"]: n for n in resolved.get("workflow_graph", {}).get("nodes", [])}
-        try:
-            enforce(bindings, baseline["capture"], self._node_policy(resolved, node_id), graph.get(node_id, {}).get("module"))
-        except DomainError:
+        if stretches:
             backup = Path(next(iter(bindings.values()))["worktree"]).resolve().parent / ".attempts" / (attempt_id + "-interrupted")
             for name, paths in changed.items():
                 root = Path(bindings[name]["worktree"]).resolve()
                 for relative in paths:
                     source = root / relative
-                    if source.is_file() and not source.is_symlink():
+                    if source.is_file() and not source.is_symlink():  # what was there at the stop
                         target = backup / name / relative
                         target.parent.mkdir(parents=True, exist_ok=True)
                         target.write_bytes(source.read_bytes())
             self.repository.event(task_id, "InterruptedChangesHeld", dict(record, backup=str(backup)))
-            raise DomainError(ErrorCode.POLICY_VIOLATION, "INTERRUPTED_CHANGES") from None
+            raise DomainError(ErrorCode.POLICY_VIOLATION, "INTERRUPTED_CHANGES")
         self.repository.event(task_id, "InterruptedChangesKept", record)
+
+    def _attempt_chain(self, task_id, bindings, attempt_id):
+        """[(key, baseline)] of one attempt in save order: the attempt, its format repair, its
+        session. An attempt saved before the order was recorded: its own baseline (or session)."""
+        from agent_dev.adapters.role_execution import load_baseline
+
+        keys = [
+            json.loads(r["payload_json"])["baseline"]
+            for r in self.repository.db.rows(
+                "SELECT payload_json FROM events WHERE aggregate_id=? AND kind='AttemptBaselineSaved' ORDER BY version",
+                (task_id,),
+            )
+            if json.loads(r["payload_json"]).get("attempt_id") == attempt_id
+        ]
+        # A baseline whose tracked files were already checked (a session that passed its check
+        # before the node ran alone in the same attempt) is not judged again.
+        done = {
+            p["baseline"]
+            for p in (json.loads(r["payload_json"]) for r in self.repository.db.rows(
+                "SELECT payload_json FROM events WHERE aggregate_id=? AND kind='AttemptChangesChecked'", (task_id,)
+            ))
+            if not p.get("parts") or "tracked" in p["parts"]
+        }  # fmt: skip
+        keys = [key for key in keys if key not in done] or ([] if keys else [attempt_id, attempt_id + "-session"])
+        chain = [(key, load_baseline(bindings, key)) for key in keys]
+        chain = [(key, baseline) for key, baseline in chain if baseline is not None]
+        return chain if keys != [attempt_id, attempt_id + "-session"] else chain[:1]
 
     def enforce_session(self, task_id, node_ids, before, declared=None):
         """Check one session invocation's changes against the union of member code policies.
@@ -449,38 +607,14 @@ class SnapshotPhaseCatalog:
         from agent_dev.domain.role_policy import apply_structured
 
         resolved = self.repository.snapshot(task_id)["resolved"]
-        role_policy = resolved.get("role_policies", {}).get(node_id, {})
         graph = resolved.get("workflow_graph")
         if graph:
             node = next(n for n in graph["nodes"] if n["id"] == node_id)
         else:
             node = next(p for p in resolved.get("phases", []) if p["id"] == node_id)
-        if not role_policy:
-            from agent_dev.domain.role_policy import legacy_role, policy
-
-            phase = next((p for p in resolved.get("phases", []) if p["id"] == node_id), node)
-            paths = resolved.get("allowed_paths", []) or list(
-                dict.fromkeys(
-                    p
-                    for b in resolved.get("repositories", {}).values()
-                    for p in b.get("allowed_paths", [])
-                )
-            )
-            role_policy = policy(
-                legacy_role(phase),
-                project_paths=paths,
-                node_paths=phase.get("allowed_paths", []),
-                test_paths=resolved.get("test_paths", []),
-                document_paths=resolved.get("document_paths", []),
-            )
-            if role_policy["mode"] == "code" and "code.write" not in phase.get("capabilities", []):
-                role_policy["mode"] = "readonly"
+        role_policy = self.role_policy(resolved, node_id)
         if before is not None:
-            direct_policy = (
-                dict(role_policy, mode="readonly")
-                if role_policy.get("mode") == "structured"
-                else role_policy
-            )
+            direct_policy, _ = self.direct_policy(resolved, [node_id])
             self._enforce(task_id, [node_id], before, direct_policy, node.get("module"))
         if role_policy.get("mode") != "structured":
             return
@@ -532,6 +666,19 @@ class SnapshotPhaseCatalog:
         narrowed = dict(
             role_policy, scopes=role_policy["scopes"] + [binding.get("allowed_paths", [])]
         )
+        from agent_dev.adapters.role_execution import ignored_paths
+        from agent_dev.domain.role_policy import listed
+
+        proposed = [e["path"] for e in edits if isinstance(e, dict) and isinstance(e.get("path"), str)]
+        # An ignore rule in the same batch would hide another proposed file from this check.
+        hidden = [p for p in proposed if Path(p).name.lower() == ".gitignore"]
+        hidden += ignored_paths(Path(binding["worktree"]), proposed)
+        if hidden:
+            raise DomainError(
+                ErrorCode.POLICY_VIOLATION,
+                f"{node_id} 수정안이 Git이 무시하는 경로를 바꾸려 해 적용하지 않았습니다: {listed(hidden)}. "
+                "무시되는 파일은 검토·게시되지 않으므로 수정안은 추적되는 파일만 바꿀 수 있습니다.",
+            )
         if lease is None or generation is None:
             raise DomainError(
                 ErrorCode.LEASE_CONFLICT,
@@ -553,6 +700,7 @@ class SnapshotPhaseCatalog:
                     ErrorCode.POLICY_VIOLATION, "Late structured edit or invalid task approval."
                 )
             apply_structured(Path(binding["worktree"]), edits, narrowed)
+            # (refused above when a path is Git-ignored: written after the check, never reviewed)
             self.repository._event(
                 sql,
                 task_id,

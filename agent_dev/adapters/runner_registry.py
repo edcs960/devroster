@@ -1,6 +1,7 @@
 """Capabilities and persistent capacity choose candidates; providers stay inside adapters."""
 
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 
 from agent_dev.domain.contracts import PhaseRequest, PhaseResult, ToolConnection
@@ -15,9 +16,35 @@ class RunnerCandidate:
 
 
 class CapabilityRunnerRegistry:
+    # True when the runners record one usage record per provider call (T-26); the workflow
+    # then marks its RunnerUsage rows so readers use those records instead of the merged total.
+    records_calls = False
+    # Set by the workflow runtime: the budget pause, asked before calling again after a failed
+    # call (a retry or another runner; see ai_calls.FRESH).
+    call_gate: Callable[[object], object] | None = None
+    # Set by the workflow runtime (T-30, D-32): False for a provider this project may not call
+    # now (Codex in an untrusted repository). Asked before every candidate, so a mark turned on
+    # after approval applies to the next step, retry, candidate switch and cross check.
+    provider_gate: Callable[[str], bool] | None = None
+
+    def _allowed(self, candidate) -> bool:
+        return self.provider_gate is None or self.provider_gate(getattr(candidate.runner, "provider", ""))
+
+    def usage_fields(self, attempt_id):
+        """RunnerUsage fields of an attempt: its calls are call records (T-26).
+
+        A record the sink could not save travels in the RunnerUsage row instead, so a failed
+        save never drops a call that was paid for.
+        """
+        if not self.records_calls:
+            return {}
+        unsaved = self.unsaved.pop(attempt_id, [])
+        return {"usage_mode": "calls", **({"unsaved_calls": unsaved[:50]} if unsaved else {})}
+
     def __init__(self, candidates: list[RunnerCandidate], safety, cooldown_seconds: int = 1800):
         self.candidates, self.safety = candidates, safety
         self.cooldown_seconds = cooldown_seconds
+        self.unsaved: dict[str, list] = {}  # attempt id -> call records the sink could not save
 
     def execute(self, request: PhaseRequest) -> PhaseResult:
         import json
@@ -41,6 +68,10 @@ class CapabilityRunnerRegistry:
             raise DomainError(
                 ErrorCode.CAPABILITY_UNAVAILABLE, "Required runner capabilities unavailable."
             )
+        from agent_dev.adapters.repository_trust import RepositoryTrustRefused
+
+        if not any(self._allowed(candidate) for candidate in candidates):
+            raise RepositoryTrustRefused()  # only Codex could run this step (or it is fixed to Codex)
         candidates = [candidate for candidate in candidates if candidate.connection.authenticated]
         if not candidates:
             raise DomainError(ErrorCode.AUTH_REQUIRED, "Eligible runner requires authentication.")
@@ -49,10 +80,23 @@ class CapabilityRunnerRegistry:
         owner = (getattr(request, "resume_session", "") or "").partition(":")[0]
         if owner:
             candidates.sort(key=lambda c: getattr(c.runner, "provider", None) != owner)
+        from agent_dev.adapters.ai_calls import check_gate
+
+        called = refused = cooled = False
         for candidate in candidates:
+            if not self._allowed(candidate):
+                refused = True
+                continue
             if not self.safety.available(candidate.connection.connection_id):
+                cooled = True
                 continue
             for retry in range(2):
+                if not self._allowed(candidate):  # turned on while this step was retrying:
+                    refused = True  # the next allowed tool may still take the step
+                    break
+                if called:
+                    check_gate(self.call_gate, request)
+                called = True
                 try:
                     return self._execute_node(candidate.runner, request, node)
                 except DomainError as exc:
@@ -61,6 +105,7 @@ class CapabilityRunnerRegistry:
                         continue
                     if exc.code != ErrorCode.CAPACITY_EXHAUSTED:
                         raise
+                    cooled = True  # a tool waiting for capacity is reported as such, not as excluded
                     self.safety.cooldown(candidate.connection.connection_id, self.cooldown_seconds)
                     self.safety.repository.event(
                         request.task.task_id,
@@ -68,6 +113,8 @@ class CapabilityRunnerRegistry:
                         {"connection_id": candidate.connection.connection_id},
                     )
                     break
+        if refused and not cooled:  # every remaining tool was excluded, none waiting
+            raise RepositoryTrustRefused()
         raise DomainError(ErrorCode.CAPACITY_EXHAUSTED, "All eligible runners are on cooldown.")
 
     def cross_check(self, request, result, *, required=False):
@@ -90,7 +137,11 @@ class CapabilityRunnerRegistry:
             and independent_family(getattr(c.runner, "provider", ""))
             != independent_family(result.provider)
         ]
+        excluded = False
         for candidate in candidates:
+            if not self._allowed(candidate):  # Codex in an untrusted repository (D-32)
+                excluded = True
+                continue
             if not self.safety.available(candidate.connection.connection_id):
                 continue
             reviewed = {
@@ -102,6 +153,7 @@ class CapabilityRunnerRegistry:
             }
             review = replace(
                 request,
+                purpose="cross_check",
                 capabilities=frozenset(
                     {
                         "text.generate"
@@ -149,11 +201,15 @@ class CapabilityRunnerRegistry:
                 "verdict": verdict.group(1).upper() if verdict else "UNKNOWN",
             }
         if required:
+            if excluded:
+                from agent_dev.adapters.repository_trust import RepositoryTrustRefused
+
+                raise RepositoryTrustRefused()  # the only independent reviewer was Codex
             raise DomainError(
                 ErrorCode.CAPABILITY_UNAVAILABLE,
                 "Required independent registered reviewer unavailable.",
             )
-        return {"state": "skipped", "reason": "INDEPENDENT_REVIEW_UNAVAILABLE"}
+        return {"state": "skipped", "reason": "UNTRUSTED_REPOSITORY" if excluded else "INDEPENDENT_REVIEW_UNAVAILABLE"}
 
     @staticmethod
     def _execute_node(adapter, request, node):

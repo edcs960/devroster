@@ -15,11 +15,11 @@ class Element {
 }
 const elements=new Map();
 const get=id=>{if(!elements.has(id))elements.set(id,new Element());return elements.get(id);};
-let calls=0,focused=null;
+let calls=0,focused=null,confirmAnswer=true,confirmCount=0,removedDrafts=[];
 const key=(name,shiftKey=false)=>({key:name,shiftKey,preventDefault(){}});
 const nodeEl=id=>get('graph').children.find(c=>c.dataset.node===id);
 const run=code=>vm.runInContext(code,context);
-const context=vm.createContext({document:{getElementById:get,createElement:()=>new Element(),createElementNS:()=>new Element()},window:{addEventListener(){}},navigator:{onLine:true},structuredClone,localStorage:{setItem(){},getItem(){return null;},removeItem(){}},URL,Blob,fetch:async()=>{calls++;return {ok:true,json:async()=>({token:'fixture',projects:[{id:'P',name:'Project',version:0}],presets:[],workflows:[]})};}});
+const context=vm.createContext({document:{getElementById:get,createElement:()=>new Element(),createElementNS:()=>new Element()},window:{addEventListener(){}},navigator:{onLine:true},structuredClone,URLSearchParams,localStorage:{setItem(){},getItem(){return null;},removeItem(key){removedDrafts.push(key);}},URL,Blob,history:{state:null,replaceState(){}},location:{search:'',pathname:'/workflows'},DevRosterUI:{tabs:()=>({select(){}}),confirmAction:async()=>{confirmCount++;return confirmAnswer;},errorMessage:e=>e.message,toast(){}},DevRosterStepApproval:{mount:()=>({load:async()=>null,data:null})},fetch:async()=>{calls++;return {ok:true,json:async()=>({token:'fixture',projects:[{id:'P',name:'Project',version:0}],presets:[],workflows:[]})};}});
 vm.runInContext(fs.readFileSync(process.argv[2],'utf8'),context);
 (async()=>{
   await new Promise(resolve=>setTimeout(resolve,10));
@@ -110,10 +110,131 @@ vm.runInContext(fs.readFileSync(process.argv[2],'utf8'),context);
   run("focusError({message:'Workflow name must be 1–200 characters.'})");
   assert.equal(run('selected'),'plan','errors without a location leave selection alone');
 
-  // Execution states colour the graph nodes.
-  run("execStates={plan:'passed',build:'running'};render()");
-  assert.match(nodeEl('build').attributes.class,/state-running/);
-  assert.match(nodeEl('build').attributes['aria-label'],/실행 중/);
+  // T-24 K6: execution states colour the graph pinned to the task on the run tab, never the draft.
+  run("drawRun({document:{nodes:[{id:'plan',kind:'role',role_id:'planner'},{id:'gate',kind:'approval'}],edges:[{from:'plan',to:'gate'}]},nodes:{plan:{state:'passed',result:{}},gate:{state:'awaiting_approval',result:{}}}})");
+  const pinnedNode=id=>get('exec-graph').children.find(c=>c.dataset&&c.dataset.node===id);
+  assert.match(pinnedNode('gate').attributes.class,/state-awaiting_approval/);
+  assert.ok(!pinnedNode('build'),'the draft-only step is not on the pinned graph');
+  assert.ok(!/state-/.test(nodeEl('build').attributes.class||''),'the draft graph carries no run state');
+  assert.match(get('execution-state').children.find(c=>c.dataset.node==='gate').textContent,/승인 대기/);
+
+  // T-24 K7: unapplied step input asks before it is thrown away, and blocks save.
+  run("select('build')");
+  get('node-fields').listeners.input();
+  confirmAnswer=false;confirmCount=0;
+  await run("proceed(['form','json'],()=>select('plan'))");
+  assert.equal(run('selected'),'build','cancel keeps the step and its input');
+  assert.equal(confirmCount,1);
+  await assert.rejects(run("(async()=>unapplied())()"),/적용하지 않은 단계 입력/);
+  confirmAnswer=true;
+  await run("proceed(['form','json'],()=>select('plan'))");
+  assert.equal(run('selected'),'plan');
+  assert.equal(run('formDirty'),false);
+  confirmCount=0;run("select('build')");
+  assert.equal(confirmCount,0,'nothing unapplied: no question');
+  // Cancelling a project switch puts the previous project back in the picker.
+  run("lastProject='P'");get('node-fields').listeners.input();confirmAnswer=false;
+  get('project').value='Q';get('project').listeners.change();
+  await new Promise(resolve=>setTimeout(resolve,0));
+  assert.equal(get('project').value,'P');
+  assert.equal(run('documentDraft')!==null,true,'the draft stays open');
+  confirmAnswer=true;run("formDirty=false");
+  // Late responses: typing while a saved Workflow loads keeps the typing; a save for a renamed draft
+  // does not hand its version to the new ID; a server error elsewhere does not move off unapplied input.
+  {let release;run("request=async(op)=>{await new Promise(r=>globalThis.__release=r);return {document:{schema_version:1,id:'other',name:'Other',nodes:[{id:'x',kind:'role',role_id:'developer'}],edges:[]},version:4,versions:[]};}");
+   context.__release=null;const loading=run("loadSaved()");get('node-fields').listeners.input();
+   await new Promise(r=>setTimeout(r,0));run("__release()");await loading;
+   assert.notEqual(run('documentDraft.id'),'other','the late response does not replace typed input');
+   assert.equal(run('formDirty'),true);
+   run("formDirty=false;jsonDirty=false");
+   run("request=async(op)=>{await new Promise(r=>globalThis.__release=r);return {version:9,versions:[]};}");
+   run("draftChanged=true");const before=run('version');
+   const saving=get('save').listeners.click();await new Promise(r=>setTimeout(r,0));
+   get('workflow-id').value='renamed';get('workflow-id').listeners.input();
+   run("__release()");await saving;
+   assert.equal(run('version'),0,'the renamed draft keeps version 0, not the old save');
+   assert.notEqual(before,9);
+   run("select(documentDraft.nodes[0].id)");const stay=run('selected');get('node-fields').listeners.input();
+   run("focusError({message:'bad',location:{node:'elsewhere',field:'module'}})");
+   assert.equal(run('selected'),stay,'an error elsewhere does not move away from unapplied input');
+   assert.match(get('status').textContent,/옮기지 않았습니다/);
+   run("formDirty=false;jsonDirty=false;draftChanged=false");
+   // Discarding the form to apply broken JSON keeps the JSON marked unapplied (save stays blocked).
+   run("select(documentDraft.nodes[0].id)");get('node-fields').listeners.input();get('node-config').listeners.input();
+   get('node-config').value='{broken';confirmAnswer=true;
+   await get('update-node').listeners.click();await new Promise(r=>setTimeout(r,0));
+   assert.equal(run('jsonDirty'),true,'a failed JSON apply stays unapplied');
+   await assert.rejects(run("(async()=>unapplied())()"),/적용하지 않은 단계 입력/);
+   run("formDirty=false;jsonDirty=false");
+   // A form apply that fails (duplicate step ID) keeps the input unapplied and the step selected.
+   run("select(documentDraft.nodes[0].id)");const keep=run('selected');
+   run("documentDraft.nodes.push({id:'taken',kind:'role',role_id:'developer'})");
+   get('node-fields').listeners.input();const fieldInputs_id=run("fieldInputs.id.input");fieldInputs_id.value='taken';
+   await get('save-node-fields').onclick();await new Promise(r=>setTimeout(r,0));
+   assert.equal(run('selected'),keep,'a failed apply does not switch steps');
+   assert.equal(run('formDirty'),true,'and the input stays unapplied');
+   run("documentDraft.nodes=documentDraft.nodes.filter(n=>n.id!=='taken');formDirty=false;jsonDirty=false");
+   // JSON applied over discarded form input: the form now shows the applied step.
+   run("select(documentDraft.nodes[0].id)");get('node-fields').listeners.input();run("fieldInputs.id.input.value='discarded'");
+   get('node-config').value=JSON.stringify(Object.assign({},run('documentDraft.nodes[0]'),{id:'from-json'}));get('node-config').listeners.input();
+   confirmAnswer=true;await get('update-node').listeners.click();await new Promise(r=>setTimeout(r,0));
+   assert.equal(run('selected'),'from-json');assert.equal(run("fieldInputs.id.input.value"),'from-json','the form is refilled from the applied step');
+   assert.equal(run('formDirty'),false);
+   // A changed draft exports the screen's draft, not the stored version.
+   let exported=null;run("request=async()=>{throw new Error('stored version must not be fetched');}");
+   context.URL={createObjectURL:b=>{exported=b;return 'blob:x';}};context.Blob=class{constructor(parts){this.text=parts.join('');}};
+   run("version=3;draftChanged=true");await get('export').listeners.click();await new Promise(r=>setTimeout(r,0));
+   assert.ok(exported&&/from-json/.test(exported.text),'export uses the edited draft');
+   run("documentDraft.nodes.push({id:'reader',kind:'tool',connection_id:'mine',operation:'inspect',capability:'docs.read',arguments:{q:1},scope:'secret-scope',required:true});documentDraft.nodes[0].allowed_paths=['src']");
+   await get('export').listeners.click();await new Promise(r=>setTimeout(r,0));
+   const out=JSON.parse(exported.text),reader=out.nodes.find(n=>n.id==='reader');
+   assert.equal(reader.connection_id,'reconnect-required');assert.equal(reader.scope,'');assert.deepEqual(reader.arguments,{});
+   assert.ok(!('allowed_paths' in out.nodes[0]),'local paths are not exported');
+   run("documentDraft.nodes=documentDraft.nodes.filter(n=>n.id!=='reader');delete documentDraft.nodes[0].allowed_paths");
+   run("draftChanged=false");
+   // Discarding an unsaved draft also drops its browser copy (a reload must not bring it back).
+   run("draftChanged=true;lastProject='P'");get('project').value='P';removedDrafts=[];confirmAnswer=true;
+   await run("proceed(['draft'],()=>{})");
+   assert.deepEqual(removedDrafts,['workflow-draft:P']);
+   // During a project switch the picker already shows the new project: the old project's copy goes.
+   run("draftChanged=true");get('project').value='Q';removedDrafts=[];
+   await run("proceed(['draft'],()=>{})");
+   assert.deepEqual(removedDrafts,['workflow-draft:P'],'the draft is removed from its own project, not the new one');
+   get('project').value='P';run("draftChanged=false");
+   // A save that finishes while a project switch waits for confirmation still belongs to this draft:
+   // cancelling the switch keeps the new base version (no endless 409 afterwards).
+   {const kept=run('JSON.stringify({d:documentDraft,v:version,s:selected})');
+    run("open({schema_version:1,id:'basev',name:'Base',nodes:[{id:'n',kind:'role',role_id:'developer'}],edges:[]},2);draftChanged=true;lastProject='P'");get('project').value='P';
+    run("request=async(op)=>{if(op==='save'){await new Promise(r=>globalThis.__release=r);return {version:3,versions:[]};}return {workflows:[]};}");
+    const saving=get('save').listeners.click();await new Promise(r=>setTimeout(r,0));
+    get('workflow-name').value='edited while saving';get('workflow-name').listeners.input();
+    let answer;confirmAnswer=new Promise(r=>answer=r);
+    get('project').value='Q';get('project').listeners.change();await new Promise(r=>setTimeout(r,0));
+    run("__release()");await saving;
+    answer(false);await new Promise(r=>setTimeout(r,0));
+    assert.equal(get('project').value,'P');
+    assert.equal(run('version'),3,'the finished save sets the base version of this draft');
+    confirmAnswer=true;run("draftChanged=false");
+    run(`{const k=${kept};documentDraft=k.d;version=k.v;selected=k.s;render();}`);}
+   // A project list answering while a switch waits for confirmation keeps the draft in its project.
+   {run("lastProject='P';request=async(op)=>{if(op==='bootstrap')await new Promise(r=>globalThis.__release=r);return {token:'t',projects:[{id:'P',name:'P',version:1},{id:'Q',name:'Q',version:1}],presets:[],workflows:[]};}");
+    get('project').value='P';const reloading=run('reload()');await new Promise(r=>setTimeout(r,0));
+    get('project').value='Q';run('__release()');await reloading.catch(()=>{});
+    assert.equal(run('lastProject'),'P','the open draft still belongs to P');
+    get('project').value='P';}
+   // A confirmed project switch hands the draft key to the new project at once.
+   {const kept2=run('JSON.stringify({d:documentDraft,v:version,s:selected})');
+    run("lastProject='P';draftChanged=false;formDirty=false;jsonDirty=false;request=async()=>new Promise(()=>{})");confirmAnswer=true;
+    get('project').value='Q';get('project').listeners.change();await new Promise(r=>setTimeout(r,0));
+    assert.equal(run('docProject()'),'Q','drafts made while Q loads belong to Q');
+    run("lastProject='P'");get('project').value='P';
+    run(`{const k=${kept2};documentDraft=k.d;version=k.v;selected=k.s;render();}`);}
+   // A saved list that answers after a project switch does not replace the new project's list.
+   const kept=get('saved').children;
+   run("request=async(op)=>{await new Promise(r=>globalThis.__release=r);return {workflows:[{id:'late',name:'Late',current_version:1}]};}");
+   get('project').value='P';const listing=run('saved()');get('project').value='Q';run('__release()');await listing;
+   assert.equal(get('saved').children,kept,'the late list is dropped');
+   get('project').value='P';}
 
   // Version diff explains layout-only changes.
   run("renderDiff({base:1,version:2,diff:{nodes:{added:[],removed:[],changed:[]},edges:{added:[],removed:[]},config:[],layout:{moved:['plan'],added:[],removed:[]},semantic_changed:false}})");

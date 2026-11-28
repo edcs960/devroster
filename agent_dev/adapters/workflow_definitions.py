@@ -6,6 +6,7 @@ from copy import deepcopy
 from agent_dev.domain.content import canonical, digest
 from agent_dev.domain.errors import DomainError, ErrorCode
 from agent_dev.domain.role_policy import ROLES
+from agent_dev.domain.status import STATE_LABEL
 from agent_dev.domain.workflow_graph import (
     WorkflowValidationError,
     impact,
@@ -304,11 +305,29 @@ def check_custom_roles(graph, profile):
         )
 
 
+DESIGN_FIELD = "design_reference_available"
+
+
+def design_metadata(graph, metadata, profile):
+    """``metadata`` plus the design condition value, only when ``graph`` tests it (other
+    snapshots keep their digest). The value comes from the profile, not from task input."""
+    value = dict(metadata)
+    value.pop(DESIGN_FIELD, None)
+    if any(
+        node.get("kind") == "condition" and node.get("field") == DESIGN_FIELD
+        for node in (graph or {}).get("nodes", [])
+    ):
+        present = (profile or {}).get("approved_designs") or (profile or {}).get("design_references")
+        value[DESIGN_FIELD] = "yes" if present else "no"
+    return value
+
+
 def trusted_metadata(metadata):
     value = deepcopy(metadata or {})
     # Workflow metadata is what the task is about, not its configuration: a workflow document
     # in config_override contains words like "schema_version" that would read as DB impact.
     value.pop("config_override", None)
+    value.pop(DESIGN_FIELD, None)  # computed from the profile by design_metadata, never input
     impacts = impact(value)
     risk = value.get("risk", [])
     risks = [risk] if isinstance(risk, str) else risk if isinstance(risk, list) else []
@@ -319,15 +338,9 @@ def trusted_metadata(metadata):
 
 
 class WorkflowDefinitions:
-    def __init__(self, config_root=None, *, runtime=None):
-        if runtime is None:
-            from agent_dev.adapters.workflow_runtime import WorkflowRuntime
-
-            if config_root is None:
-                raise DomainError(ErrorCode.INVALID_INPUT, "Configuration root required.")
-            from pathlib import Path
-
-            runtime = WorkflowRuntime(Path(config_root))
+    def __init__(self, *, runtime):
+        # Built with a runtime (workflow_services.definitions(root) for a folder): the runtime
+        # imports this module, so this module does not create one.
         self.runtime = runtime
         self.store = runtime.store
 
@@ -451,7 +464,16 @@ class WorkflowDefinitions:
 
     def preview(self, document, metadata=None, project_id=None):
         result = self.validate(document, project_id)
-        result.update(preview(result["document"], trusted_metadata(metadata)))
+        result.update(
+            preview(
+                result["document"],
+                design_metadata(
+                    result["document"],
+                    trusted_metadata(metadata),
+                    self._profile(project_id) if project_id else {},
+                ),
+            )
+        )
         result["required_gates"] = (
             self._profile(project_id).get("verification", {}).get("required_gates", [])
             if project_id
@@ -553,12 +575,27 @@ class WorkflowDefinitions:
 
     def execution_state(self, task_id):
         snapshot = self.store.snapshot(task_id)
+        resolved = snapshot["resolved"]
+        selected = resolved.get("workflow")
+        # Snapshots older than the flag are legacy when no Workflow was selected.
+        legacy = bool(resolved.get("workflow_legacy", not selected))
+        # T-24 K5 (R3): the saved Workflow version the run is pinned to. Any part may be missing
+        # (a graph passed directly has no saved version); legacy flows have none at all.
+        workflow = (
+            None
+            if legacy or not isinstance(selected, dict)
+            else {key: selected.get(key) for key in ("id", "version", "digest")}
+        )
+        state = self.store.task(task_id).state.value
         return {
             "task_id": task_id,
-            "state": self.store.task(task_id).state.value,
+            "state": state,
+            "state_label": STATE_LABEL.get(state, state),
             "generation": self.store.generation(task_id),
             "snapshot_digest": snapshot["digest"],
-            "document": snapshot["resolved"].get("workflow_graph"),
+            "legacy": legacy,
+            "workflow": workflow,
+            "document": resolved.get("workflow_graph"),
             "nodes": self.store.node_runs(task_id),
             "artifacts": self.store.db.rows(
                 "SELECT path,digest,kind FROM artifacts WHERE task_id=? ORDER BY created_at",

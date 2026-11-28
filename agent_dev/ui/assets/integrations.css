@@ -49,3 +49,15 @@ body.app-shell.page-integrations .connection-editor .fields>label{margin:6px 0;f
 .page-integrations .catalog-row button{min-height:36px;padding:6px 12px;font-size:13px}
 @media(max-width:700px){.page-integrations .catalog-row{grid-template-columns:minmax(0,1fr) auto}.page-integrations .catalog-group-tag,.page-integrations .catalog-transport{display:none}}
 .launch-facts{display:grid;grid-template-columns:minmax(0,1fr);gap:var(--sp-1);margin:0}.launch-facts dt{font-size:var(--fs-xs);color:var(--c-text-3);font-weight:var(--fw-semibold)}.launch-facts dd{margin:0 0 var(--sp-2);font-family:var(--font-mono,ui-monospace,monospace);font-size:var(--fs-sm);overflow-wrap:anywhere}
+/* T-24 U10 K23: shared connections usable in this project, and the use dialog. */
+.page-integrations .shared-list{list-style:none;margin:0 0 var(--sp-4);padding:0}
+.page-integrations .shared-row{display:grid;grid-template-columns:minmax(0,1fr) auto auto;gap:var(--sp-3);align-items:center;padding:var(--sp-2) var(--sp-1);border-bottom:1px solid var(--ui-border)}
+.page-integrations .shared-name{display:flex;flex-direction:column;min-width:0;overflow-wrap:anywhere}
+.page-integrations .shared-name span,.page-integrations .shared-uses{font-size:var(--fs-sm);color:var(--c-text-2);overflow-wrap:anywhere}
+.page-integrations .shared-uses{grid-column:1/-1}
+.page-integrations .shared-list .empty{padding:var(--sp-2) 0}
+#bind-dialog .bind-choices{display:flex;flex-wrap:wrap;gap:var(--sp-2) var(--sp-4);border:1px solid var(--ui-border);border-radius:var(--r-md);padding:var(--sp-3);margin:var(--sp-3) 0;min-width:0}
+#bind-dialog .bind-choices label{display:inline-flex;align-items:center;gap:var(--sp-1);overflow-wrap:anywhere}
+#bind-dialog .fields{display:grid;gap:var(--sp-3)}
+#bind-dialog .error{color:var(--c-danger)}
+@media(max-width:700px){.page-integrations .shared-row{grid-template-columns:minmax(0,1fr) auto}.page-integrations .shared-row button{grid-column:1/-1}}

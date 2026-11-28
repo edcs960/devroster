@@ -2,8 +2,10 @@
 
 import threading
 
+from agent_dev.adapters.project_roots import protected_root_problem
 from agent_dev.adapters.project_setup import ProjectSetup
 from agent_dev.adapters.workspace_registry import configuration_for, register_root, root_path, roots
+from agent_dev.domain.errors import DomainError, ErrorCode
 
 
 class WorkspaceSessions:
@@ -28,6 +30,9 @@ class WorkspaceSessions:
         original_current = current
         if not root.is_dir():
             raise ValueError("폴더가 없거나 이동되었습니다. 기존 폴더를 다시 등록해주세요.")
+        problem = protected_root_problem(root)
+        if problem:  # registered before T-30 part 3: refuse before starting a server
+            raise DomainError(ErrorCode.INVALID_INPUT, problem)
         current = str(ProjectSetup(current).root)
         if str(root) not in [current, *roots()]:
             raise ValueError("프로젝트 폴더를 먼저 등록해주세요.")
@@ -48,7 +53,9 @@ class WorkspaceSessions:
                     thread.start()
                     self.children.append((server, thread))
                 # Keep the starting workspace reachable from the newly opened one.
-                if root_path(current).is_dir():
+                # (not when the starting folder is protected, e.g. the home folder of a first run:
+                # moving from there to a real project must keep working)
+                if root_path(current).is_dir() and not protected_root_problem(current):
                     register_root(original_current)
                 register_root(configuration, remember=True)
             except Exception:

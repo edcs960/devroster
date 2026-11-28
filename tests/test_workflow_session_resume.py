@@ -3,6 +3,7 @@
 import json
 
 import pytest
+from cli_fakes import route_runs
 
 pytest_plugins = ["test_workflow_runtime"]
 
@@ -136,6 +137,7 @@ def test_claude_runner_passes_resume_and_reads_session_id(tmp_path, monkeypatch)
             return json.dumps({"result": "done", "session_id": "s-2", "usage": {}}), ""
 
     monkeypatch.setattr("subprocess.Popen", Process)
+    route_runs(monkeypatch, Process)
     runner = claude_cli.ClaudeCliRunner(
         {
             "load_env_files": False,
@@ -146,7 +148,6 @@ def test_claude_runner_passes_resume_and_reads_session_id(tmp_path, monkeypatch)
             "process_registry_path": str(tmp_path / "registry.json"),
         }
     )
-    runner._help_text = "--setting-sources"
     task = Task.from_dict({"id": "T", "title": "t"})
     step = PipelineStep("developer", "dev", "output.md", "prompt.md")
     agent = AgentConfig("dev", "dev", "", True, "")
@@ -273,6 +274,7 @@ def test_codex_runner_resumes_with_the_same_sandbox(tmp_path, monkeypatch):
             return '{"type":"thread.started","thread_id":"t-2"}\n{"type":"turn.completed"}', ""
 
     monkeypatch.setattr("subprocess.Popen", Process)
+    route_runs(monkeypatch, Process)
     runner = codex_cli.CodexCliRunner(
         {
             "load_env_files": False,
@@ -284,7 +286,6 @@ def test_codex_runner_resumes_with_the_same_sandbox(tmp_path, monkeypatch):
             "process_registry_path": str(tmp_path / "registry.json"),
         }
     )
-    runner._exec_help = ""
     runner.add_dirs = [extra]
     task = Task.from_dict({"id": "T", "title": "t"})
     step = PipelineStep("developer", "dev", "output.md", "prompt.md")
@@ -301,6 +302,7 @@ def test_codex_runner_resumes_with_the_same_sandbox(tmp_path, monkeypatch):
     assert command[1:4] == ["exec", "resume", "t-2"] and cwd == tmp_path.resolve()
     assert "-C" not in command and "--sandbox" not in command and "--add-dir" not in command
     assert 'sandbox_mode="read-only"' in command
+    assert command.count('approval_policy="never"') == 1  # a resumed thread keeps its own otherwise
     assert f'sandbox_workspace_write.writable_roots=["{extra}"]' in command
     assert command[-1].endswith("prompt")
 

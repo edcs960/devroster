@@ -132,7 +132,9 @@ def approve(config_root, project_root, digest_value: str, actor: str = "local-us
     from agent_dev.adapters import workspace_trust
 
     workspace_trust.require(config_root, "훅 승인")
-    workspace_trust.approve_hooks(config_root, digest_value, actor)
+    from agent_dev.adapters import trust_approvals
+
+    trust_approvals.approve_hooks(config_root, digest_value, actor)
     return {"digest": digest_value}
 
 
@@ -161,18 +163,43 @@ def _command(project_root: Path, command: list[str]) -> list[str]:
     return list(command)
 
 
-def run(event: str, bundle: dict | None, project_root, cwd, context: dict, secrets=()) -> list[dict]:
-    """Run the event's hooks in order. Blocking events stop at the first failure."""
+def _approved_here(bundle: dict, config_root) -> Path | None:
+    """The project folder to run ``bundle`` in, only if it is this workspace's project folder,
+    the hook file there holds exactly these hooks, and this computer approved them (T-94).
+
+    A bundle comes from an approved task's input; a folder copied with its DB brings such inputs
+    along, so the bundle alone never decides what runs or where."""
+    if config_root is None:
+        return None
+    from agent_dev.adapters.workspace_locator import project_root as source_of
+
+    if not bundle.get("root"):
+        return None  # never "the current folder"
+    try:
+        source = Path(source_of(Path(config_root))).resolve()
+        if Path(str(bundle["root"])).resolve() != source:
+            return None
+        current = read_hooks(source)
+    except (DomainError, OSError, ValueError, TypeError):
+        return None
+    same = current["events"] == bundle.get("events") and current["digest"] == bundle.get("digest")
+    if not same or not current["digest"] or approved_digest(config_root) != current["digest"]:
+        return None
+    return source
+
+
+def run(event: str, bundle: dict | None, project_root, cwd, context: dict, secrets=(), *, config_root) -> list[dict]:
+    """Run the event's hooks in order. Blocking events stop at the first failure.
+
+    ``config_root`` is the workspace whose approval counts; without a match nothing runs."""
     if not bundle or event not in bundle.get("events", {}):
         return []
     from agent_dev.adapters.bounded_process import run_bounded
 
-    project_root = Path(project_root)
-    try:
-        unchanged = _digest(project_root) == bundle["digest"]
-    except DomainError:
-        unchanged = False
-    if not unchanged:
+    approved = _approved_here(bundle, config_root)
+    if approved is not None:
+        project_root = approved
+    if approved is None:
         return [{
             "event": event,
             "name": "승인 확인",
@@ -338,7 +365,7 @@ def studio_event(root, context: dict):
     """studio_confirmed: run approved hooks in the background after a Studio confirmation."""
     import threading
 
-    from agent_dev.adapters.workflow_runtime import project_root
+    from agent_dev.adapters.workspace_locator import project_root
 
     try:
         config = _config(root)
@@ -351,7 +378,7 @@ def studio_event(root, context: dict):
     bundle = dict(hooks, root=str(source))
 
     def work():
-        results = run("studio_confirmed", bundle, source, source, context)
+        results = run("studio_confirmed", bundle, source, source, context, config_root=config)
         log_results(config, "studio_confirmed", results, context)
 
     thread = threading.Thread(target=work, name="devroster-studio-hooks")

@@ -1,6 +1,6 @@
 [project]
 name = "devroster"
-version = "0.5.0"
+version = "0.5.1"
 description = "Local AI development workbench: plan documents to specs, mockups and approved, verified tasks run by your AI CLIs"
 requires-python = ">=3.11"
 readme = "README.md"
@@ -17,7 +17,11 @@ dev = [
 ci = [
   "ruff==0.17.4",
   "pyright==1.1.414",
-  "build==1.6.1"
+  "coverage==7.17.3",
+  "build==1.6.1",
+  "pytest-xdist==3.8.0",
+  "pytest-cov==7.1.0",
+  "execnet==2.1.2"
 ]
 app = ["pyinstaller>=6.16"]
 
@@ -58,8 +62,19 @@ include = ["agent_dev*"]
     "config/templates/*/*.md",
 ]
 
+[tool.pytest.ini_options]
+# Only the tracked suite: folders git ignores (local tools, copies) are never collected.
+testpaths = ["tests"]
+
 [tool.ruff]
 line-length = 100
+
+[tool.coverage.run]
+branch = true
+source = ["agent_dev"]
+
+[tool.coverage.report]
+skip_empty = true
 
 [tool.pyright]
 pythonVersion = "3.11"

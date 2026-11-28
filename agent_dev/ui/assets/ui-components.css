@@ -239,3 +239,31 @@ dialog[open]::backdrop { animation: ui-fade-in var(--dur-2) ease-out; }
   .spinner, :where(button,.btn)[aria-busy=true]::after { animation: ui-spin 1.6s linear infinite !important; }
 }
 @media(max-width:767px) { :where(.panel,.card,.metric,.preset,.tree-pane,.code-pane,.detail,.editor) { padding: var(--sp-4); } }
+
+/* ── Local tabs: sibling pages under one menu item (T-24 K10, e.g. 요구사항 근거 / 변경) ── */
+:where(.local-tabs) { display: flex; flex-wrap: wrap; gap: var(--sp-1); margin: 0 0 var(--sp-4); border-bottom: var(--bw-1) solid var(--c-border); }
+:where(.local-tabs) > a { display: inline-flex; align-items: center; min-height: var(--h-md); padding: 0 var(--sp-3); margin-bottom: calc(-1 * var(--bw-1)); color: var(--c-text-3); font-weight: var(--fw-semibold); border-bottom: var(--bw-2) solid transparent; text-decoration: none; }
+:where(.local-tabs) > a:hover { color: var(--c-text); text-decoration: none; }
+:where(.local-tabs) > a[aria-current=page] { color: var(--c-text); border-bottom-color: var(--c-accent); }
+
+/* T-24 K5·K6: step approval panel (work room and /workflows run tab) and in-page tabs */
+:where(.step-panel) { display: grid; gap: var(--sp-3); }
+:where(.step-facts) { display: grid; grid-template-columns: max-content 1fr; gap: var(--sp-1) var(--sp-3); margin: 0; font-size: var(--fs-sm); }
+:where(.step-facts) dt { color: var(--c-text-3); }
+:where(.step-facts) dd { margin: 0; overflow-wrap: anywhere; }
+:where(.step-card) { display: grid; gap: var(--sp-2); padding: var(--sp-3); border: var(--bw-1) solid var(--c-border); border-radius: var(--r-md); background: var(--c-surface); }
+:where(.step-card) h3 { margin: 0; font-size: var(--fs-md); }
+:where(.step-card) textarea, :where(.step-card) input { width: 100%; }
+:where(.step-actions) { display: flex; flex-wrap: wrap; gap: var(--sp-2); }
+:where(.page-tabs) { display: flex; flex-wrap: wrap; gap: var(--sp-1); margin: 0 0 var(--sp-4); border-bottom: var(--bw-1) solid var(--c-border); }
+:where(.page-tabs) > [role=tab] { min-height: var(--h-md); padding: 0 var(--sp-3); margin-bottom: calc(-1 * var(--bw-1)); border: 0; border-bottom: var(--bw-2) solid transparent; border-radius: 0; background: none; color: var(--c-text-3); font-weight: var(--fw-semibold); }
+:where(.page-tabs) > [role=tab][aria-selected=true] { color: var(--c-text); border-bottom-color: var(--c-accent); }
+@media (max-width: 480px) { :where(.step-facts) { grid-template-columns: 1fr; } }
+
+/* T-24 K11: code viewer badge (current source / change diff / requirement evidence) */
+:where(.viewer-badge) { display: flex; flex-wrap: wrap; gap: var(--sp-1) var(--sp-2); align-items: center; margin: 0 0 var(--sp-2); font-size: var(--fs-sm); color: var(--c-text-3); overflow-wrap: anywhere; }
+:where(.viewer-badge) .viewer-kind { padding: 0 var(--sp-2); border: var(--bw-1) solid var(--c-border); border-radius: var(--r-full); color: var(--c-text); font-weight: var(--fw-semibold); }
+:where(.viewer-badge[data-kind=diff]) .viewer-kind { border-color: var(--c-info-border); background: var(--c-info-bg); }
+:where(.viewer-badge[data-kind=evidence]) .viewer-kind { border-color: var(--c-success-border); background: var(--c-success-bg); }
+:where(.viewer-badge) .viewer-stale { color: var(--c-warning, var(--c-text)); font-weight: var(--fw-semibold); }
+:where(.viewer-badge.stale) .viewer-kind { border-color: var(--c-warning-border); background: var(--c-warning-bg); }

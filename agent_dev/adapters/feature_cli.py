@@ -61,9 +61,9 @@ def run(args):
                 "message": "PKCE callback은 로컬 웹 서버에서 처리합니다. 등록 OAuth client ID가 필요합니다.",
             }
     if namespace == "workflow":
-        from agent_dev.adapters.workflow_definitions import WorkflowDefinitions
+        from agent_dev.adapters.workflow_services import definitions
 
-        app = WorkflowDefinitions(root)
+        app = definitions(root)
         project = args.project or ProjectSetup(root).current_profile()[0]
         if action == "presets":
             return {"presets": app.presets()}

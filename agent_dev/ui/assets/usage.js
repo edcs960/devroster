@@ -42,6 +42,26 @@
   const duration = s => s < 60 ? Math.round(s) + '초' : s < 3600 ? Math.floor(s / 60) + '분' : Math.floor(s / 3600) + '시간 ' + Math.floor(s % 3600 / 60) + '분';
   let generation = 0, timer = null, labels = {};
 
+  const FLAGS = {
+    cache_write_ttl_assumed: '캐시 생성 수명을 몰라 기본 단가로 계산',
+    cache_write_rate_fallback: '캐시 생성 단가가 없어 입력 단가로 계산',
+    cache_write_unmeasured: '보고되지 않은 캐시 생성을 입력 단가로 계산',
+    cache_counts_missing: '캐시 수가 보고되지 않음',
+    legacy_record: '캐시 생성 구분 없음(예전 기록)',
+  };
+  // T-16: pay-per-use is money; subscription is API prices for comparison only; previous = old rules.
+  const KIND_LABELS = {metered: '종량제', subscription: '구독형 환산', previous: '이전 계산 기준'};
+  // The amount shown as spend: pay-per-use when kinds are known; a bucket with only earlier-rule
+  // calls shows those (as before). Subscription conversions are never the headline amount.
+  const sorted = bucket => Object.keys(bucket.kinds || {}).some(kind => kind !== 'previous');
+  const spend = bucket => sorted(bucket) ? money((bucket.kinds || {}).metered) : money(bucket.cost);
+  const others = bucket => Object.entries(bucket.kinds || {}).filter(([kind, cost]) => kind !== 'metered' && Object.keys(cost).length)
+    .map(([kind, cost]) => (KIND_LABELS[kind] || kind) + ' ' + money(cost) + (kind === 'subscription' ? '(실제 청구 아님)' : '')).join(' · ');
+  function costCell(tr, bucket) {
+    const td = cell(tr, spend(bucket), 'num');
+    if (sorted(bucket) && others(bucket)) td.append(node('small', others(bucket)));
+    return td;
+  }
   function tile(parent, label, value, note, group) {
     const cell = node('div', undefined, 'usage-tile');
     if (group) cell.dataset.group = group;
@@ -92,7 +112,7 @@
       const bar = node('div', undefined, 'usage-bar');
       if (!day.total_tokens) bar.dataset.empty = '';
       if (day.total_tokens) bar.style.height = Math.max(2, Math.round(day.total_tokens / peak * 100)) + '%';
-      bar.title = day.day + ' · 토큰 ' + number(day.total_tokens) + ' · 호출 ' + number(day.calls) + (Object.keys(day.cost).length ? ' · ' + money(day.cost) : '');
+      bar.title = day.day + ' · 토큰 ' + number(day.total_tokens) + ' · 호출 ' + number(day.calls) + (Object.keys(day.cost).length ? ' · ' + (sorted(day) ? '종량제 ' + spend(day) + (others(day) ? ' · ' + others(day) : '') : money(day.cost)) : '');
       chart.append(bar);
     }
     chart.setAttribute('aria-label', '일별 토큰 막대 그래프, ' + daily.length + '일, 최대 ' + number(peak) + ' 토큰. 아래 "일별 값 보기"에서 값을 표로 볼 수 있습니다.');
@@ -101,11 +121,12 @@
     const body = $('daily-rows'); body.replaceChildren();
     for (const day of [...daily].reverse()) {
       const row = node('tr');
-      cell(row, day.day); cell(row, number(day.calls), 'num'); cell(row, number(day.total_tokens), 'num'); cell(row, money(day.cost), 'num');
+      cell(row, day.day); cell(row, number(day.calls), 'num'); cell(row, number(day.total_tokens), 'num'); costCell(row, day);
       body.append(row);
     }
   }
 
+  const PURPOSES = {cross_check: '교차 검토', repair: '형식 수리', fallback: '세션 실패 후 단계별 실행', drift: '드리프트 검사'};
   function renderUsage(data) {
     const totals = data.totals, cost = data.cost;
     $('usage-period-label').textContent = data.days ? '최근 ' + data.days + '일 (오늘 포함)' : '전체 기간';
@@ -115,7 +136,15 @@
     tile(tiles, '출력 토큰', compact(totals.output_tokens));
     tile(tiles, '합계 토큰', compact(totals.total_tokens));
     tile(tiles, 'AI 실행 시간', duration(totals.runner_seconds || 0));
-    tile(tiles, '예상 비용', money(totals.cost), cost.known_calls || cost.unknown_calls ? '산정 ' + number(cost.known_calls) + '회' + (cost.auto_calls ? ' (자동 가격표 ' + number(cost.auto_calls) + '회)' : '') + ' · 미산정 ' + number(cost.unknown_calls) + '회' : '');
+    const counted = cost.known_calls || cost.unknown_calls ? '산정 ' + number(cost.known_calls) + '회' + (cost.auto_calls ? ' (자동 가격표 ' + number(cost.auto_calls) + '회)' : '') + ' · 미산정 ' + number(cost.unknown_calls) + '회' : '';
+    const kinds = totals.kinds || {};
+    if (kinds.metered || kinds.subscription) {
+      tile(tiles, '종량제 예상 비용', money(kinds.metered), '예산 알림·일시정지에 넣는 비용 · ' + counted);
+      if (kinds.subscription) tile(tiles, '구독형 환산', money(kinds.subscription), 'API 단가로 환산한 값, 실제 청구 아님');
+      if (kinds.previous) tile(tiles, '이전 계산 기준', money(kinds.previous), '구독형·종량제 구분 전에 승인한 작업과 기록');
+    } else {
+      tile(tiles, '예상 비용', money(totals.cost), counted);
+    }
     const reasons = Object.entries(cost.reasons || {}).map(([key, count]) => (REASONS[key] || key) + ' ' + number(count) + '회');
     const hint = $('cost-hint'); hint.replaceChildren();
     if (cost.unknown_calls) {
@@ -125,7 +154,14 @@
         hint.append('자동 가격표에 없는 모델과 구독형 CLI의 가격은 ', link, '에서 입력하며, 입력한 뒤 승인하는 작업부터 적용됩니다.');
       }
     }
-    hint.hidden = !cost.unknown_calls;
+    // Estimates that rest on an assumption are named (D-15 6), so a number is never read as exact.
+    const flagged = Object.entries(cost.flags || {}).filter(([key]) => FLAGS[key]).map(([key, count]) => FLAGS[key] + ' ' + number(count) + '회');
+    if (flagged.length) hint.append((cost.unknown_calls ? ' ' : '') + '추정이 들어간 계산: ' + flagged.join(', ') + '.');
+    // T-26: failed calls and the calls beside the main ones (cross-checks, repairs…) are counted too.
+    const extra = Object.entries(totals.purposes || {}).filter(([key]) => PURPOSES[key]).map(([key, count]) => PURPOSES[key] + ' ' + number(count) + '회');
+    if (totals.failed_calls) hint.append((hint.childNodes.length ? ' ' : '') + '실패한 AI 호출 ' + number(totals.failed_calls) + '회도 보고된 사용량만큼 합계에 넣었습니다.');
+    if (extra.length) hint.append((hint.childNodes.length ? ' ' : '') + '본 작업 외 호출: ' + extra.join(', ') + '.');
+    hint.hidden = !hint.childNodes.length;
     const none = !totals.calls;
     $('usage-none').hidden = !none;
     $('usage-detail').hidden = none;
@@ -135,19 +171,19 @@
       const tr = node('tr');
       const name = cell(tr, PROVIDERS[row.provider] || row.provider || '알 수 없음');
       name.append(node('small', row.model || '모델 정보 없음'));
-      cell(tr, number(row.calls), 'num'); cell(tr, compact(row.input_tokens), 'num'); cell(tr, compact(row.output_tokens), 'num'); cell(tr, money(row.cost), 'num');
+      cell(tr, number(row.calls), 'num'); cell(tr, compact(row.input_tokens), 'num'); cell(tr, compact(row.output_tokens), 'num'); costCell(tr, row);
       models.append(tr);
     }
     if (!data.by_model.length) emptyRow(models, 5, '기록 없음');
     const roles = $('role-rows'); roles.replaceChildren();
     for (const row of data.by_role) {
       const tr = node('tr');
-      cell(tr, roleLabel(row.role)); cell(tr, number(row.calls), 'num'); cell(tr, compact(row.total_tokens), 'num'); cell(tr, money(row.cost), 'num');
+      cell(tr, roleLabel(row.role)); cell(tr, number(row.calls), 'num'); cell(tr, compact(row.total_tokens), 'num'); costCell(tr, row);
       roles.append(tr);
     }
     if (!data.by_role.length) emptyRow(roles, 4, '기록 없음');
     const features = $('feature-rows'); features.replaceChildren();
-    const usageCell = (tr, bucket) => { const td = cell(tr, compact(bucket.total_tokens) + ' 토큰', 'num'); td.append(node('small', money(bucket.cost) + ' · ' + number(bucket.calls) + '회')); };
+    const usageCell = (tr, bucket) => { const td = cell(tr, compact(bucket.total_tokens) + ' 토큰', 'num'); td.append(node('small', (sorted(bucket) ? '종량제 ' + spend(bucket) + (others(bucket) ? ' · ' + others(bucket) : '') : money(bucket.cost)) + ' · ' + number(bucket.calls) + '회')); };
     for (const row of data.by_studio || []) {
       const tr = node('tr');
       const name = node('a', row.title); name.href = '/studio?' + new URLSearchParams({project_id: row.id});
@@ -172,7 +208,7 @@
       const tr = node('tr');
       cell(tr).append(taskLink(row.id, row.title));
       cell(tr).append(stateChip(row.state));
-      cell(tr, number(row.calls), 'num'); cell(tr, compact(row.total_tokens), 'num'); cell(tr, money(row.cost), 'num'); cell(tr, when(row.last_call_at), 'num');
+      cell(tr, number(row.calls), 'num'); cell(tr, compact(row.total_tokens), 'num'); costCell(tr, row); cell(tr, when(row.last_call_at), 'num');
       tasks.append(tr);
     }
     if (!data.by_task.length) emptyRow(tasks, 6, '기록 없음');

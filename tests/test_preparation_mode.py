@@ -10,6 +10,7 @@ import time
 from pathlib import Path
 
 import pytest
+import trust_helper
 from test_reusable_workspace import Runner, approved
 from test_reusable_workspace import workspace as _workspace
 from test_studio import specifications
@@ -161,8 +162,7 @@ def test_preparation_browser(workspace, tmp_path, monkeypatch):
         pytest.skip('Opt in to installed Playwright/browser; no installation.')
     monkeypatch.setenv('DEVROSTER_HOME', str(tmp_path / 'app-home'))
     # A fresh management folder knows no workspace yet; trust the fixture explicitly.
-    from agent_dev.adapters import workspace_trust
-    workspace_trust.trust(workspace)
+    trust_helper.trust(workspace)
     approved(workspace)
     save_mode(workspace, False)
     server = make_server(workspace, port=0)

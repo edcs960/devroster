@@ -1,0 +1,2210 @@
+{
+  "_comment": "T-35: English user-facing error messages still to translate (T-33). Shrinks only: remove an entry when its message is translated; a new English message fails the test.",
+  "messages": [
+    [
+      "agent_dev/adapters/api_runner.py",
+      "DomainError",
+      "Unsupported API provider."
+    ],
+    [
+      "agent_dev/adapters/artifacts.py",
+      "DomainError",
+      "Artifact attempt lost its lease."
+    ],
+    [
+      "agent_dev/adapters/artifacts.py",
+      "DomainError",
+      "Artifact path escaped output root."
+    ],
+    [
+      "agent_dev/adapters/artifacts.py",
+      "DomainError",
+      "Artifact requires its running owner attempt."
+    ],
+    [
+      "agent_dev/adapters/artifacts.py",
+      "DomainError",
+      "Artifact scope escapes project."
+    ],
+    [
+      "agent_dev/adapters/artifacts.py",
+      "DomainError",
+      "Attempt evidence is immutable."
+    ],
+    [
+      "agent_dev/adapters/artifacts.py",
+      "DomainError",
+      "Canonical path escaped output root."
+    ],
+    [
+      "agent_dev/adapters/artifacts.py",
+      "DomainError",
+      "Checkpoint path escaped output root."
+    ],
+    [
+      "agent_dev/adapters/artifacts.py",
+      "DomainError",
+      "Checkpoint pointer escaped output root."
+    ],
+    [
+      "agent_dev/adapters/artifacts.py",
+      "DomainError",
+      "Evidence digest mismatch."
+    ],
+    [
+      "agent_dev/adapters/artifacts.py",
+      "DomainError",
+      "Evidence path unavailable."
+    ],
+    [
+      "agent_dev/adapters/artifacts.py",
+      "DomainError",
+      "Invalid attempt artifact path."
+    ],
+    [
+      "agent_dev/adapters/artifacts.py",
+      "DomainError",
+      "Invalid canonical output filename."
+    ],
+    [
+      "agent_dev/adapters/artifacts.py",
+      "DomainError",
+      "Invalid phase artifact path."
+    ],
+    [
+      "agent_dev/adapters/backup.py",
+      "DomainError",
+      "Canonical workspace runtime configuration is missing."
+    ],
+    [
+      "agent_dev/adapters/backup.py",
+      "reject",
+      "An approved design the project uses is missing."
+    ],
+    [
+      "agent_dev/adapters/backup.py",
+      "reject",
+      "Approved design asset differs from its name."
+    ],
+    [
+      "agent_dev/adapters/backup.py",
+      "reject",
+      "Approved design asset is missing."
+    ],
+    [
+      "agent_dev/adapters/backup.py",
+      "reject",
+      "Approved design asset name is invalid."
+    ],
+    [
+      "agent_dev/adapters/backup.py",
+      "reject",
+      "Approved design digest or provenance differs."
+    ],
+    [
+      "agent_dev/adapters/backup.py",
+      "reject",
+      "Approved design source provenance differs."
+    ],
+    [
+      "agent_dev/adapters/backup.py",
+      "reject",
+      "Artifact changed during capture; retry when idle."
+    ],
+    [
+      "agent_dev/adapters/backup.py",
+      "reject",
+      "Artifact contains a symlink."
+    ],
+    [
+      "agent_dev/adapters/backup.py",
+      "reject",
+      "Artifact contains a symlink."
+    ],
+    [
+      "agent_dev/adapters/backup.py",
+      "reject",
+      "Artifact contains a symlink."
+    ],
+    [
+      "agent_dev/adapters/backup.py",
+      "reject",
+      "Artifact digest or persisted provenance differs."
+    ],
+    [
+      "agent_dev/adapters/backup.py",
+      "reject",
+      "Artifact directory contains a symlink."
+    ],
+    [
+      "agent_dev/adapters/backup.py",
+      "reject",
+      "Artifact directory contains a symlink."
+    ],
+    [
+      "agent_dev/adapters/backup.py",
+      "reject",
+      "Artifact exceeds the size limit."
+    ],
+    [
+      "agent_dev/adapters/backup.py",
+      "reject",
+      "Artifact exceeds the size limit."
+    ],
+    [
+      "agent_dev/adapters/backup.py",
+      "reject",
+      "Artifact exceeds the size limit."
+    ],
+    [
+      "agent_dev/adapters/backup.py",
+      "reject",
+      "Artifact provenance is invalid."
+    ],
+    [
+      "agent_dev/adapters/backup.py",
+      "reject",
+      "Atomic no-overwrite directory restore is unavailable on this platform."
+    ],
+    [
+      "agent_dev/adapters/backup.py",
+      "reject",
+      "Atomic no-overwrite directory restore is unavailable on this system."
+    ],
+    [
+      "agent_dev/adapters/backup.py",
+      "reject",
+      "Backup database integrity check failed."
+    ],
+    [
+      "agent_dev/adapters/backup.py",
+      "reject",
+      "Backup database integrity/schema check failed."
+    ],
+    [
+      "agent_dev/adapters/backup.py",
+      "reject",
+      "Backup database is missing required schema objects."
+    ],
+    [
+      "agent_dev/adapters/backup.py",
+      "reject",
+      "Backup file exceeds the size limit."
+    ],
+    [
+      "agent_dev/adapters/backup.py",
+      "reject",
+      "Backup file exceeds the size limit."
+    ],
+    [
+      "agent_dev/adapters/backup.py",
+      "reject",
+      "Backup inputs changed during capture; retry when the workspace is idle."
+    ],
+    [
+      "agent_dev/adapters/backup.py",
+      "reject",
+      "Backup inputs must be regular files without symlink ancestors."
+    ],
+    [
+      "agent_dev/adapters/backup.py",
+      "reject",
+      "Bundle contains an approved design asset no approval refers to."
+    ],
+    [
+      "agent_dev/adapters/backup.py",
+      "reject",
+      "Bundle contains files outside configuration and task evidence."
+    ],
+    [
+      "agent_dev/adapters/backup.py",
+      "reject",
+      "Bundle contains unredacted secret material."
+    ],
+    [
+      "agent_dev/adapters/backup.py",
+      "reject",
+      "Bundle digest mismatch."
+    ],
+    [
+      "agent_dev/adapters/backup.py",
+      "reject",
+      "Bundle files do not match the manifest."
+    ],
+    [
+      "agent_dev/adapters/backup.py",
+      "reject",
+      "Bundle is missing required workspace files."
+    ],
+    [
+      "agent_dev/adapters/backup.py",
+      "reject",
+      "Bundle path escaped its managed scope."
+    ],
+    [
+      "agent_dev/adapters/backup.py",
+      "reject",
+      "Configuration contains a symlink."
+    ],
+    [
+      "agent_dev/adapters/backup.py",
+      "reject",
+      "Configuration contains a symlink."
+    ],
+    [
+      "agent_dev/adapters/backup.py",
+      "reject",
+      "Configuration exceeds the size limit."
+    ],
+    [
+      "agent_dev/adapters/backup.py",
+      "reject",
+      "Database contains unredacted secret material; correct the original input before backup."
+    ],
+    [
+      "agent_dev/adapters/backup.py",
+      "reject",
+      "Database manifest digest/size differs."
+    ],
+    [
+      "agent_dev/adapters/backup.py",
+      "reject",
+      "Database schema differs from its manifest."
+    ],
+    [
+      "agent_dev/adapters/backup.py",
+      "reject",
+      "Declared database is missing or undeclared."
+    ],
+    [
+      "agent_dev/adapters/backup.py",
+      "reject",
+      "Design reference digest or source provenance differs."
+    ],
+    [
+      "agent_dev/adapters/backup.py",
+      "reject",
+      "Duplicate bundle path."
+    ],
+    [
+      "agent_dev/adapters/backup.py",
+      "reject",
+      "Evidence escaped the output root."
+    ],
+    [
+      "agent_dev/adapters/backup.py",
+      "reject",
+      "Expanded bundle exceeds the size limit."
+    ],
+    [
+      "agent_dev/adapters/backup.py",
+      "reject",
+      "Format1 cannot contain Studio or integration caches."
+    ],
+    [
+      "agent_dev/adapters/backup.py",
+      "reject",
+      "Hidden files are not portable evidence."
+    ],
+    [
+      "agent_dev/adapters/backup.py",
+      "reject",
+      "Immutable evidence contains secret material; correct the input before backup."
+    ],
+    [
+      "agent_dev/adapters/backup.py",
+      "reject",
+      "Invalid artifact manifest or timestamp."
+    ],
+    [
+      "agent_dev/adapters/backup.py",
+      "reject",
+      "Invalid bundle path."
+    ],
+    [
+      "agent_dev/adapters/backup.py",
+      "reject",
+      "Invalid database manifest."
+    ],
+    [
+      "agent_dev/adapters/backup.py",
+      "reject",
+      "Invalid or duplicate bundle entries."
+    ],
+    [
+      "agent_dev/adapters/backup.py",
+      "reject",
+      "Invalid or unowned web backup command/lease identity."
+    ],
+    [
+      "agent_dev/adapters/backup.py",
+      "reject",
+      "Invalid web backup identity."
+    ],
+    [
+      "agent_dev/adapters/backup.py",
+      "reject",
+      "Invalid web backup identity."
+    ],
+    [
+      "agent_dev/adapters/backup.py",
+      "reject",
+      "Invalid workspace backup input: {}"
+    ],
+    [
+      "agent_dev/adapters/backup.py",
+      "reject",
+      "Invalid workspace bundle."
+    ],
+    [
+      "agent_dev/adapters/backup.py",
+      "reject",
+      "Invalid workspace bundle."
+    ],
+    [
+      "agent_dev/adapters/backup.py",
+      "reject",
+      "Manifest exceeds the size limit."
+    ],
+    [
+      "agent_dev/adapters/backup.py",
+      "reject",
+      "No canonical or Studio database to back up; initialize the workspace first."
+    ],
+    [
+      "agent_dev/adapters/backup.py",
+      "reject",
+      "Recover the interrupted upgrade before creating a backup."
+    ],
+    [
+      "agent_dev/adapters/backup.py",
+      "reject",
+      "Registered artifact is missing or its digest differs."
+    ],
+    [
+      "agent_dev/adapters/backup.py",
+      "reject",
+      "Registered artifact is missing or its digest differs."
+    ],
+    [
+      "agent_dev/adapters/backup.py",
+      "reject",
+      "Restore destination already exists; it will not be overwritten."
+    ],
+    [
+      "agent_dev/adapters/backup.py",
+      "reject",
+      "Restore destination already exists; it will not be overwritten."
+    ],
+    [
+      "agent_dev/adapters/backup.py",
+      "reject",
+      "Restore destination contains a symlink."
+    ],
+    [
+      "agent_dev/adapters/backup.py",
+      "reject",
+      "Restore requires a new destination; existing folders will not be overwritten."
+    ],
+    [
+      "agent_dev/adapters/backup.py",
+      "reject",
+      "Store backups outside managed configuration and output directories."
+    ],
+    [
+      "agent_dev/adapters/backup.py",
+      "reject",
+      "Studio presence does not match its database manifest."
+    ],
+    [
+      "agent_dev/adapters/backup.py",
+      "reject",
+      "Unsupported backup database schema or unknown tables."
+    ],
+    [
+      "agent_dev/adapters/backup.py",
+      "reject",
+      "Unsupported backup database schema."
+    ],
+    [
+      "agent_dev/adapters/backup.py",
+      "reject",
+      "Unsupported backup table schema."
+    ],
+    [
+      "agent_dev/adapters/backup.py",
+      "reject",
+      "Unsupported bundle manifest."
+    ],
+    [
+      "agent_dev/adapters/backup.py",
+      "reject",
+      "Unsupported file type or bundle size."
+    ],
+    [
+      "agent_dev/adapters/backup.py",
+      "reject",
+      "Unsupported or modified backup schema object."
+    ],
+    [
+      "agent_dev/adapters/backup.py",
+      "reject",
+      "Use a fresh .zip backup destination."
+    ],
+    [
+      "agent_dev/adapters/backup.py",
+      "reject",
+      "Web backup identity requires its canonical command database."
+    ],
+    [
+      "agent_dev/adapters/backup.py",
+      "reject",
+      "Web capture coordination requires a validated web backup identity."
+    ],
+    [
+      "agent_dev/adapters/backup.py",
+      "reject",
+      "Workspace bundle exceeds the size/file-count limit."
+    ],
+    [
+      "agent_dev/adapters/backup.py",
+      "reject",
+      "Workspace database is busy; retry when idle. {}"
+    ],
+    [
+      "agent_dev/adapters/backup.py",
+      "reject",
+      "Workspace has active execution/jobs or leases; finish/recover it before backup."
+    ],
+    [
+      "agent_dev/adapters/backup_capture.py",
+      "DomainError",
+      "Backup capture stalled without progress."
+    ],
+    [
+      "agent_dev/adapters/backup_capture.py",
+      "DomainError",
+      "Backup capture stalled without progress."
+    ],
+    [
+      "agent_dev/adapters/cli_runner.py",
+      "DomainError",
+      "Additional repositories must be approved task worktrees."
+    ],
+    [
+      "agent_dev/adapters/cli_runner.py",
+      "DomainError",
+      "Configured model is unsupported by this CLI account. Select a supported model in the project profile and approve a new task."
+    ],
+    [
+      "agent_dev/adapters/cli_runner.py",
+      "DomainError",
+      "Design folders must be this task's delivery folder."
+    ],
+    [
+      "agent_dev/adapters/cli_runner.py",
+      "DomainError",
+      "Runner execution failed; inspect restricted local evidence."
+    ],
+    [
+      "agent_dev/adapters/cli_runner.py",
+      "DomainError",
+      "Runner quota exhausted."
+    ],
+    [
+      "agent_dev/adapters/cli_runner.py",
+      "DomainError",
+      "Runner requires authentication."
+    ],
+    [
+      "agent_dev/adapters/cli_runner.py",
+      "DomainError",
+      "Runner response exceeds evidence limit."
+    ],
+    [
+      "agent_dev/adapters/cli_runner.py",
+      "DomainError",
+      "Runner timed out."
+    ],
+    [
+      "agent_dev/adapters/cli_runner.py",
+      "DomainError",
+      "Skill folders must come from the verified cache."
+    ],
+    [
+      "agent_dev/adapters/cli_runner.py",
+      "DomainError",
+      "Unknown runner adapter."
+    ],
+    [
+      "agent_dev/adapters/command_line.py",
+      "DomainError",
+      "Choose --recover or --apply."
+    ],
+    [
+      "agent_dev/adapters/command_line.py",
+      "DomainError",
+      "Migration comparison must be zero-diff."
+    ],
+    [
+      "agent_dev/adapters/command_line.py",
+      "DomainError",
+      "No shadow database. Run migrate first."
+    ],
+    [
+      "agent_dev/adapters/command_line.py",
+      "DomainError",
+      "Notification connection and channel grant required."
+    ],
+    [
+      "agent_dev/adapters/command_line.py",
+      "DomainError",
+      "Revision must be a number."
+    ],
+    [
+      "agent_dev/adapters/command_line.py",
+      "DomainError",
+      "Two distinct tagged releases and rollback drills required."
+    ],
+    [
+      "agent_dev/adapters/command_line.py",
+      "DomainError",
+      "Unknown command."
+    ],
+    [
+      "agent_dev/adapters/command_line.py",
+      "DomainError",
+      "Unknown migration mode."
+    ],
+    [
+      "agent_dev/adapters/command_line.py",
+      "DomainError",
+      "Unknown notification project."
+    ],
+    [
+      "agent_dev/adapters/command_line.py",
+      "DomainError",
+      "Unknown plan."
+    ],
+    [
+      "agent_dev/adapters/command_line.py",
+      "DomainError",
+      "Unknown project; register it first."
+    ],
+    [
+      "agent_dev/adapters/command_line.py",
+      "DomainError",
+      "Unreadable knowledge file: {}"
+    ],
+    [
+      "agent_dev/adapters/command_line.py",
+      "DomainError",
+      "`{} {}` cannot preview with --dry-run{}; nothing was changed."
+    ],
+    [
+      "agent_dev/adapters/design_references.py",
+      "DomainError",
+      "Unknown project."
+    ],
+    [
+      "agent_dev/adapters/external_tools.py",
+      "DomainError",
+      "Browser evidence must stay in its worktree."
+    ],
+    [
+      "agent_dev/adapters/external_tools.py",
+      "DomainError",
+      "Credential reference unavailable."
+    ],
+    [
+      "agent_dev/adapters/external_tools.py",
+      "DomainError",
+      "Design response exceeds evidence limit."
+    ],
+    [
+      "agent_dev/adapters/external_tools.py",
+      "DomainError",
+      "Design service request failed."
+    ],
+    [
+      "agent_dev/adapters/external_tools.py",
+      "DomainError",
+      "Design service unavailable."
+    ],
+    [
+      "agent_dev/adapters/external_tools.py",
+      "DomainError",
+      "External tool failed; restricted local evidence required."
+    ],
+    [
+      "agent_dev/adapters/external_tools.py",
+      "DomainError",
+      "Invalid Figma file key."
+    ],
+    [
+      "agent_dev/adapters/external_tools.py",
+      "DomainError",
+      "Security rules file unavailable."
+    ],
+    [
+      "agent_dev/adapters/external_tools.py",
+      "DomainError",
+      "Semgrep needs a registered local rules file."
+    ],
+    [
+      "agent_dev/adapters/external_tools.py",
+      "DomainError",
+      "Tool executable unavailable."
+    ],
+    [
+      "agent_dev/adapters/external_tools.py",
+      "DomainError",
+      "Tool execution cancelled or timed out."
+    ],
+    [
+      "agent_dev/adapters/external_tools.py",
+      "DomainError",
+      "Tool response exceeds evidence limit."
+    ],
+    [
+      "agent_dev/adapters/external_tools.py",
+      "DomainError",
+      "Unsupported GitHub query."
+    ],
+    [
+      "agent_dev/adapters/governance.py",
+      "DomainError",
+      "Confirmed knowledge needs same-project passing evidence."
+    ],
+    [
+      "agent_dev/adapters/governance.py",
+      "DomainError",
+      "Knowledge requires bounded source and commit."
+    ],
+    [
+      "agent_dev/adapters/governance.py",
+      "DomainError",
+      "Knowledge source changed."
+    ],
+    [
+      "agent_dev/adapters/governance.py",
+      "DomainError",
+      "Knowledge source differs from its recorded commit."
+    ],
+    [
+      "agent_dev/adapters/governance.py",
+      "DomainError",
+      "Unknown feedback."
+    ],
+    [
+      "agent_dev/adapters/harness.py",
+      "DomainError",
+      "Agent output exceeds control parser limits."
+    ],
+    [
+      "agent_dev/adapters/harness.py",
+      "DomainError",
+      "Exactly one Harness Control block required."
+    ],
+    [
+      "agent_dev/adapters/harness.py",
+      "DomainError",
+      "Harness fields must be bounded strings."
+    ],
+    [
+      "agent_dev/adapters/harness.py",
+      "DomainError",
+      "Invalid Harness status."
+    ],
+    [
+      "agent_dev/adapters/harness.py",
+      "DomainError",
+      "Issue control fields missing."
+    ],
+    [
+      "agent_dev/adapters/harness.py",
+      "DomainError",
+      "Malformed Harness Control JSON."
+    ],
+    [
+      "agent_dev/adapters/harness.py",
+      "DomainError",
+      "Pass result cannot request reentry."
+    ],
+    [
+      "agent_dev/adapters/harness.py",
+      "DomainError",
+      "Unknown Harness Control field."
+    ],
+    [
+      "agent_dev/adapters/harness.py",
+      "DomainError",
+      "Unknown reentry phase."
+    ],
+    [
+      "agent_dev/adapters/notifications.py",
+      "DomainError",
+      "Discord channel must be a snowflake ID."
+    ],
+    [
+      "agent_dev/adapters/notifications.py",
+      "DomainError",
+      "Discord credential reference unavailable."
+    ],
+    [
+      "agent_dev/adapters/notifications.py",
+      "DomainError",
+      "Discord delivery failed; retry scheduled."
+    ],
+    [
+      "agent_dev/adapters/phase_catalog.py",
+      "DomainError",
+      "Approved phase catalog required."
+    ],
+    [
+      "agent_dev/adapters/phase_catalog.py",
+      "DomainError",
+      "Duplicate phase identifier."
+    ],
+    [
+      "agent_dev/adapters/phase_catalog.py",
+      "DomainError",
+      "Duplicate verification gate name."
+    ],
+    [
+      "agent_dev/adapters/phase_catalog.py",
+      "DomainError",
+      "Late structured edit or invalid task approval."
+    ],
+    [
+      "agent_dev/adapters/phase_catalog.py",
+      "DomainError",
+      "Structured edit requires current task execution authority."
+    ],
+    [
+      "agent_dev/adapters/phase_catalog.py",
+      "DomainError",
+      "Structured edits could not be parsed."
+    ],
+    [
+      "agent_dev/adapters/phase_catalog.py",
+      "DomainError",
+      "Structured role requires an explicit repository module."
+    ],
+    [
+      "agent_dev/adapters/phase_catalog.py",
+      "DomainError",
+      "Unsafe registered gate command."
+    ],
+    [
+      "agent_dev/adapters/phase_catalog.py",
+      "DomainError",
+      "Verification repository must be registered."
+    ],
+    [
+      "agent_dev/adapters/presets.py",
+      "DomainError",
+      "Preset destination exists; never overwritten."
+    ],
+    [
+      "agent_dev/adapters/presets.py",
+      "DomainError",
+      "Preset inference is ambiguous; choose an explicit --preset."
+    ],
+    [
+      "agent_dev/adapters/presets.py",
+      "DomainError",
+      "Unknown preset."
+    ],
+    [
+      "agent_dev/adapters/publishing.py",
+      "DomainError",
+      "Current publish approvals required."
+    ],
+    [
+      "agent_dev/adapters/publishing.py",
+      "DomainError",
+      "Current publish approvals required."
+    ],
+    [
+      "agent_dev/adapters/publishing.py",
+      "DomainError",
+      "Expected exactly one task pull request."
+    ],
+    [
+      "agent_dev/adapters/publishing.py",
+      "DomainError",
+      "Explicit local-user approval required."
+    ],
+    [
+      "agent_dev/adapters/publishing.py",
+      "DomainError",
+      "Git operation failed; check repository configuration."
+    ],
+    [
+      "agent_dev/adapters/publishing.py",
+      "DomainError",
+      "PR head differs from verified worktree."
+    ],
+    [
+      "agent_dev/adapters/publishing.py",
+      "DomainError",
+      "Publish requires current approvals and passing verification."
+    ],
+    [
+      "agent_dev/adapters/publishing.py",
+      "DomainError",
+      "Publish task changed while acquiring ownership."
+    ],
+    [
+      "agent_dev/adapters/publishing.py",
+      "DomainError",
+      "Publish worktree ownership mismatch."
+    ],
+    [
+      "agent_dev/adapters/publishing.py",
+      "DomainError",
+      "Source changed after verification; approve a new task plan."
+    ],
+    [
+      "agent_dev/adapters/publishing.py",
+      "DomainError",
+      "Unknown publish evidence."
+    ],
+    [
+      "agent_dev/adapters/publishing.py",
+      "DomainError",
+      "Unregistered publish repository."
+    ],
+    [
+      "agent_dev/adapters/publishing.py",
+      "DomainError",
+      "Verified source changed before publish."
+    ],
+    [
+      "agent_dev/adapters/role_execution.py",
+      "DomainError",
+      "Worktree contains an escaping symlink."
+    ],
+    [
+      "agent_dev/adapters/runner_registry.py",
+      "DomainError",
+      "All eligible runners are on cooldown."
+    ],
+    [
+      "agent_dev/adapters/runner_registry.py",
+      "DomainError",
+      "Eligible runner requires authentication."
+    ],
+    [
+      "agent_dev/adapters/runner_registry.py",
+      "DomainError",
+      "Required independent registered reviewer unavailable."
+    ],
+    [
+      "agent_dev/adapters/runner_registry.py",
+      "DomainError",
+      "Required independent review did not pass."
+    ],
+    [
+      "agent_dev/adapters/runner_registry.py",
+      "DomainError",
+      "Required runner capabilities unavailable."
+    ],
+    [
+      "agent_dev/adapters/state/sqlite/database.py",
+      "DomainError",
+      "Database schema is newer than this application."
+    ],
+    [
+      "agent_dev/adapters/state/sqlite/safety.py",
+      "DomainError",
+      "Heartbeat lost ownership."
+    ],
+    [
+      "agent_dev/adapters/state/sqlite/safety.py",
+      "DomainError",
+      "Idempotency key reused with another request."
+    ],
+    [
+      "agent_dev/adapters/state/sqlite/safety.py",
+      "DomainError",
+      "Lease resource, holder and positive TTL required."
+    ],
+    [
+      "agent_dev/adapters/state/sqlite/safety.py",
+      "DomainError",
+      "Resource already leased."
+    ],
+    [
+      "agent_dev/adapters/state/sqlite/store.py",
+      "DomainError",
+      "Actor, decision and expected node version required."
+    ],
+    [
+      "agent_dev/adapters/state/sqlite/store.py",
+      "DomainError",
+      "Approval actor or node identity mismatch."
+    ],
+    [
+      "agent_dev/adapters/state/sqlite/store.py",
+      "DomainError",
+      "Approval node version or generation changed."
+    ],
+    [
+      "agent_dev/adapters/state/sqlite/store.py",
+      "DomainError",
+      "Approval note must be text up to 4000 characters."
+    ],
+    [
+      "agent_dev/adapters/state/sqlite/store.py",
+      "DomainError",
+      "Approval target and actor required."
+    ],
+    [
+      "agent_dev/adapters/state/sqlite/store.py",
+      "DomainError",
+      "Current approvals invalidated."
+    ],
+    [
+      "agent_dev/adapters/state/sqlite/store.py",
+      "DomainError",
+      "Current blocked approved task required."
+    ],
+    [
+      "agent_dev/adapters/state/sqlite/store.py",
+      "DomainError",
+      "Current design and plan approvals required."
+    ],
+    [
+      "agent_dev/adapters/state/sqlite/store.py",
+      "DomainError",
+      "Current design approval required."
+    ],
+    [
+      "agent_dev/adapters/state/sqlite/store.py",
+      "DomainError",
+      "Current design approval required."
+    ],
+    [
+      "agent_dev/adapters/state/sqlite/store.py",
+      "DomainError",
+      "Design belongs to another project."
+    ],
+    [
+      "agent_dev/adapters/state/sqlite/store.py",
+      "DomainError",
+      "Design identifier belongs to another project."
+    ],
+    [
+      "agent_dev/adapters/state/sqlite/store.py",
+      "DomainError",
+      "Design version changed."
+    ],
+    [
+      "agent_dev/adapters/state/sqlite/store.py",
+      "DomainError",
+      "Duplicate task ID."
+    ],
+    [
+      "agent_dev/adapters/state/sqlite/store.py",
+      "DomainError",
+      "Expected version required."
+    ],
+    [
+      "agent_dev/adapters/state/sqlite/store.py",
+      "DomainError",
+      "Finding retry budget exhausted."
+    ],
+    [
+      "agent_dev/adapters/state/sqlite/store.py",
+      "DomainError",
+      "Input snapshot digest mismatch."
+    ],
+    [
+      "agent_dev/adapters/state/sqlite/store.py",
+      "DomainError",
+      "Input snapshot required."
+    ],
+    [
+      "agent_dev/adapters/state/sqlite/store.py",
+      "DomainError",
+      "Input snapshot required."
+    ],
+    [
+      "agent_dev/adapters/state/sqlite/store.py",
+      "DomainError",
+      "Invalid frozen follow-up mapping."
+    ],
+    [
+      "agent_dev/adapters/state/sqlite/store.py",
+      "DomainError",
+      "Invalid phase result."
+    ],
+    [
+      "agent_dev/adapters/state/sqlite/store.py",
+      "DomainError",
+      "Late Workflow result or invalid task approval."
+    ],
+    [
+      "agent_dev/adapters/state/sqlite/store.py",
+      "DomainError",
+      "Lease belongs to another task."
+    ],
+    [
+      "agent_dev/adapters/state/sqlite/store.py",
+      "DomainError",
+      "Lease expired or superseded."
+    ],
+    [
+      "agent_dev/adapters/state/sqlite/store.py",
+      "DomainError",
+      "Phase already running."
+    ],
+    [
+      "agent_dev/adapters/state/sqlite/store.py",
+      "DomainError",
+      "Phase attempt is not owned and running."
+    ],
+    [
+      "agent_dev/adapters/state/sqlite/store.py",
+      "DomainError",
+      "Phase idempotency key belongs to another execution."
+    ],
+    [
+      "agent_dev/adapters/state/sqlite/store.py",
+      "DomainError",
+      "Phase requires an approved running task."
+    ],
+    [
+      "agent_dev/adapters/state/sqlite/store.py",
+      "DomainError",
+      "Plan draft task digest mismatch."
+    ],
+    [
+      "agent_dev/adapters/state/sqlite/store.py",
+      "DomainError",
+      "Project version changed."
+    ],
+    [
+      "agent_dev/adapters/state/sqlite/store.py",
+      "DomainError",
+      "Project version changed."
+    ],
+    [
+      "agent_dev/adapters/state/sqlite/store.py",
+      "DomainError",
+      "Snapshot design differs from approved document."
+    ],
+    [
+      "agent_dev/adapters/state/sqlite/store.py",
+      "DomainError",
+      "Task dependency cycle."
+    ],
+    [
+      "agent_dev/adapters/state/sqlite/store.py",
+      "DomainError",
+      "Task lease required."
+    ],
+    [
+      "agent_dev/adapters/state/sqlite/store.py",
+      "DomainError",
+      "Tasks require ID/title strings and a dependency list."
+    ],
+    [
+      "agent_dev/adapters/state/sqlite/store.py",
+      "DomainError",
+      "Terminal Workflow node is immutable."
+    ],
+    [
+      "agent_dev/adapters/state/sqlite/store.py",
+      "DomainError",
+      "Unknown task ID."
+    ],
+    [
+      "agent_dev/adapters/state/sqlite/store.py",
+      "DomainError",
+      "Unknown task ID."
+    ],
+    [
+      "agent_dev/adapters/state/sqlite/store.py",
+      "DomainError",
+      "Unknown task dependency."
+    ],
+    [
+      "agent_dev/adapters/state/sqlite/store.py",
+      "DomainError",
+      "Workflow node changed."
+    ],
+    [
+      "agent_dev/adapters/studio_generation.py",
+      "DomainError",
+      "Runner quota exhausted."
+    ],
+    [
+      "agent_dev/adapters/task_queries.py",
+      "DomainError",
+      "Invalid task filters."
+    ],
+    [
+      "agent_dev/adapters/task_queries.py",
+      "DomainError",
+      "No canonical database; initialize or migrate first."
+    ],
+    [
+      "agent_dev/adapters/task_queries.py",
+      "DomainError",
+      "Page must be between 1 and 1000000."
+    ],
+    [
+      "agent_dev/adapters/task_queries.py",
+      "DomainError",
+      "Query limit must be between 1 and 200."
+    ],
+    [
+      "agent_dev/adapters/task_queries.py",
+      "DomainError",
+      "Unknown task ID."
+    ],
+    [
+      "agent_dev/adapters/task_queries.py",
+      "DomainError",
+      "Unknown task state filter."
+    ],
+    [
+      "agent_dev/adapters/tool_gateway.py",
+      "DomainError",
+      "Invalid test URL."
+    ],
+    [
+      "agent_dev/adapters/tool_gateway.py",
+      "DomainError",
+      "One-time privileged tool approval required."
+    ],
+    [
+      "agent_dev/adapters/tool_gateway.py",
+      "DomainError",
+      "Privileged capability, actor and registered scope required."
+    ],
+    [
+      "agent_dev/adapters/tool_gateway.py",
+      "DomainError",
+      "Tool approval task, phase or scope differs; grant may have expired."
+    ],
+    [
+      "agent_dev/adapters/tool_gateway.py",
+      "DomainError",
+      "Tool authentication required."
+    ],
+    [
+      "agent_dev/adapters/tool_gateway.py",
+      "DomainError",
+      "Tool capability disabled or unhealthy."
+    ],
+    [
+      "agent_dev/adapters/tool_gateway.py",
+      "DomainError",
+      "Tool connection changed."
+    ],
+    [
+      "agent_dev/adapters/tool_gateway.py",
+      "DomainError",
+      "Tool grant requires its approved task and phase."
+    ],
+    [
+      "agent_dev/adapters/tool_gateway.py",
+      "DomainError",
+      "Tool operation must enforce timeout and cancellation."
+    ],
+    [
+      "agent_dev/adapters/tool_gateway.py",
+      "DomainError",
+      "Tool scope or timeout is not allowed."
+    ],
+    [
+      "agent_dev/adapters/tool_gateway.py",
+      "DomainError",
+      "Unregistered tool."
+    ],
+    [
+      "agent_dev/adapters/upgrades.py",
+      "reject",
+      "Configuration changed after interruption; recovery needs manual review."
+    ],
+    [
+      "agent_dev/adapters/upgrades.py",
+      "reject",
+      "Interrupted upgrade requires devroster upgrade --recover before proceeding."
+    ],
+    [
+      "agent_dev/adapters/upgrades.py",
+      "reject",
+      "Invalid upgrade journal."
+    ],
+    [
+      "agent_dev/adapters/upgrades.py",
+      "reject",
+      "No valid upgrade journal to recover."
+    ],
+    [
+      "agent_dev/adapters/upgrades.py",
+      "reject",
+      "Unowned upgrade staging file."
+    ],
+    [
+      "agent_dev/adapters/upgrades.py",
+      "reject",
+      "Unsupported or newer workspace version; use a compatible package."
+    ],
+    [
+      "agent_dev/adapters/upgrades.py",
+      "reject",
+      "Upgrade journal digest mismatch."
+    ],
+    [
+      "agent_dev/adapters/upgrades.py",
+      "reject",
+      "Upgrade requires regular managed configuration files."
+    ],
+    [
+      "agent_dev/adapters/upgrades.py",
+      "reject",
+      "Upgrade supports initialized portable workspaces only."
+    ],
+    [
+      "agent_dev/adapters/upgrades.py",
+      "reject",
+      "Workspace changed during backup; retry when idle."
+    ],
+    [
+      "agent_dev/adapters/upgrades.py",
+      "reject",
+      "Workspace is active; finish or recover execution before upgrade."
+    ],
+    [
+      "agent_dev/adapters/verification.py",
+      "DomainError",
+      "Approvals invalidated during verification."
+    ],
+    [
+      "agent_dev/adapters/verification.py",
+      "DomainError",
+      "Duplicate verification gate name."
+    ],
+    [
+      "agent_dev/adapters/verification.py",
+      "DomainError",
+      "Task phases have not completed."
+    ],
+    [
+      "agent_dev/adapters/verification.py",
+      "DomainError",
+      "Unsafe verification command or directory."
+    ],
+    [
+      "agent_dev/adapters/verification.py",
+      "DomainError",
+      "Verification pointer escaped output root."
+    ],
+    [
+      "agent_dev/adapters/verification.py",
+      "DomainError",
+      "Verification report escaped output root."
+    ],
+    [
+      "agent_dev/adapters/verification.py",
+      "DomainError",
+      "Verification repository must be registered."
+    ],
+    [
+      "agent_dev/adapters/wiki_knowledge.py",
+      "DomainError",
+      "Explicit approver required."
+    ],
+    [
+      "agent_dev/adapters/wiki_knowledge.py",
+      "DomainError",
+      "Wiki directory cannot be a symlink."
+    ],
+    [
+      "agent_dev/adapters/wiki_knowledge.py",
+      "DomainError",
+      "docs/wiki belongs to project '{}'; render another project from its own workspace."
+    ],
+    [
+      "agent_dev/adapters/wiki_knowledge.py",
+      "DomainError",
+      "{} r{} has no final resolution evidence (resolved issue, passing phase output or committed file); revise it with evidence."
+    ],
+    [
+      "agent_dev/adapters/wiki_knowledge.py",
+      "DomainError",
+      "{} r{} is {}, not a candidate."
+    ],
+    [
+      "agent_dev/adapters/wiki_knowledge.py",
+      "DomainError",
+      "{} r{} sources changed since proposal; revise it."
+    ],
+    [
+      "agent_dev/adapters/wiki_knowledge.py",
+      "DomainError",
+      "{} r{} stored body differs from its digest; revise it."
+    ],
+    [
+      "agent_dev/adapters/wiki_knowledge.py",
+      "_invalid",
+      "A retirement reason is required."
+    ],
+    [
+      "agent_dev/adapters/wiki_knowledge.py",
+      "_invalid",
+      "Duplicate item_id in one proposal."
+    ],
+    [
+      "agent_dev/adapters/wiki_knowledge.py",
+      "_invalid",
+      "Evidence kind must be one of {}."
+    ],
+    [
+      "agent_dev/adapters/wiki_knowledge.py",
+      "_invalid",
+      "File evidence has uncommitted changes: {}"
+    ],
+    [
+      "agent_dev/adapters/wiki_knowledge.py",
+      "_invalid",
+      "File evidence must be inside a git repository: {}"
+    ],
+    [
+      "agent_dev/adapters/wiki_knowledge.py",
+      "_invalid",
+      "Knowledge '{}' exceeds {} characters."
+    ],
+    [
+      "agent_dev/adapters/wiki_knowledge.py",
+      "_invalid",
+      "Knowledge '{}' is required text."
+    ],
+    [
+      "agent_dev/adapters/wiki_knowledge.py",
+      "_invalid",
+      "Knowledge entry must be an object."
+    ],
+    [
+      "agent_dev/adapters/wiki_knowledge.py",
+      "_invalid",
+      "Knowledge importance must be one of {}."
+    ],
+    [
+      "agent_dev/adapters/wiki_knowledge.py",
+      "_invalid",
+      "Knowledge item {} exists; revise it instead."
+    ],
+    [
+      "agent_dev/adapters/wiki_knowledge.py",
+      "_invalid",
+      "Knowledge item {} has no active revision."
+    ],
+    [
+      "agent_dev/adapters/wiki_knowledge.py",
+      "_invalid",
+      "Knowledge item_id must look like 'L01' or 'T-PLAYWRIGHT'."
+    ],
+    [
+      "agent_dev/adapters/wiki_knowledge.py",
+      "_invalid",
+      "Knowledge modules must be up to 10 repository ids."
+    ],
+    [
+      "agent_dev/adapters/wiki_knowledge.py",
+      "_invalid",
+      "Knowledge needs 1 to {} sources and at most {} evidence."
+    ],
+    [
+      "agent_dev/adapters/wiki_knowledge.py",
+      "_invalid",
+      "Knowledge page must be one of {}."
+    ],
+    [
+      "agent_dev/adapters/wiki_knowledge.py",
+      "_invalid",
+      "Knowledge page must be one of {}."
+    ],
+    [
+      "agent_dev/adapters/wiki_knowledge.py",
+      "_invalid",
+      "Knowledge paths cannot contain backticks, '|' or control characters."
+    ],
+    [
+      "agent_dev/adapters/wiki_knowledge.py",
+      "_invalid",
+      "Knowledge roles must be catalog role ids, custom role ids or 'all'."
+    ],
+    [
+      "agent_dev/adapters/wiki_knowledge.py",
+      "_invalid",
+      "Knowledge source is missing: {}"
+    ],
+    [
+      "agent_dev/adapters/wiki_knowledge.py",
+      "_invalid",
+      "Knowledge source is too large: {}"
+    ],
+    [
+      "agent_dev/adapters/wiki_knowledge.py",
+      "_invalid",
+      "Knowledge sources and evidence must be lists."
+    ],
+    [
+      "agent_dev/adapters/wiki_knowledge.py",
+      "_invalid",
+      "Knowledge sources are project-relative paths."
+    ],
+    [
+      "agent_dev/adapters/wiki_knowledge.py",
+      "_invalid",
+      "Knowledge sources cannot pass through symlinks."
+    ],
+    [
+      "agent_dev/adapters/wiki_knowledge.py",
+      "_invalid",
+      "Knowledge tags must be up to 10 lowercase slugs."
+    ],
+    [
+      "agent_dev/adapters/wiki_knowledge.py",
+      "_invalid",
+      "Unknown knowledge item {}."
+    ],
+    [
+      "agent_dev/adapters/wiki_knowledge.py",
+      "_invalid",
+      "Unknown knowledge revision {} r{}."
+    ],
+    [
+      "agent_dev/adapters/wiki_knowledge.py",
+      "_invalid",
+      "Unknown project."
+    ],
+    [
+      "agent_dev/adapters/wiki_knowledge.py",
+      "_invalid",
+      "Verification run {} is not a passed run of this project."
+    ],
+    [
+      "agent_dev/adapters/workflow_definitions.py",
+      "DomainError",
+      "Built-in preset is immutable. Clone with a new ID."
+    ],
+    [
+      "agent_dev/adapters/workflow_definitions.py",
+      "DomainError",
+      "Expected Workflow version required."
+    ],
+    [
+      "agent_dev/adapters/workflow_definitions.py",
+      "DomainError",
+      "Unknown Workflow preset."
+    ],
+    [
+      "agent_dev/adapters/workflow_definitions.py",
+      "DomainError",
+      "Unknown Workflow version."
+    ],
+    [
+      "agent_dev/adapters/workflow_definitions.py",
+      "DomainError",
+      "Unknown preset version."
+    ],
+    [
+      "agent_dev/adapters/workflow_definitions.py",
+      "DomainError",
+      "Unknown project."
+    ],
+    [
+      "agent_dev/adapters/workflow_definitions.py",
+      "DomainError",
+      "Unregistered project role: {}"
+    ],
+    [
+      "agent_dev/adapters/workflow_definitions.py",
+      "DomainError",
+      "Workflow changed in another tab; draft preserved."
+    ],
+    [
+      "agent_dev/adapters/workflow_definitions.py",
+      "WorkflowValidationError",
+      "Fixed model/effort requires an explicit registered provider."
+    ],
+    [
+      "agent_dev/adapters/workflow_definitions.py",
+      "WorkflowValidationError",
+      "Node provider must be registered and enabled."
+    ],
+    [
+      "agent_dev/adapters/workflow_runtime.py",
+      "DomainError",
+      "Frozen handoff module unavailable."
+    ],
+    [
+      "agent_dev/adapters/workflow_runtime.py",
+      "DomainError",
+      "Frozen handoff profile changed."
+    ],
+    [
+      "agent_dev/adapters/workflow_runtime.py",
+      "DomainError",
+      "Interrupted upgrade requires devroster upgrade --recover."
+    ],
+    [
+      "agent_dev/adapters/workflow_runtime.py",
+      "DomainError",
+      "Profile requires phases and repository bindings."
+    ],
+    [
+      "agent_dev/adapters/workflow_runtime.py",
+      "DomainError",
+      "Role override exceeds 64KB: {}"
+    ],
+    [
+      "agent_dev/adapters/workflow_runtime.py",
+      "DomainError",
+      "Role override must be UTF-8: {}"
+    ],
+    [
+      "agent_dev/adapters/workflow_runtime.py",
+      "DomainError",
+      "Role override must be a regular file: {}"
+    ],
+    [
+      "agent_dev/adapters/workflow_runtime.py",
+      "DomainError",
+      "Snapshot belongs to another workspace. Create newly approved tasks after relocation."
+    ],
+    [
+      "agent_dev/adapters/workflow_runtime.py",
+      "DomainError",
+      "Unknown built-in role file."
+    ],
+    [
+      "agent_dev/adapters/workflow_runtime.py",
+      "DomainError",
+      "Unknown profile configuration key."
+    ],
+    [
+      "agent_dev/adapters/workflow_runtime.py",
+      "DomainError",
+      "Workflow includes a different handoff module."
+    ],
+    [
+      "agent_dev/adapters/workflow_runtime.py",
+      "DomainError",
+      "Workflow required roles missing: {}"
+    ],
+    [
+      "agent_dev/adapters/workflow_runtime.py",
+      "DomainError",
+      "Workflow required roles missing: {}"
+    ],
+    [
+      "agent_dev/adapters/workflow_runtime.py",
+      "DomainError",
+      "Workflow version digest mismatch."
+    ],
+    [
+      "agent_dev/adapters/workflow_runtime.py",
+      "DomainError",
+      "approved_designs cannot be overridden per task."
+    ],
+    [
+      "agent_dev/adapters/workflow_runtime.py",
+      "DomainError",
+      "orchestrator_v2.{} must be explicitly enabled."
+    ],
+    [
+      "agent_dev/adapters/workspace.py",
+      "DomainError",
+      "Invalid project identifier or runner."
+    ],
+    [
+      "agent_dev/adapters/workspace.py",
+      "DomainError",
+      "Use explicit relative source/test allow-paths."
+    ],
+    [
+      "agent_dev/adapters/workspace.py",
+      "DomainError",
+      "Workspace already exists; init never overwrites it."
+    ],
+    [
+      "agent_dev/adapters/workspace_locator.py",
+      "DomainError",
+      "Unsupported workspace marker."
+    ],
+    [
+      "agent_dev/adapters/worktrees.py",
+      "DomainError",
+      "Git operation failed; check repository configuration."
+    ],
+    [
+      "agent_dev/adapters/worktrees.py",
+      "DomainError",
+      "Invalid repository role."
+    ],
+    [
+      "agent_dev/adapters/worktrees.py",
+      "DomainError",
+      "Invalid task identifier."
+    ],
+    [
+      "agent_dev/adapters/worktrees.py",
+      "DomainError",
+      "Repository path is a Git subdirectory. Save devroster setup again to normalize module paths before task approval."
+    ],
+    [
+      "agent_dev/adapters/worktrees.py",
+      "DomainError",
+      "Source evidence contains an escaping symlink."
+    ],
+    [
+      "agent_dev/adapters/worktrees.py",
+      "DomainError",
+      "Worktree belongs to another repository or branch."
+    ],
+    [
+      "agent_dev/application/workflow.py",
+      "DomainError",
+      "Current approvals required."
+    ],
+    [
+      "agent_dev/application/workflow.py",
+      "DomainError",
+      "Task is not executable."
+    ],
+    [
+      "agent_dev/application/workflow_dag.py",
+      "DomainError",
+      "Control repair changed files."
+    ],
+    [
+      "agent_dev/application/workflow_dag.py",
+      "DomainError",
+      "Current task approvals required."
+    ],
+    [
+      "agent_dev/application/workflow_dag.py",
+      "DomainError",
+      "Passed attempt missing Workflow node evidence."
+    ],
+    [
+      "agent_dev/application/workflow_dag.py",
+      "DomainError",
+      "Passed attempt missing Workflow node evidence."
+    ],
+    [
+      "agent_dev/application/workflow_dag.py",
+      "DomainError",
+      "Required Workflow tool host unavailable."
+    ],
+    [
+      "agent_dev/application/workflow_dag.py",
+      "DomainError",
+      "Required independent cross-check unavailable."
+    ],
+    [
+      "agent_dev/application/workflow_dag.py",
+      "DomainError",
+      "Session node result missing."
+    ],
+    [
+      "agent_dev/application/workflow_dag.py",
+      "DomainError",
+      "Session schedule mismatch."
+    ],
+    [
+      "agent_dev/application/workflow_dag.py",
+      "DomainError",
+      "Task is not executable."
+    ],
+    [
+      "agent_dev/application/workflow_dag.py",
+      "DomainError",
+      "Tool bundle exceeds evidence limit."
+    ],
+    [
+      "agent_dev/application/workflow_dag.py",
+      "DomainError",
+      "Workflow required roles missing: {}"
+    ],
+    [
+      "agent_dev/application/workflow_dag.py",
+      "DomainError",
+      "Workflow tool exceeds snapshot operation/capability/scope grant."
+    ],
+    [
+      "agent_dev/domain/design_reference.py",
+      "DomainError",
+      "approved_designs must list up to 50 approval ids."
+    ],
+    [
+      "agent_dev/domain/execution_limits.py",
+      "DomainError",
+      "Execution limit {} must be an integer between {} and {}."
+    ],
+    [
+      "agent_dev/domain/execution_limits.py",
+      "DomainError",
+      "Invalid execution limit keys."
+    ],
+    [
+      "agent_dev/domain/legacy.py",
+      "DomainError",
+      "Task status must be a string."
+    ],
+    [
+      "agent_dev/domain/legacy.py",
+      "DomainError",
+      "Unknown task status."
+    ],
+    [
+      "agent_dev/domain/role_policy.py",
+      "DomainError",
+      "Invalid or duplicate structured edit."
+    ],
+    [
+      "agent_dev/domain/role_policy.py",
+      "DomainError",
+      "Structured narrow-role edits required."
+    ],
+    [
+      "agent_dev/domain/role_policy.py",
+      "DomainError",
+      "Structured text exceeds limit."
+    ],
+    [
+      "agent_dev/domain/role_policy.py",
+      "DomainError",
+      "Unknown role_id: {}"
+    ],
+    [
+      "agent_dev/domain/transitions.py",
+      "DomainError",
+      "Aggregate version changed; reload state."
+    ],
+    [
+      "agent_dev/domain/transitions.py",
+      "DomainError",
+      "Both versions must be non-negative integers."
+    ],
+    [
+      "agent_dev/domain/transitions.py",
+      "DomainError",
+      "Phase attempt transition is not allowed."
+    ],
+    [
+      "agent_dev/domain/transitions.py",
+      "DomainError",
+      "Phase transitions require PhaseAttemptStatus values."
+    ],
+    [
+      "agent_dev/domain/transitions.py",
+      "DomainError",
+      "Project transition is not allowed."
+    ],
+    [
+      "agent_dev/domain/transitions.py",
+      "DomainError",
+      "Project transitions require ProjectStatus values."
+    ],
+    [
+      "agent_dev/domain/transitions.py",
+      "DomainError",
+      "Task transition is not allowed."
+    ],
+    [
+      "agent_dev/domain/transitions.py",
+      "DomainError",
+      "Task transitions require TaskStatus values."
+    ],
+    [
+      "agent_dev/domain/workflow_graph.py",
+      "invalid",
+      "Approved legacy phases required."
+    ],
+    [
+      "agent_dev/domain/workflow_graph.py",
+      "invalid",
+      "Condition edges require true/false routes."
+    ],
+    [
+      "agent_dev/domain/workflow_graph.py",
+      "invalid",
+      "Condition requires exactly one true and one false route."
+    ],
+    [
+      "agent_dev/domain/workflow_graph.py",
+      "invalid",
+      "Condition requires trusted field and string equals."
+    ],
+    [
+      "agent_dev/domain/workflow_graph.py",
+      "invalid",
+      "Duplicate edge."
+    ],
+    [
+      "agent_dev/domain/workflow_graph.py",
+      "invalid",
+      "Duplicate legacy phase ID."
+    ],
+    [
+      "agent_dev/domain/workflow_graph.py",
+      "invalid",
+      "Duplicate node ID: {}"
+    ],
+    [
+      "agent_dev/domain/workflow_graph.py",
+      "invalid",
+      "Invalid approval actor."
+    ],
+    [
+      "agent_dev/domain/workflow_graph.py",
+      "invalid",
+      "Invalid cross-check policy."
+    ],
+    [
+      "agent_dev/domain/workflow_graph.py",
+      "invalid",
+      "Invalid design reference."
+    ],
+    [
+      "agent_dev/domain/workflow_graph.py",
+      "invalid",
+      "Invalid layout coordinates: {}"
+    ],
+    [
+      "agent_dev/domain/workflow_graph.py",
+      "invalid",
+      "Invalid legacy phase."
+    ],
+    [
+      "agent_dev/domain/workflow_graph.py",
+      "invalid",
+      "Invalid node label."
+    ],
+    [
+      "agent_dev/domain/workflow_graph.py",
+      "invalid",
+      "Invalid node position."
+    ],
+    [
+      "agent_dev/domain/workflow_graph.py",
+      "invalid",
+      "Invalid node timeout."
+    ],
+    [
+      "agent_dev/domain/workflow_graph.py",
+      "invalid",
+      "Invalid role setting: {}"
+    ],
+    [
+      "agent_dev/domain/workflow_graph.py",
+      "invalid",
+      "Invalid session identifier."
+    ],
+    [
+      "agent_dev/domain/workflow_graph.py",
+      "invalid",
+      "Invalid string list: {}"
+    ],
+    [
+      "agent_dev/domain/workflow_graph.py",
+      "invalid",
+      "Invalid tool arguments or scope."
+    ],
+    [
+      "agent_dev/domain/workflow_graph.py",
+      "invalid",
+      "Invalid tool budget."
+    ],
+    [
+      "agent_dev/domain/workflow_graph.py",
+      "invalid",
+      "Invalid tool identity: {}"
+    ],
+    [
+      "agent_dev/domain/workflow_graph.py",
+      "invalid",
+      "Layout references unknown node: {}"
+    ],
+    [
+      "agent_dev/domain/workflow_graph.py",
+      "invalid",
+      "Malformed Workflow field type or excessive nesting."
+    ],
+    [
+      "agent_dev/domain/workflow_graph.py",
+      "invalid",
+      "Node path escapes project."
+    ],
+    [
+      "agent_dev/domain/workflow_graph.py",
+      "invalid",
+      "Only condition edges may have when."
+    ],
+    [
+      "agent_dev/domain/workflow_graph.py",
+      "invalid",
+      "Session must be contiguous: {}"
+    ],
+    [
+      "agent_dev/domain/workflow_graph.py",
+      "invalid",
+      "Session nodes must share {}: {}"
+    ],
+    [
+      "agent_dev/domain/workflow_graph.py",
+      "invalid",
+      "Tool required must be boolean."
+    ],
+    [
+      "agent_dev/domain/workflow_graph.py",
+      "invalid",
+      "Unknown Workflow document field."
+    ],
+    [
+      "agent_dev/domain/workflow_graph.py",
+      "invalid",
+      "Unknown module: {}"
+    ],
+    [
+      "agent_dev/domain/workflow_graph.py",
+      "invalid",
+      "Unknown node field: {}"
+    ],
+    [
+      "agent_dev/domain/workflow_graph.py",
+      "invalid",
+      "Unknown node kind."
+    ],
+    [
+      "agent_dev/domain/workflow_graph.py",
+      "invalid",
+      "Unknown reasoning effort."
+    ],
+    [
+      "agent_dev/domain/workflow_graph.py",
+      "invalid",
+      "Unknown reentry target."
+    ],
+    [
+      "agent_dev/domain/workflow_graph.py",
+      "invalid",
+      "Unknown verification gate: {}"
+    ],
+    [
+      "agent_dev/domain/workflow_graph.py",
+      "invalid",
+      "Unknown, self, or malformed edge."
+    ],
+    [
+      "agent_dev/domain/workflow_graph.py",
+      "invalid",
+      "Unregistered role."
+    ],
+    [
+      "agent_dev/domain/workflow_graph.py",
+      "invalid",
+      "Verification expect must be pass or fail."
+    ],
+    [
+      "agent_dev/domain/workflow_graph.py",
+      "invalid",
+      "Workflow cycle."
+    ],
+    [
+      "agent_dev/domain/workflow_graph.py",
+      "invalid",
+      "Workflow description exceeds limit."
+    ],
+    [
+      "agent_dev/domain/workflow_graph.py",
+      "invalid",
+      "Workflow document exceeds 1MB."
+    ],
+    [
+      "agent_dev/domain/workflow_graph.py",
+      "invalid",
+      "Workflow document must be an object."
+    ],
+    [
+      "agent_dev/domain/workflow_graph.py",
+      "invalid",
+      "Workflow has unreachable nodes or a disconnected cycle."
+    ],
+    [
+      "agent_dev/domain/workflow_graph.py",
+      "invalid",
+      "Workflow identifier must be 1–80 safe characters."
+    ],
+    [
+      "agent_dev/domain/workflow_graph.py",
+      "invalid",
+      "Workflow identifier must be 1–80 safe characters."
+    ],
+    [
+      "agent_dev/domain/workflow_graph.py",
+      "invalid",
+      "Workflow layout must map node IDs to coordinates."
+    ],
+    [
+      "agent_dev/domain/workflow_graph.py",
+      "invalid",
+      "Workflow must contain finite JSON values."
+    ],
+    [
+      "agent_dev/domain/workflow_graph.py",
+      "invalid",
+      "Workflow name must be 1–200 characters."
+    ],
+    [
+      "agent_dev/domain/workflow_graph.py",
+      "invalid",
+      "Workflow requires 1–60 nodes and at most 120 edges."
+    ],
+    [
+      "agent_dev/domain/workflow_graph.py",
+      "invalid",
+      "Workflow requires exactly one entry and no disconnected nodes."
+    ],
+    [
+      "agent_dev/domain/workflow_graph.py",
+      "invalid",
+      "Workflow schema_version 1 required."
+    ],
+    [
+      "agent_dev/migration/legacy.py",
+      "DomainError",
+      "Invalid backlog shape."
+    ],
+    [
+      "agent_dev/migration/legacy.py",
+      "DomainError",
+      "Invalid event stream shape."
+    ],
+    [
+      "agent_dev/migration/legacy.py",
+      "DomainError",
+      "Invalid legacy metadata file."
+    ],
+    [
+      "agent_dev/migration/legacy.py",
+      "DomainError",
+      "Invalid legacy run metadata."
+    ],
+    [
+      "agent_dev/migration/legacy.py",
+      "DomainError",
+      "Invalid pipeline state shape."
+    ],
+    [
+      "agent_dev/migration/legacy.py",
+      "DomainError",
+      "Legacy import conflicts with a planned task."
+    ],
+    [
+      "agent_dev/migration/legacy.py",
+      "DomainError",
+      "Repository required for actual import."
+    ],
+    [
+      "agent_dev/migration/operations.py",
+      "DomainError",
+      "Backup digest mismatch or restore destination exists."
+    ],
+    [
+      "agent_dev/migration/operations.py",
+      "DomainError",
+      "Export destination already exists."
+    ],
+    [
+      "agent_dev/migration/operations.py",
+      "DomainError",
+      "Invalid backup database."
+    ],
+    [
+      "agent_dev/migration/operations.py",
+      "DomainError",
+      "Minimum retention is 30 days."
+    ],
+    [
+      "agent_dev/migration/operations.py",
+      "DomainError",
+      "Retention evidence scope or digest mismatch."
+    ],
+    [
+      "agent_dev/migration/operations.py",
+      "DomainError",
+      "Task became active during retention."
+    ],
+    [
+      "agent_dev/migration/operations.py",
+      "DomainError",
+      "Zero-diff and successful rollback evidence required."
+    ],
+    [
+      "agent_dev/scm/git_publish.py",
+      "DomainError",
+      "Default branch publish is forbidden."
+    ],
+    [
+      "agent_dev/scm/git_publish.py",
+      "DomainError",
+      "Explicit task publish paths required."
+    ],
+    [
+      "agent_dev/scm/git_publish.py",
+      "DomainError",
+      "Invalid Git rename status."
+    ],
+    [
+      "agent_dev/scm/git_publish.py",
+      "DomainError",
+      "Publish path escapes repository."
+    ],
+    [
+      "agent_dev/scm/git_publish.py",
+      "DomainError",
+      "Unsafe publish allowlist."
+    ],
+    [
+      "agent_dev/ui/dashboard.py",
+      "DomainError",
+      "Invalid dashboard port."
+    ],
+    [
+      "agent_dev/ui/workflow_server.py",
+      "DomainError",
+      "JSON content type required."
+    ],
+    [
+      "agent_dev/ui/workflow_server.py",
+      "DomainError",
+      "JSON object required."
+    ],
+    [
+      "agent_dev/ui/workflow_server.py",
+      "DomainError",
+      "Loopback same-origin access required."
+    ],
+    [
+      "agent_dev/ui/workflow_server.py",
+      "DomainError",
+      "Workflow CSRF token required."
+    ],
+    [
+      "agent_dev/ui/workflow_server.py",
+      "DomainError",
+      "Workflow JSON exceeds 1MB or is empty."
+    ]
+  ]
+}

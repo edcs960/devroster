@@ -114,6 +114,16 @@ def remember_root(root: Path) -> None:
     register_root(root, remember=True)
 
 
+def remember_start(root: Path, given) -> None:
+    """Remember a folder given with ``--root``; ``--root ~`` still opens but is not remembered (T-30)."""
+    from agent_dev.adapters.project_roots import protected_root_problem
+    from agent_dev.adapters.project_setup import ProjectSetup
+
+    # The source folder decides: an external configuration folder lives in the managed folder.
+    if given and root.is_dir() and not protected_root_problem(ProjectSetup(root).root):
+        remember_root(root)
+
+
 def resolve_root(root: Path | None) -> Path:
     if root:
         return Path(root).expanduser().resolve()
@@ -178,8 +188,7 @@ def main(argv=None) -> None:
     prepare_packaged_app()
     apply_to_process()
     root = resolve_root(args.root)
-    if args.root and root.is_dir():
-        remember_root(root)
+    remember_start(root, args.root)
     from agent_dev.ui import session
 
     session.purge()

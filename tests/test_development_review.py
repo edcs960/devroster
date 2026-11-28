@@ -351,3 +351,43 @@ def test_newer_verification_run_during_decision_is_stale(review, monkeypatch):
     monkeypatch.setattr(development_review, "verification_state", lambda context, conn=None: {"current": True, "run_id": "older-run", "reason": ""})
     status, result = call(server, "/api/review/decision", {"task": "T", "decision": "approved", "review_digest": boot["review_digest"]}, web.token)
     assert status == 409 and "다시 실행" in result["error"]
+
+
+def test_test_signals_endpoint_warns_without_touching_approval(review):
+    runtime, worktree, server, _ = review
+    (worktree / "src/tests").mkdir()
+    (worktree / "src/tests/test_pay.py").write_text(
+        f"@pytest.mark.skip\ndef test_refund():\n    assert refund() == '{SECRET}'\n", encoding="utf-8"
+    )
+    (worktree / "tests").mkdir()
+    (worktree / "tests/test_outside.py").write_text("@pytest.mark.skip\n", encoding="utf-8")
+    before = runtime.store.db.rows("SELECT COUNT(*) AS n FROM events")[0]["n"]
+    status, result = call(server, "/api/review/test-signals?task=T")
+    assert status == 200
+    assert [(i["kind"], i["path"]) for i in result["items"]] == [("skip_added", "src/tests/test_pay.py")]
+    assert SECRET not in json.dumps(result, ensure_ascii=False)
+    assert runtime.store.db.rows("SELECT COUNT(*) AS n FROM events")[0]["n"] == before
+    status, _ = call(server, "/api/review/test-signals?task=missing")
+    assert status == 400
+
+
+def test_test_signals_on_the_review_screen_in_a_real_browser(review):
+    import os
+    import shutil
+
+    module = os.environ.get("AGENT_DEV_TEST_PLAYWRIGHT_MODULE")
+    executable = os.environ.get("AGENT_DEV_TEST_BROWSER_EXECUTABLE")
+    if not module or not executable or not shutil.which("node"):
+        pytest.skip("Opt in to installed Playwright/browser; no installation.")
+    _, worktree, server, _ = review
+    (worktree / "src/tests").mkdir()
+    reason = "<img src=x onerror=alert(1)> " + "long reason " * 22  # spaces: not a key-like run
+    (worktree / "src/tests/test_pay.py").write_text(
+        f"@pytest.mark.skip(reason='{reason}')\ndef test_refund():\n    pass\n", encoding="utf-8"
+    )
+    result = subprocess.run(
+        ["node", str(Path(__file__).with_name("test_signals_browser.cjs")), module, executable,
+         f"http://127.0.0.1:{server.server_port}"],
+        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120, check=False,
+    )  # fmt: skip
+    assert result.returncode == 0, result.stdout + result.stderr

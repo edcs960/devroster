@@ -14,7 +14,7 @@ const {chromium}=require(process.argv[2]);
   await page.evaluate(()=>refresh());
   assert.equal(await original.evaluate(el=>el===document.activeElement),true,'focus and row identity survive refresh');
   await page.route('**/api/agent/tasks',async route=>{
-   const response=await route.fetch(),data=await response.json();data.tasks.find(t=>t.id==='T2').state='completed';
+   const response=await route.fetch(),data=await response.json();Object.assign(data.tasks.find(t=>t.id==='T2'),{state:'completed',label:'완료',group:'completed',group_label:'완료',next:{id:'task.show',button:'상세 보기',label:'작업 기록 보기',href:'/agent?operation=task.show&task_id=T2',fields:{},note:''}});
    await route.fulfill({response,json:data});
   });
   await page.locator('#refresh').click();await page.waitForFunction(()=>selectedTask.state==='completed');
@@ -88,7 +88,8 @@ const {chromium}=require(process.argv[2]);
   await page.route('**/api/design-references/bootstrap',async route=>{const response=await route.fetch(),data=await response.json();data.connections=[{id:'test-connection',name:'Test connection',state:'ready',project_id:'EXAMPLE'}];data.references=[{id:'test-reference',locator:{provider:'figma',file_key:'fixture'},fetched_at:0,source_digest:'fixture',content:{text:'local response fixture'}}];await route.fulfill({response,json:data});});
   await page.locator('#refresh').click();await page.waitForSelector('input[name=reference]');
   assert.equal(await page.locator('#attach').isDisabled(),true);
-  await page.locator('input[name=reference]').check();assert.equal(await page.locator('#attach').isEnabled(),true);assert.equal(await page.locator('#apply-profile').isEnabled(),true);
+  // The attach target (planning version) is read asynchronously since T-24 U10: wait for it.
+  await page.locator('input[name=reference]').check();await page.waitForFunction(()=>!document.getElementById('attach').disabled&&!document.getElementById('apply-profile').disabled);
   await page.locator('input[name=reference]').uncheck();assert.equal(await page.locator('#attach').isDisabled(),true);
   for(const width of [1440,390]){
    await page.setViewportSize({width,height:960});

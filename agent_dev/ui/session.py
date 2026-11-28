@@ -9,8 +9,9 @@ through a one-time launch address that the app itself opens (or prints in its te
 - ``guarded`` wraps a handler class so that every request passes ``admit`` first.
   ``LocalHTTPServer`` applies it, which covers every server of the product.
 - ``/launch?key=<one-time key>&next=<page>`` sets the cookie and moves on to the page.
-- Without a session only static files (no data), ``/api/app/status`` (three booleans a
-  second ``devroster app`` needs to find the running one) and the OAuth callback
+- Without a session only static files (no data), ``/api/app/status`` (booleans a second
+  ``devroster app`` needs to find the running one, plus whether some registered value cannot
+  be read from the OS store, never which) and the OAuth callback
   (protected by its own ``state``) are served.
 
 The secret lives in memory and changes with every start. The cookie name carries the

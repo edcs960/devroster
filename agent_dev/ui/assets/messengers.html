@@ -4,7 +4,8 @@
 <body class="page-messengers">
 <header class="app-header" data-page-title="외부 메신저 연결"><div class="app-header-actions"></div></header>
 <main id="messengers-root">
-<div class="page-intro"><p class="breadcrumb">설정·자료</p><h1>외부 메신저 연결</h1><p>슬랙 채널에 남긴 요청을 DevRoster가 주기적으로(Socket Mode를 켜면 바로) 확인해 처리하고, 결과를 같은 스레드에 답합니다. 허용한 사용자·봇의 메시지만 처리합니다.</p></div>
+<div class="page-intro"><p class="breadcrumb">모든 프로젝트 공통 · 일부 설정은 이 프로젝트</p><h1>외부 메신저 연결</h1><p>슬랙 채널에 남긴 요청을 DevRoster가 주기적으로(Socket Mode를 켜면 바로) 확인해 처리하고, 결과를 같은 스레드에 답합니다. 허용한 사용자·봇의 메시지만 처리합니다.</p><p id="messenger-project" class="messenger-scope">봇 토큰은 이 컴퓨터의 모든 프로젝트가 함께 쓰고, 채널·허용 대상·명령·리스너는 지금 연 프로젝트에 저장됩니다.</p></div>
+<div id="messengers-trust" class="alert warning" role="status" hidden><p>이 프로젝트의 설정을 아직 신뢰하지 않았거나 신뢰한 뒤 메신저·환경 설정이 바뀌어 슬랙 리스너를 켤 수 없습니다. <a href="/setup#trust">설정 신뢰</a>에서 확인한 뒤 리스너를 다시 시작해주세요.</p></div>
 <div id="messengers-error" class="error-state" hidden role="alert"></div>
 <p id="messengers-result" role="status" aria-live="polite"></p>
 
@@ -20,7 +21,7 @@
 </section>
 
 <section class="messenger-card" aria-labelledby="slack-token-title">
-  <h2 id="slack-token-title">2. 봇 토큰</h2>
+  <h2 id="slack-token-title">2. 봇 토큰 <span class="badge info">이 컴퓨터 공통</span></h2>
   <p id="token-state" class="messenger-meta"></p>
   <div class="messenger-row">
     <label for="token-value">Bot User OAuth Token<input id="token-value" type="password" autocomplete="off" placeholder="xoxb-…"></label>
@@ -37,7 +38,7 @@
 </section>
 
 <section class="messenger-card" aria-labelledby="slack-settings-title">
-  <h2 id="slack-settings-title">3. 채널과 허용 대상</h2>
+  <h2 id="slack-settings-title">3. 채널과 허용 대상 <span class="badge accent">이 프로젝트</span></h2>
   <form id="settings-form" novalidate>
     <label for="channel-id">채널 ID<input id="channel-id" maxlength="21" placeholder="C0123456789"></label>
     <label for="allowed-users">허용 사용자 ID (쉼표 구분)<input id="allowed-users" placeholder="U0123456789"></label>
@@ -59,13 +60,13 @@
     </fieldset>
     <label class="check"><input id="notify" type="checkbox"> 작업 상태가 바뀌면 채널에 알림 (슬랙에서 시작한 작업은 그 스레드에)</label>
     <label class="check"><input id="socket-mode" type="checkbox"> Socket Mode로 바로 받기 (앱 토큰 필요. 연결이 끊기면 조회 주기대로 확인)</label>
-    <label class="check"><input id="enabled" type="checkbox"> 사용 (앱을 켤 때 리스너도 시작)</label>
+    <label class="check"><input id="enabled" type="checkbox" aria-describedby="enabled-help"> 사용 — 이 프로젝트에서 리스너 시작 허용</label><p id="enabled-help" class="messenger-meta">켜 두면 앱을 켤 때 리스너도 자동으로 시작합니다. 자동 시작만 따로 끄는 설정은 아직 없습니다. 끄면 리스너를 시작할 수 없고 동작 중인 리스너도 멈춥니다.</p>
     <div class="messenger-row"><button id="settings-save" type="submit">설정 저장</button><button id="connection-test" type="button" class="secondary">연결 검사</button></div>
   </form>
 </section>
 
 <section class="messenger-card" aria-labelledby="listener-title">
-  <h2 id="listener-title">4. 리스너</h2>
+  <h2 id="listener-title">4. 리스너 <span class="badge accent">이 프로젝트</span></h2>
   <dl id="listener-state" class="messenger-facts"></dl>
   <div class="messenger-row"><button id="listener-start" type="button">시작</button><button id="listener-stop" type="button" class="secondary">중지</button><button id="listener-refresh" type="button" class="secondary">새로고침</button></div>
   <p class="messenger-meta">터미널에서는 <code>devroster messenger listen</code>으로 실행합니다. 앱과 터미널 중 하나에서만 동작합니다.</p>

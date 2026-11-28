@@ -2,13 +2,16 @@
 
 import contextlib
 import os
+import re
 import shutil
-import stat
 import subprocess
 import time
 from pathlib import Path
 from typing import Any
 
+from agent_dev.adapters.bounded_process import run_bounded
+from agent_dev.adapters.dependency_links import DEPENDENCY_DIRS, is_link, link_dependencies
+from agent_dev.domain.content import redact
 from agent_dev.domain.errors import DomainError, ErrorCode
 
 
@@ -125,38 +128,11 @@ class WorktreeManager:
         )
 
 
-# Installed dependencies are ignored by git, so a new worktree has none and its build and
-# test commands cannot run (`sh: vitest: command not found`).
-DEPENDENCY_DIRS = ("node_modules",)
-
-
-def _junction(target, link):
-    if os.name != "nt":
-        return False
-    try:
-        import _winapi
-
-        _winapi.CreateJunction(str(target), str(link))
-    except (ImportError, OSError):
-        return False
-    return True
-
-
-def _is_link(path):
-    """A symlink or a Windows junction: removing it must never touch what it points to."""
-    try:
-        info = os.lstat(path)
-    except OSError:
-        return False
-    reparse = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
-    return stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & reparse)
-
-
 def unlink_dependencies(worktree):
     """Drop the dependency links first, so removing the worktree cannot reach the checkout's copy."""
     for name in DEPENDENCY_DIRS:
         link = Path(worktree) / name
-        if not _is_link(link):
+        if not is_link(link):
             continue
         try:
             os.unlink(link)
@@ -177,32 +153,6 @@ def remove_worktree(repository, worktree, attempts=None, delay=0.5):
             time.sleep(delay * 2**attempt)
 
 
-def link_dependencies(source, destination, common):
-    """Link the checkout's installed dependencies into a task worktree, hidden from git."""
-    for name in DEPENDENCY_DIRS:
-        installed, link = Path(source) / name, Path(destination) / name
-        if not installed.is_dir() or link.exists() or link.is_symlink():
-            continue
-        try:
-            link.symlink_to(installed, target_is_directory=True)
-        except OSError:
-            # Windows without symlink rights (WinError 1314): a junction needs none.
-            if not _junction(installed, link):
-                continue
-        ignored = subprocess.run(
-            ["git", "-C", str(destination), "check-ignore", "-q", name],
-            capture_output=True,
-            timeout=30,
-            check=False,
-        )
-        if ignored.returncode:
-            # `node_modules/` matches directories only, never this link.
-            exclude = Path(common) / "info" / "exclude"
-            exclude.parent.mkdir(exist_ok=True)
-            with exclude.open("a", encoding="utf-8") as handle:
-                handle.write(f"\n/{name}\n")
-
-
 def commit_fingerprint(bindings):
     """Read bounded local Git revisions independently of the executable-byte policy."""
     return {
@@ -214,6 +164,60 @@ def commit_fingerprint(bindings):
             timeout=5,
         ).stdout.strip()
         for name, binding in bindings.items()
+    }
+
+
+OWN_TRAILER = "DevRoster-Task"  # PublishAdapter.commit_message ends every commit it makes with it
+FOREIGN_SHOWN = 20
+FOREIGN_SCAN = 1000
+FOREIGN_BYTES = 256 * 1024
+_SHA = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+
+
+def foreign_commits(binding, task_id, secrets=()) -> dict[str, Any]:
+    """Commits on the task branch since its base that DevRoster's publish did not make.
+
+    DevRoster commits only when publishing, and each of its commits carries the trailer
+    ``DevRoster-Task: <task id>``; anything else (a verification script or hook that ran
+    ``git commit``, a manual commit, a merge of the default branch) is listed here so it is
+    never published unnoticed. Warning only: bounded, never raises, subjects are masked."""
+    base = binding.get("base_commit")
+    if not base:
+        return {"count": None, "commits": [], "truncated": False, "error": "작업 시작 커밋을 알 수 없습니다."}
+    # Each commit starts with NUL and its fields are NUL-separated: a commit message can hold
+    # any control character except NUL, so a subject can never forge a field or a record.
+    fields = f"%x00%H%x00%(trailers:key={OWN_TRAILER},valueonly,separator=%x1d)%x00%s"
+    unreadable: dict[str, Any] = {"count": None, "commits": [], "truncated": False, "error": "작업 브랜치 커밋을 읽지 못했습니다."}
+    try:
+        result = run_bounded(
+            ["git", "-C", str(binding["worktree"]), "-c", "log.showSignature=false", "log", "--no-color",
+             f"--max-count={FOREIGN_SCAN}", f"--format={fields}", f"{base}..HEAD", "--"],
+            cwd=binding["worktree"], env=None, timeout=30, limit=FOREIGN_BYTES, stderr=subprocess.DEVNULL,
+        )  # fmt: skip
+    except (OSError, subprocess.SubprocessError):
+        return unreadable
+    if result.returncode and not result.truncated:
+        return unreadable
+    parts = result.output.decode("utf-8", "replace").split("\0")[1:]
+    records = [parts[index : index + 3] for index in range(0, len(parts), 3)]
+    if result.truncated and records:
+        records = records[:-1]  # the last record may be cut
+    foreign = []
+    for record in records:
+        if len(record) != 3 or not _SHA.fullmatch(record[0]):
+            return unreadable
+        sha, trailers, subject = record
+        if task_id in [value.strip() for value in trailers.split("\x1d")]:
+            continue
+        foreign.append({"sha": sha[:12], "subject": redact(subject.rstrip("\n"), tuple(secrets))[:200]})
+    complete = not result.truncated and len(records) < FOREIGN_SCAN
+    if not complete and not foreign:
+        # Nothing foreign in what fitted, but the rest was not read: say so rather than "none".
+        return dict(unreadable, error="커밋이 너무 많거나 길어 모두 확인하지 못했습니다.", truncated=True)
+    return {
+        "count": len(foreign),
+        "commits": foreign[:FOREIGN_SHOWN],
+        "truncated": len(foreign) > FOREIGN_SHOWN or not complete,
     }
 
 
@@ -231,13 +235,13 @@ def changed_repositories(bindings):
             changed.add(name)
             continue
         diff = subprocess.run(
-            ["git", "-C", str(root), "diff", "--quiet", base, "--"],
+            ["git", "-c", "core.fsmonitor=false", "-C", str(root), "diff", "--quiet", base, "--"],
             capture_output=True,
             timeout=30,
             check=False,
         )
         untracked = subprocess.run(
-            ["git", "-C", str(root), "ls-files", "-z", "--others", "--exclude-standard"],
+            ["git", "-c", "core.fsmonitor=false", "-C", str(root), "ls-files", "-z", "--others", "--exclude-standard"],
             capture_output=True,
             timeout=30,
             check=False,
@@ -265,6 +269,8 @@ def evidence_digest(bindings):
             subprocess.run(
                 [
                     "git",
+                    "-c",
+                    "core.fsmonitor=false",  # a role could set one in the shared config (T-31)
                     "-C",
                     str(root),
                     "ls-files",

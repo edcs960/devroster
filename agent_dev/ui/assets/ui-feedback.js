@@ -243,18 +243,49 @@
 
   /* Tabs with roving tabindex */
   function tabs(list, onChange) {
-    const t = [...list.querySelectorAll('[role=tab]')];
+    const all = () => [...list.querySelectorAll('[role=tab]')];
+    const enabled = () => all().filter(x => !x.disabled);
     const select = tab => {
-      t.forEach(x => { const on = x === tab; x.setAttribute('aria-selected', String(on)); x.tabIndex = on ? 0 : -1; const p = document.getElementById(x.getAttribute('aria-controls')); if (p) p.hidden = !on; });
+      if (!tab || tab.disabled) return;
+      all().forEach(x => { const on = x === tab; x.setAttribute('aria-selected', String(on)); x.tabIndex = on ? 0 : -1; const p = document.getElementById(x.getAttribute('aria-controls')); if (p) p.hidden = !on; });
       onChange?.(tab);
     };
-    t.forEach(x => x.addEventListener('click', () => select(x)));
+    // One Tab stop: the selected tab (or the first enabled one) is the entry point.
+    const normalize = () => {
+      const current = all().find(x => x.getAttribute('aria-selected') === 'true' && !x.disabled) || enabled()[0];
+      all().forEach(x => { x.tabIndex = x === current ? 0 : -1; });
+      return current;
+    };
+    const first = normalize();
+    if (first && first.getAttribute('aria-selected') !== 'true') all().forEach(x => { const on = x === first; x.setAttribute('aria-selected', String(on)); const p = document.getElementById(x.getAttribute('aria-controls')); if (p) p.hidden = !on; });
+    all().forEach(x => x.addEventListener('click', () => select(x)));
     list.addEventListener('keydown', e => {
-      const i = t.indexOf(document.activeElement); if (i < 0) return;
-      const n = e.key === 'ArrowRight' ? t[(i + 1) % t.length] : e.key === 'ArrowLeft' ? t[(i - 1 + t.length) % t.length] : null;
+      const t = enabled(), i = t.indexOf(document.activeElement); if (i < 0) return;
+      const n = { ArrowRight: t[(i + 1) % t.length], ArrowLeft: t[(i - 1 + t.length) % t.length], Home: t[0], End: t[t.length - 1] }[e.key];
       if (n) { n.focus(); select(n); e.preventDefault(); }
     });
-    return { select: id => select(document.getElementById(id)) };
+    return {
+      select: id => select(document.getElementById(id)),
+      // After a tab is enabled or disabled: keep one entry point; a disabled selected tab moves to the first enabled one.
+      refresh: () => { const selected = all().find(x => x.getAttribute('aria-selected') === 'true'); if (selected?.disabled) select(enabled()[0]); else normalize(); },
+    };
+  }
+
+  /* Code viewer badge (T-24 K11): what is shown (current / diff / evidence), its target,
+     revision and digest, and whether it is out of date. Text only, no markup from data. */
+  function viewerBadge({ kind, target = '', revision = '', digest = '', digestLabel = '해시', stale = false, note = '' } = {}) {
+    const names = { current: '현재 원문', diff: '변경 diff', evidence: '연결 근거' };
+    const p = document.createElement('p');
+    p.className = 'viewer-badge' + (stale ? ' stale' : '');
+    p.dataset.kind = kind;
+    const add = (text, cls) => { if (!text) return; const span = document.createElement('span'); span.textContent = text; if (cls) span.className = cls; p.append(span); };
+    add(names[kind] || kind, 'viewer-kind');
+    add(target, 'viewer-target');
+    add(revision, 'viewer-revision');
+    add(digest ? digestLabel + ' ' + String(digest).slice(0, 12) : '', 'viewer-digest');
+    add(stale ? (typeof stale === 'string' ? stale : '오래됨') : '', 'viewer-stale');
+    add(note, 'viewer-note');
+    return p;
   }
 
   /* Busy buttons: block duplicate submits */
@@ -266,6 +297,28 @@
   }
 
   /* Human-readable message for network/server failures instead of raw "Failed to fetch". */
+  /* Focus that a request may lose (T-24 U11). Call before the request; call the returned function
+     once the screen is redrawn. If focus was lost meanwhile (on <body>/<html>, or on a control that is
+     now off or hidden), it goes to the first usable of: the control itself, the `more` and `prefer`
+     targets, then its nearest still-visible ancestor (made focusable with tabindex=-1). Focus the
+     user moved elsewhere is left alone. */
+  function holdFocus(control = document.activeElement, prefer = []) {
+    const chain = [];
+    for (let node = control; node && node !== document.body; node = node.parentElement) chain.push(node);
+    const visible = node => node.isConnected && !node.hidden && !node.disabled && (node.checkVisibility ? node.checkVisibility() : node.getClientRects().length > 0);
+    return (more = []) => {
+      // Lost: on <body>, or still on a control that is now off or hidden (the browser moves it later).
+      const active = document.activeElement;
+      if (active && active !== document.body && active !== document.documentElement && visible(active)) return;
+      for (const target of [...chain.slice(0, 1), ...more, ...prefer, ...chain.slice(1)]) {
+        const node = typeof target === 'string' ? document.querySelector(target) : target;
+        if (!node || !visible(node)) continue;
+        if (node.tabIndex < 0 && !node.hasAttribute('tabindex')) node.tabIndex = -1;
+        node.focus({ preventScroll: true });
+        if (document.activeElement === node) return;
+      }
+    };
+  }
   function errorMessage(error, fallback = '요청을 처리하지 못했습니다.') {
     const text = String(error?.message || error || '');
     if (!text || /failed to fetch|networkerror|load failed|network request failed/i.test(text)) return '서버에 연결하지 못했습니다. DevRoster 앱이 실행 중인지 확인하고 다시 시도하세요.';
@@ -273,5 +326,5 @@
     return text;
   }
 
-  globalThis.DevRosterUI = Object.freeze({ toast, dialog, confirmAction, menu, listbox, closeMenus, openDrawer, closeDrawer, tabs, busy, esc, icon, errorMessage });
+  globalThis.DevRosterUI = Object.freeze({ toast, dialog, confirmAction, menu, listbox, closeMenus, openDrawer, closeDrawer, tabs, viewerBadge, busy, esc, icon, errorMessage, holdFocus });
 })();

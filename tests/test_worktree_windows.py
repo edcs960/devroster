@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from agent_dev.adapters import worktrees
+from agent_dev.adapters import dependency_links, worktrees
 from agent_dev.domain.errors import DomainError, ErrorCode
 
 
@@ -26,7 +26,7 @@ def test_dependency_link_failure_without_rights_skips_instead_of_failing(tmp_pat
         raise OSError(1314, "A required privilege is not held by the client")
 
     monkeypatch.setattr(Path, "symlink_to", denied)
-    monkeypatch.setattr(worktrees, "_junction", lambda target, link: False)
+    monkeypatch.setattr(dependency_links, "_junction", lambda target, link: False)
     worktrees.link_dependencies(root, worktree, root / ".git")
     assert not (worktree / "node_modules").exists()
 
@@ -42,7 +42,7 @@ def test_junction_fallback_is_used_when_symlinks_are_denied(tmp_path, monkeypatc
         raise OSError(1314, "A required privilege is not held by the client")
 
     monkeypatch.setattr(Path, "symlink_to", denied)
-    monkeypatch.setattr(worktrees, "_junction", lambda target, link: made.append((target, link)) or True)
+    monkeypatch.setattr(dependency_links, "_junction", lambda target, link: made.append((target, link)) or True)
     worktrees.link_dependencies(root, worktree, root / ".git")
     assert made == [(root / "node_modules", worktree / "node_modules")]
 

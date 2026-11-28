@@ -1,5 +1,6 @@
 """Approved argument-array verification, bounded to registered worktrees."""
 
+import json
 import subprocess
 from dataclasses import replace
 from pathlib import Path
@@ -25,11 +26,64 @@ class VerificationAdapter:
         self.repository, self.artifacts = repository, artifacts
         self.config_root = config_root
 
+    def stored_result(self, task_id, task):
+        """The result of the verification that already ended this task's verifying state, when a
+        retry asks again (T-54, D10): its process stopped after the result was committed and
+        before the command was marked done. Only while that verification made the task's latest
+        state change, its state still matches the result, and the verified source and commands
+        are unchanged. The gates are not run again; ``reused`` says so."""
+        db = self.repository.db
+        runs = db.rows("SELECT * FROM verification_runs WHERE task_id=? ORDER BY created_at DESC, rowid DESC LIMIT 1", (task_id,))
+        if not runs:
+            return None
+        run = runs[0]
+        passed = run["state"] == "passed"
+        if task.state != (TaskStatus.PR_READY if passed else TaskStatus.BLOCKED):
+            return None
+        events = db.rows(
+            "SELECT kind,payload_json FROM events WHERE aggregate_id=? AND kind IN ('TaskStateChanged','VerificationFinished') "
+            "ORDER BY version DESC LIMIT 2",
+            (task_id,),
+        )
+        if (
+            len(events) != 2
+            or events[0]["kind"] != "TaskStateChanged"
+            or events[1]["kind"] != "VerificationFinished"
+            or json.loads(events[1]["payload_json"]).get("run_id") != run["id"]
+        ):
+            return None
+        resolved = self.repository.snapshot(task_id)["resolved"]
+        commands = resolved.get("verification", {}).get("commands", [])
+        bindings = resolved.get("repositories", {})
+        if run["policy_digest"] != digest({"commands": commands, "source": evidence_digest(bindings)}):
+            return None
+        gates = db.rows("SELECT gate,passed FROM verification_results WHERE run_id=? ORDER BY rowid", (run["id"],))
+        linked = 0
+        if passed:
+            from agent_dev.adapters.traceability import link_criteria_tests
+
+            try:
+                linked = link_criteria_tests(db, task_id, run["id"])
+            except (DomainError, ValueError, KeyError):
+                linked = 0
+        return {
+            "task_id": task_id,
+            "run_id": run["id"],
+            "passed": passed,
+            "state": task.state.value,
+            "gates": [{"gate": g["gate"], "passed": bool(g["passed"])} for g in gates],
+            "requirement_links": linked,
+            "reused": True,
+        }
+
     def verify(self, task_id: str, lease: dict) -> dict:
         self.repository.assert_change_allowed(task_id)
         task = self.repository.task(task_id)
         if task.state != TaskStatus.VERIFYING:
-            raise DomainError(ErrorCode.POLICY_VIOLATION, "Task phases have not completed.")
+            stored = self.stored_result(task_id, task)
+            if stored is None:
+                raise DomainError(ErrorCode.POLICY_VIOLATION, "Task phases have not completed.")
+            return stored
         resolved = self.repository.snapshot(task_id)["resolved"]
         from agent_dev.adapters.environment import process_environment
         from agent_dev.adapters.process_launcher import environment
@@ -53,7 +107,8 @@ class VerificationAdapter:
 
             cwd = next(iter(bindings.values()))["worktree"] if bindings else bundle["root"]
             ran = ai_hooks.run(
-                "before_verify", bundle, bundle["root"], cwd, {"task_id": task_id}, self.repository.secrets
+                "before_verify", bundle, bundle["root"], cwd, {"task_id": task_id}, self.repository.secrets,
+                config_root=self.config_root,  # without one, snapshot hooks never run (T-94)
             )
             self.repository.event(task_id, "HookRun", {"event": "before_verify", "results": ran})
             # A failing before_verify hook is a failed required gate.
@@ -76,7 +131,7 @@ class VerificationAdapter:
             if changed is not None and item["repository"] not in changed:
                 evidence = skipped_gate_evidence(item["repository"], binding)
                 results.append(
-                    GateResult(item["name"], True, item.get("required", True), None, evidence)
+                    GateResult(item["name"], True, item.get("required", True), None, evidence, "skipped_scope")
                 )
                 continue
             root = Path(binding["worktree"]).resolve()
@@ -103,6 +158,7 @@ class VerificationAdapter:
                         command, cwd=cwd, env=gate_env,
                         timeout=max(1, int(item.get("timeout_seconds", 900))),
                         limit=2_000_000, tail=12000,
+                        watch_parent=True,  # the gate ends if DevRoster is killed (T-39, D17)
                     )
                     code = 125 if process.overflow else process.returncode
                     observations[item["name"]] = read_observations(code)
@@ -176,7 +232,9 @@ class VerificationAdapter:
                         result.passed,
                         result.required,
                         result.exit_code,
-                        self.repository._json({"text": result.evidence}),
+                        self.repository._json(
+                            {"text": result.evidence, **({"status": result.status} if result.status else {})}
+                        ),
                     ),
                 )
             self.repository._event(

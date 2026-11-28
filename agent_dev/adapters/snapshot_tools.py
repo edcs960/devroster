@@ -6,26 +6,7 @@ from agent_dev.adapters.design_references import DesignReferences
 from agent_dev.adapters.integrations import Integrations
 from agent_dev.domain.content import digest
 from agent_dev.domain.errors import DomainError
-
-
-def binding_digest(row):
-    keys = {
-        "provider",
-        "transport",
-        "endpoint",
-        "command",
-        "credential_ref",
-        "scopes",
-        "enabled",
-        "local",
-        "bound_arguments",
-        "environment_keys",
-        "operations",
-        "oauth_client_id",
-        "supported_client",
-        "shared",
-    }
-    return digest({key: value for key, value in row.items() if key in keys})
+from agent_dev.domain.integration_binding import binding_digest
 
 
 def bind(root, resolved):
@@ -129,4 +110,55 @@ def bind(root, resolved):
     references = resolved.get("design_references", [])
     if isinstance(references, list) and references:
         resolved["design_reference_bundles"] = DesignReferences(root).bundle(references)
+    if "approved_designs" in resolved:
+        resolved["approved_design_records"] = approved_records(root, resolved["approved_designs"])
+        delivery = delivery_nodes(
+            resolved.get("workflow_graph", {}), resolved["approved_design_records"]
+        )
+        if delivery:
+            resolved["approved_design_delivery"] = {"nodes": delivery}
     return resolved
+
+
+def delivery_nodes(graph, records):
+    """Which role node receives which approved design (T-28 2/4), frozen with the snapshot."""
+    from agent_dev.domain.design_reference import receives
+    from agent_dev.domain.role_policy import role_id
+
+    nodes = {}
+    for node in graph.get("nodes", []):
+        if node.get("kind") != "role" or not node.get("role_id"):
+            continue
+        role = role_id(node["role_id"])
+        ids = [
+            record["id"]
+            for record in records
+            if receives(node.get("design_reference"), role, record["provider"])
+        ]
+        if ids:
+            nodes[node["id"]] = ids
+    return nodes
+
+
+def approved_records(root, ids):
+    """Freeze approved designs (T-28): each record and asset is checked again, so a run never
+    uses a changed or missing approval. Delivery to roles comes in stage 2/3."""
+    from agent_dev.adapters import design_assets
+    from agent_dev.domain.design_reference import approval_ids
+
+    service = DesignReferences(root)
+    records = []
+    for key in approval_ids(ids):
+        record = service.approval(key)
+        for asset in record["assets"]:
+            design_assets.read(service.cache, asset["name"])
+        records.append(
+            {
+                "id": key,
+                "provider": record["provider"],
+                "content_digest": record["content_digest"],
+                "screens": record["screens"],
+                "assets": [asset["name"] for asset in record["assets"]],
+            }
+        )
+    return records

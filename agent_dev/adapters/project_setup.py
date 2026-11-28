@@ -6,10 +6,12 @@ import os
 import re
 import shutil
 import socket
+import sqlite3
 import subprocess
 from pathlib import Path
 from typing import NoReturn
 
+from agent_dev.adapters import cli_auth, repository_trust
 from agent_dev.adapters.ai_providers import (
     API_PROVIDERS,
     CLI_PROVIDERS,
@@ -18,15 +20,24 @@ from agent_dev.adapters.ai_providers import (
     defaults,
     normalize,
 )
-from agent_dev.adapters.environment import MASK, environment_file, read_environment, validate_key
+from agent_dev.adapters.environment import (
+    MASK,
+    environment_file,
+    forget,
+    load_entries,
+    read_environment,
+    stored_form,
+    unreadable_keys,
+    validate_key,
+)
 from agent_dev.adapters.presets import PRESETS
 from agent_dev.adapters.presets import detect as detect_preset
 from agent_dev.adapters.presets import profile as preset_profile
+from agent_dev.adapters.project_roots import protected_root_problem
 from agent_dev.adapters.state.sqlite.database import Database
 from agent_dev.adapters.state.sqlite.store import WorkflowRepository
-from agent_dev.adapters.windows_launch import windows_command
 from agent_dev.adapters.workspace_locator import locate, metadata, workspace_locations
-from agent_dev.core.io import atomic_json, locked
+from agent_dev.core.io import atomic_json, private_directory
 from agent_dev.core.output_paths import slugify
 from agent_dev.core.storage_locations import EXTERNAL
 from agent_dev.domain.content import canonical, digest
@@ -36,6 +47,7 @@ from agent_dev.domain.execution_limits import limits
 from agent_dev.domain.model_routing import routing_policy, select_model
 from agent_dev.domain.project_roles import normalize as normalize_roles
 from agent_dev.domain.project_roles import view as roles_view
+from agent_dev.domain.test_evidence import LEVELS
 
 
 def invalid(message) -> NoReturn:
@@ -92,14 +104,66 @@ def git_root(path):
         return path
 
 
-def private_directory(path):
-    """Create a private folder (0700 on POSIX) without following a symbolic link."""
-    path = Path(path)
-    if path.is_symlink():
-        invalid("비공개 저장 위치에 심볼릭 링크를 사용할 수 없습니다.")
-    path.mkdir(parents=True, exist_ok=True, mode=0o700)
-    if os.name != "nt":
-        path.chmod(0o700)
+def _restore_bytes(path, data):
+    """Put a private file back exactly as it was (0600, atomic replace)."""
+    import tempfile
+
+    handle, temporary = tempfile.mkstemp(dir=path.parent, prefix="." + path.name + ".")
+    try:
+        with os.fdopen(handle, "wb") as stream:
+            stream.write(data)
+        if os.name != "nt":
+            os.chmod(temporary, 0o600)
+        os.replace(temporary, path)
+    except BaseException:
+        Path(temporary).unlink(missing_ok=True)
+        raise
+
+
+# A URL carrying any userinfo before the host ("scheme://user:password@", "scheme://token@",
+# "scheme://:password@").
+_URL_USERINFO = re.compile(r"(?:[a-z][a-z0-9+.-]*:)?//[^/?#@]*@", re.IGNORECASE)
+# Names that read like plain settings; proposed as such on the setup screen (T-27, D-21 A).
+SETTING_NAME = re.compile(r"(^|_)(PORT|HOST|HOSTNAME|ENV|ENVIRONMENT|MODE|LEVEL|REGION|LOCALE|TZ|DEBUG)$", re.IGNORECASE)
+
+
+def credential_keys(value, root=None, profile=None):
+    """Environment names used as credentials: the AI tools and preview services being saved,
+    the kept profile, the project's integrations and the shared AI tools."""
+    from agent_dev.adapters import credential_refs
+
+    names = credential_refs.profile_refs(value) | credential_refs.profile_refs(profile)
+    if root is not None:
+        try:
+            names |= credential_refs.stored_refs(root)
+        except (DomainError, OSError, ValueError, sqlite3.Error):
+            pass
+    try:
+        names |= credential_refs.shared_ai_refs()
+    except (DomainError, OSError, ValueError, sqlite3.Error):
+        pass
+    return names
+
+
+def validate_settings(marked, values, unreadable, value, root=None, previous=(), profile=None):
+    """The keys the user marked as plain settings (not masked), refusing those that are
+    credentials: secret-like names, names used as credential references, values carrying URL
+    credentials, or values that cannot be read to check."""
+    from agent_dev.adapters.secrets import is_secret_key
+
+    credentials = credential_keys(value, root, profile)
+    for key in sorted(marked):
+        if not isinstance(key, str):
+            invalid("환경변수의 일반 설정 표시를 확인해주세요.")
+        if is_secret_key(key) or key in credentials:
+            invalid(f"{key}는 인증 값으로 쓰이는 이름이라 일반 설정으로 둘 수 없습니다.")
+        if key in unreadable and key in previous:
+            continue  # kept as stored and already checked when it was marked; cannot be read now
+        if key in unreadable or key not in values:
+            invalid(f"{key}의 값을 읽을 수 없어 일반 설정인지 확인하지 못했습니다. 값을 다시 입력해주세요.")
+        if _URL_USERINFO.search(values[key]):
+            invalid(f"{key}의 값에 주소 안의 계정 정보가 있어 일반 설정으로 둘 수 없습니다.")
+    return marked
 
 
 class ProjectSetup:
@@ -231,6 +295,7 @@ class ProjectSetup:
         )
         value["verification_scope"] = (profile or {}).get("verification", {}).get("scope", "all")
         value["drift_gate"] = gate_mode(profile or {})
+        value["untrusted_repository"] = repository_trust.marked(profile or {})  # D-32
         value["usage_policy"] = (profile or {}).get("usage_policy")
         # The screen keeps module-keyed choices; the profile stores them per git repository.
         value.setdefault("skills", (profile or {}).get("skills", {}))
@@ -239,7 +304,8 @@ class ProjectSetup:
         for row in value["ai"]["runners"].values():
             row.setdefault("effort", "")
             row["routing"] = routing_policy(row.get("routing"))
-        environment = read_environment(self.config)
+        stored = load_entries(self.config)
+        environment = {**stored["values"], **{key: MASK for key in stored["vault"]}}
         names = sorted(set(value.get("environment_keys", [])) | set(environment))
         # A project saved for the first time starts on the shared tools when they exist.
         value["ai_tools"] = (profile or {}).get("ai_tools") if registered else shared_default()
@@ -247,12 +313,19 @@ class ProjectSetup:
         effective = effective_ai(value)
         value.update(
             preparation_mode=not effective["runners"][effective["provider"]]["enabled"],
+            # Shown under the folder field before a save (the app starts on the home folder).
+            root_problem=protected_root_problem(self.root) or "",
             root=str(self.root),
             configuration_root=str(self.config),
             profile_version=profile_version,
             environment=[
-                {"key": key, "value": MASK if environment.get(key) else ""} for key in names
+                {"key": key, "value": MASK if environment.get(key) else ""}
+                # Only a classified file says which values are plain settings (T-27); rows of a
+                # never-classified file carry no flag, so a round trip keeps it unclassified.
+                | ({} if stored["settings"] is None else {"setting": key in stored["settings"]})
+                for key in names
             ],
+            environment_classified=stored["settings"] is not None,
         )
         return value
 
@@ -349,6 +422,7 @@ class ProjectSetup:
             "ports",
             "environment",
             "environment_keys",
+            "environment_classified",
             "root",
             "configuration_root",
             "create_directories",
@@ -359,16 +433,19 @@ class ProjectSetup:
             "ai_tools",
             "wiki_dir",
             "preparation_mode",
+            "root_problem",
             "test_paths",
             "document_paths",
             "verification_scope",
             "completion_mode",
             "drift_gate",
+            "untrusted_repository",
             "output_language",
         }
         if set(value) - allowed_keys:
             invalid("지원하지 않는 설정 항목이 있습니다.")
         value.pop("preparation_mode", None)  # Derived, never trusted or persisted.
+        value.pop("root_problem", None)  # Derived like preparation_mode (save(read()) round trips).
         from agent_dev.domain.context_policy import normalize as context_policy
         value["context_policy"] = context_policy(value.get("context_policy"))
         from agent_dev.domain.output_language import normalize as output_language
@@ -418,7 +495,15 @@ class ProjectSetup:
             module["base_ref"] = bounded(module.get("base_ref", "HEAD"), "Git 기준 ref", 100)
             if module["base_ref"].startswith("-"):
                 invalid("Git 기준 ref 형식이 올바르지 않습니다.")
+            # A module may not reach the home folder, the app's own folder or a login folder (T-30):
+            # the given folder before Git runs in it, then the repository Git reports.
+            problem = protected_root_problem(path)
+            if problem:
+                invalid(problem)
             source = git_root(path) if path.is_dir() else path
+            problem = protected_root_problem(source) if source != path else None
+            if problem:
+                invalid(problem)
             binding_key = next(
                 (k for k, r in repositories.items() if r["path"] == str(source)), key
             )
@@ -485,8 +570,14 @@ class ProjectSetup:
                 "cwd",
                 "timeout_seconds",
                 "required",
+                "level",
             }:
                 invalid("검증 명령 설정 형식을 확인해주세요.")
+            level = command.get("level", "")
+            if level not in ("", *LEVELS):
+                invalid("검증 명령의 시험 단계를 확인해주세요.")
+            if not level:
+                command.pop("level", None)  # Unclassified is not stored: existing settings stay byte-identical.
             name = bounded(command.get("name"), "검증 이름", 80)
             if name in names or command.get("module") not in mapped:
                 invalid("검증 이름의 중복과 모듈 연결을 확인해주세요.")
@@ -514,6 +605,7 @@ class ProjectSetup:
                     "cwd": (Path(prefix) / cwd).as_posix(),
                     "timeout_seconds": timeout,
                     "required": command.get("required", True),
+                    **({"level": level} if level else {}),
                 }
             )
         if not any(row["required"] for row in gates):
@@ -530,10 +622,22 @@ class ProjectSetup:
         environment = value.pop("environment", [])
         if not isinstance(environment, list) or len(environment) > 100:
             invalid("환경변수는 100개까지 설정할 수 있습니다.")
-        previous_env, secrets = read_environment(self.config), {}
+        previous_env, secrets = read_environment(self.config, strict=False), {}
+        kept = []  # Kept (masked) keys whose value the OS store cannot return now: carried over as stored.
+        stored_keys = set(load_entries(self.config)["vault"])
+        marked, classified, flagged = set(), bool(value.pop("environment_classified", False)), False
+        previous_settings = set(load_entries(self.config)["settings"] or ())
         for row in environment:
-            if not isinstance(row, dict) or set(row) != {"key", "value"}:
+            if not isinstance(row, dict) or set(row) - {"setting"} != {"key", "value"}:
                 invalid("환경변수 이름과 값을 입력해주세요.")
+            if "setting" in row:
+                # Applied only when the save says the values were classified (T-27): a screen
+                # that shows proposals does not classify a project the user did not review.
+                flagged = True
+                if type(row["setting"]) is not bool:
+                    invalid("환경변수의 일반 설정 표시를 확인해주세요.")
+                if row["setting"]:
+                    marked.add(row.get("key"))
             key, secret = row.get("key"), row.get("value")
             validate_key(key)
             if (
@@ -545,9 +649,24 @@ class ProjectSetup:
                 invalid("환경변수 중복 이름과 값 형식을 확인해주세요.")
             if secret == MASK:
                 if key not in previous_env:
+                    if key in stored_keys:
+                        kept.append(key)
+                        continue
                     invalid("새 환경변수의 실제 값을 입력해주세요.")
                 secret = previous_env[key]
             secrets[key] = secret
+        _, _, existing_profile = self.current_profile()  # kept preview services count too
+        if classified and flagged:
+            value["environment_settings"] = sorted(
+                validate_settings(marked, secrets, kept, value, self.root, previous_settings, existing_profile)
+            )
+        else:
+            # Rows without any flag (an older client) keep the stored classification, which is
+            # checked again: a value may have been replaced by one carrying credentials.
+            validate_settings(
+                previous_settings & ({*secrets} | set(kept)), secrets, kept, value, self.root, previous_settings, existing_profile
+            )
+            value["environment_settings"] = None
         _, _, old_profile = self.current_profile()
         result = copy.deepcopy(old_profile or self.initial_profile())
         if value.get("roles") is not None:
@@ -579,7 +698,7 @@ class ProjectSetup:
             context_policy=value["context_policy"],
             execution_limits=value["limits"],
             **({"output_language": value["output_language"]} if value["output_language"] else {}),
-            environment_keys=sorted(secrets),
+            environment_keys=sorted([*secrets, *kept]),
         )
         scope = value.get("verification_scope", "all")
         if scope not in VERIFICATION_SCOPES:
@@ -602,6 +721,15 @@ class ProjectSetup:
             result.pop("drift", None)
         else:
             result["drift"] = {"gate": gate}
+        # D-32, like the gate: kept when a save does not mention it; stored only when on.
+        untrusted = value.get("untrusted_repository", repository_trust.marked(result))
+        if not isinstance(untrusted, bool):
+            invalid("신뢰하지 않는 저장소 설정은 켜기·끄기만 고를 수 있습니다.")
+        value["untrusted_repository"] = untrusted
+        if untrusted:
+            result[repository_trust.PROFILE_KEY] = {"untrusted": True}
+        else:
+            result.pop(repository_trust.PROFILE_KEY, None)
         for key, label in STRUCTURED_PATH_KEYS.items():
             if key in value:
                 paths = value[key]
@@ -613,7 +741,7 @@ class ProjectSetup:
                 else:
                     result.pop(key, None)
         if value.get("preview_services") is not None:
-            from agent_dev.adapters.preview_host import normalize_services
+            from agent_dev.adapters.preview_config import normalize_services
             from agent_dev.adapters.secrets import is_secret_key
 
             result["preview_services"] = normalize_services(
@@ -664,19 +792,30 @@ class ProjectSetup:
             value["skills"] = chosen
         for key in ("root", "configuration_root", "create_directories"):
             value.pop(key, None)
-        value["environment_keys"] = sorted(secrets)
+        value["environment_keys"] = sorted([*secrets, *kept])
         return value, result, secrets
 
     def save(self, payload, *, check_auth=False, provenance=None):
+        from agent_dev.adapters.secrets import forget_status
+
+        try:
+            return self._save(payload, check_auth=check_auth, provenance=provenance)
+        finally:
+            forget_status()  # D-20: a value entered again clears the "cannot read" warning now
+
+    def _save(self, payload, *, check_auth=False, provenance=None):
         from agent_dev.adapters.global_settings import GlobalSettings
         from agent_dev.domain.settings_resolution import check_limits
 
+        problem = protected_root_problem(self.root)
+        if problem:
+            invalid(problem)  # every save (screen, wizard, --from, --copy, import, shared settings)
         value, profile, secrets = self.prepare(payload)
         check_limits(value["limits"], GlobalSettings().read()["values"])
         _, _, previous = self.current_profile()
-        if check_auth:
-            from agent_dev.adapters.global_ai import selected_tools
+        from agent_dev.adapters.global_ai import selected_tools
 
+        if check_auth:
             # Shared tools replace the project's own runners, so those never run: probing their
             # logins would launch CLIs for nothing. Shared logins are checked on the AI page.
             check_auth = selected_tools({"ai_tools": value.get("ai_tools")}) is None
@@ -694,10 +833,14 @@ class ProjectSetup:
                 )
             elif provider == "gemini_cli" and runner["enabled"]:
                 from agent_dev.adapters.ai_providers import gemini_auth_ready
+                from agent_dev.adapters.gemini_login import probe_environment
 
-                runner["authenticated"] = gemini_auth_ready(dict(os.environ, **secrets))
+                shared_ai = selected_tools({"ai_tools": value.get("ai_tools")}) is not None
+                runner["authenticated"] = gemini_auth_ready(
+                    probe_environment(dict(os.environ, **secrets), shared=shared_ai)
+                )
             elif check_auth and runner["enabled"]:
-                runner["authenticated"] = auth_probe(provider, config["command"])
+                runner["authenticated"] = cli_auth.auth_probe(provider, config["command"])
                 runner["checked_at"] = __import__("time").time()
             else:
                 old = next(
@@ -719,12 +862,28 @@ class ProjectSetup:
             invalid("관리 폴더와 DB에 심볼릭 링크를 사용할 수 없습니다.")
         self.managed.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.managed.chmod(0o700)
-        with locked(self.managed / "setup"):
+        from agent_dev.adapters import trust_approvals, trust_outside
+
+        with trust_outside.lock_managed(self.managed):
             db = Database(self.db_path)
             store = WorkflowRepository(db)
             env_path = environment_file(self.config)
             private_directory(env_path.parent)
-            old_env = read_environment(self.config)
+            previous_stored = load_entries(self.config)
+            # Checked again under the lock connection saves also take (T-27): a connection saved
+            # since prepare() may now use one of these values as its credential.
+            final = value.get("environment_settings")
+            final = set(previous_stored["settings"] or ()) if final is None else set(final)
+            overlap = sorted(final & credential_keys(value, self.root, None))
+            if overlap:
+                invalid(", ".join(overlap) + "는 연결 인증에 쓰이고 있어 일반 설정으로 둘 수 없습니다.")
+            # The file as it is: restoring the revealed values would write OS-store values back as plaintext.
+            old_bytes = env_path.read_bytes() if env_path.is_file() else None
+            pinned = None
+            kept_keys = [k for k in value["environment_keys"] if k not in secrets]
+            env_content, env_created, env_dropped = stored_form(
+                previous_stored, secrets, kept_keys, settings=value.pop("environment_settings", None)
+            )
             try:
                 with db.transaction() as conn:
                     current = conn.execute(
@@ -792,10 +951,17 @@ class ProjectSetup:
                             ),
                         },
                     )
-                    atomic_json(env_path, secrets)
+                    pinned = trust_approvals.before_write(self.config)  # then pin only this file (T-58)
+                    atomic_json(env_path, env_content)
             except BaseException:
-                atomic_json(env_path, old_env)
+                if old_bytes is None:
+                    env_path.unlink(missing_ok=True)
+                else:
+                    _restore_bytes(env_path, old_bytes)
+                forget(env_created)
                 raise
+            forget(env_dropped)
+            trust_approvals.after_write(self.config, pinned, environment=env_content)
             warnings = []
             try:
                 (self.managed / ".gitignore").write_text("*\n", encoding="utf-8")
@@ -887,7 +1053,12 @@ class ProjectSetup:
                 warnings.append(
                     "DB의 설정은 저장됐지만 보조 파일·폴더를 만들지 못했습니다. 권한을 확인하고 다시 저장해주세요."
                 )
-        return {"settings": self.read(), "warnings": warnings, "existing_snapshots_unchanged": True}
+        settings = self.read()
+        if settings["untrusted_repository"]:
+            active = {p for p, row in effective_ai(settings)["runners"].items() if row.get("enabled")}
+            if active <= {repository_trust.CODEX}:
+                warnings.append(repository_trust.CODEX_ONLY)
+        return {"settings": settings, "warnings": warnings, "existing_snapshots_unchanged": True}
 
     def provenance(self, project_id, profile_version):
         """The shared revision and overrides that produced one profile version, if any."""
@@ -939,12 +1110,122 @@ class ProjectSetup:
             "digest": digest(resolved),
         }
 
-    def apply_global(self, global_revision, expected_revision, *, overrides=None, templates=False):
+    def apply_global(
+        self, global_revision, expected_revision, *, overrides=None, templates=False, preview_digest=None
+    ):
         """Write a new profile revision from a chosen shared revision plus project overrides.
 
         Only fields set by the shared revision or the project change; fields left at the
         built-in default keep the project's current value. Existing snapshots are untouched.
+        With ``preview_digest`` (from :meth:`apply_global_preview`) the same preview is computed
+        again and must match, so a profile, cap or shared change after the preview is refused.
         """
+        candidate = self._global_candidate(global_revision, expected_revision, overrides, templates)
+        if preview_digest is not None:
+            stale = DomainError(
+                ErrorCode.STALE_VERSION,
+                "미리보기 뒤에 설정이 바뀌었습니다. 다시 미리보기한 뒤 반영해주세요.",
+            )
+            try:
+                again = self._preview(candidate)
+            except DomainError as exc:
+                # The same inputs passed when previewed, so a refusal now (e.g. a lower shared
+                # cap) comes from a change after the preview: report it as that conflict.
+                raise stale from exc
+            if again["preview_digest"] != preview_digest:
+                raise stale
+        value, shared, overrides, origins = (
+            candidate["value"], candidate["shared"], candidate["overrides"], candidate["origins"]
+        )
+        result = self.save(
+            value,
+            provenance={
+                "global_revision": shared["revision"],
+                "global_digest": shared["digest"],
+                "overrides": overrides,
+                "origins": origins,
+            },
+        )
+        return dict(
+            result,
+            profile_version=result["settings"]["profile_version"],
+            global_revision=shared["revision"],
+        )
+
+    def apply_global_preview(self, global_revision, expected_revision, *, overrides=None, templates=False):
+        """What :meth:`apply_global` would change, computed the same way and written nowhere."""
+        return self._preview(self._global_candidate(global_revision, expected_revision, overrides, templates))
+
+    def _preview(self, candidate):
+        from agent_dev.adapters.global_settings import GlobalSettings
+        from agent_dev.domain.settings_resolution import check_limits
+
+        before, value = candidate["settings"], candidate["value"]
+        _, profile_version, old_profile = self.current_profile()
+        _, new_profile, _ = self.prepare(copy.deepcopy(value))  # in memory only
+        latest = GlobalSettings().read()
+        check_limits(value["limits"], latest["values"])  # the same check save() makes
+        changes = []
+
+        def add(path, label, old, new):
+            if old != new:
+                changes.append({"path": path, "label": label, "before": old, "after": new})
+
+        old_ai, new_ai = before["ai"], value["ai"]
+        add("ai.provider", "기본 AI 도구", old_ai["provider"], new_ai["provider"])
+        enabled = lambda ai: sorted(p for p, row in ai["runners"].items() if row.get("enabled"))
+        add("ai.enabled", "켜진 AI 도구", enabled(old_ai), enabled(new_ai))
+        provider = new_ai["provider"]
+        for key, label in (("model", "모델"), ("effort", "추론 강도")):
+            add(
+                f"ai.runners.{provider}.{key}",
+                f"{provider} {label}",
+                old_ai["runners"].get(provider, {}).get(key),
+                new_ai["runners"][provider].get(key),
+            )
+        for key in sorted(set(before["limits"]) | set(value["limits"])):
+            add(f"limits.{key}", f"실행 한도 {key}", before["limits"].get(key), value["limits"].get(key))
+        roles_before = normalize_roles(before["roles"]) if before.get("roles") is not None else None
+        roles_after = normalize_roles(value["roles"]) if value.get("roles") is not None else None
+        if roles_before != roles_after and roles_before is not None and roles_after is not None:
+            for key, label in (("domain", "도메인"), ("order", "역할 순서"), ("session_mode", "세션 실행"), ("gates", "세션 승인")):
+                add(f"roles.{key}", label, roles_before.get(key), roles_after.get(key))
+            old_custom = {row["id"]: row for row in roles_before.get("custom", [])}
+            new_custom = {row["id"]: row for row in roles_after.get("custom", [])}
+            for role_id in sorted(set(old_custom) | set(new_custom)):
+                add(f"roles.custom.{role_id}", "추가 역할 " + (new_custom.get(role_id) or old_custom[role_id])["name"],
+                    old_custom.get(role_id), new_custom.get(role_id))
+        workflow = lambda profile: ((profile or {}).get("workflow") or {}).get("digest")
+        warnings = []
+        if value.get("ai_tools") is not None and any(c["path"].startswith("ai.") for c in changes):
+            warnings.append("이 프로젝트는 공통 AI 도구(/ai) 방식이라 AI 값은 저장되지만 실행에는 /ai 설정이 쓰입니다.")
+        for key, cap in candidate["shared"]["values"].get("limit_caps", {}).items():
+            if before["limits"].get(key, cap) > cap:
+                warnings.append(f"실행 한도 {key}이(가) 공통 상한 {cap}(으)로 낮아집니다.")
+        result = {
+            "root": str(self.root),
+            "configuration_root": str(self.config),
+            "project_revision": before["revision"],
+            "profile_version": profile_version,
+            "global_revision": candidate["shared"]["revision"],
+            "latest_global_revision": latest["revision"],
+            "changes": changes,
+            "workflow_regenerated": workflow(old_profile) != workflow(new_profile),
+            "warnings": warnings,
+        }
+        result["preview_digest"] = digest(
+            {
+                **{k: result[k] for k in ("configuration_root", "project_revision", "profile_version", "global_revision")},
+                "latest_global": [latest["revision"], latest["digest"]],
+                "overrides": candidate["overrides"],
+                "templates": candidate["templates"],
+                "profile": digest(new_profile),
+            }
+        )
+        return result
+
+    def _global_candidate(self, global_revision, expected_revision, overrides, templates):
+        """The settings apply_global would save, before saving: shared values + overrides."""
         from agent_dev.adapters.global_settings import GlobalSettings
         from agent_dev.domain.settings_resolution import resolve_settings, validate_overrides
 
@@ -987,20 +1268,14 @@ class ProjectSetup:
         template = shared["values"].get("templates", {}).get("roles")
         if templates and template is not None:
             value["roles"] = template
-        result = self.save(
-            value,
-            provenance={
-                "global_revision": shared["revision"],
-                "global_digest": shared["digest"],
-                "overrides": overrides,
-                "origins": origins,
-            },
-        )
-        return dict(
-            result,
-            profile_version=result["settings"]["profile_version"],
-            global_revision=shared["revision"],
-        )
+        return {
+            "settings": settings,
+            "value": value,
+            "shared": shared,
+            "overrides": overrides,
+            "origins": origins,
+            "templates": bool(templates and template is not None),
+        }
 
     def preview(self, settings, task, phase_id="developer"):
         _, profile, _ = self.prepare(settings)
@@ -1098,7 +1373,7 @@ class ProjectSetup:
             if row["enabled"]:
                 if provider in API_PROVIDERS:
                     ready = credential_ready(
-                        provider, row, dict(os.environ, **read_environment(self.config))
+                        provider, row, dict(os.environ, **read_environment(self.config, strict=False))
                     )
                     checks.append(
                         {
@@ -1130,26 +1405,34 @@ class ProjectSetup:
                     checks.append(
                         {"name": "runner_model:codex", "status": state, "message": message}
                     )
-                if check_auth:
-                    if provider == "gemini_cli":
-                        from agent_dev.adapters.ai_providers import gemini_auth_ready
+                if check_auth and provider == "gemini_cli":
+                    from agent_dev.adapters.gemini_login import (
+                        login_state,
+                        probe_environment,
+                        status_of,
+                    )
 
-                        ok = gemini_auth_ready(dict(os.environ, **read_environment(self.config)))
-                    else:
-                        ok = auth_probe(provider, row["command"])
+                    state = login_state(
+                        probe_environment(dict(os.environ, **read_environment(self.config, strict=False)), shared=shared)
+                    )
+                    checks.append(
+                        {
+                            "name": provider + "_login",
+                            "status": status_of(state["kind"]),
+                            "message": state["label"] + ". " + state["cause"],
+                            "fix": state["action"],
+                            "label": PROVIDERS[provider]["label"] + " 로그인",
+                        }
+                    )
+                elif check_auth:
+                    ok = cli_auth.auth_probe(provider, row["command"])
                     checks.append(
                         {
                             "name": provider + "_login",
                             "status": "pass" if ok else "fail",
-                            "message": "Gemini 로컬 인증 준비됨; 실제 접근은 실행 시 확인합니다."
-                            if provider == "gemini_cli" and ok
-                            else "CLI 로그인 확인 완료"
-                            if ok
-                            else "로그인 상태를 확인하지 못했습니다.",
-                            "fix": "gemini를 실행해 로그인하거나 GEMINI_API_KEY를 설정해주세요."
-                            if provider == "gemini_cli"
+                            "message": "CLI 로그인 확인 완료" if ok else "로그인 상태를 확인하지 못했습니다.",
                             # Runs use the app-private CLI home, not the terminal login.
-                            else ("AI 도구 메뉴" if shared else "AI 도구 단계")
+                            "fix": ("AI 도구 메뉴" if shared else "AI 도구 단계")
                             + "에서 ‘DevRoster 전용 로그인’을 진행해주세요.",
                             "label": PROVIDERS[provider]["label"] + " 로그인",
                         }
@@ -1188,14 +1471,17 @@ class ProjectSetup:
                     "fix": "해당 서버가 실행 중이면 정상입니다. 다른 앱이 사용 중이면 웹 포트를 바꾸고 새로 실행해주세요.",
                 }
             )
-        present = read_environment(self.config)
+        present = read_environment(self.config, strict=False)
+        unreadable = set(unreadable_keys(self.config))
         for key in settings.get("environment_keys", []):
             checks.append(
                 {
                     "name": "environment:" + key,
                     "status": "pass" if present.get(key) else "warn" if key in present else "fail",
-                    "message": "값은 표시하지 않습니다.",
-                    "fix": "이 환경변수의 값을 입력하고 설정을 저장해주세요.",
+                    "message": "OS 보안 저장소에서 값을 읽지 못했습니다." if key in unreadable else "값은 표시하지 않습니다.",
+                    "fix": "키체인 잠금을 확인하거나 이 환경변수의 값을 다시 입력하고 설정을 저장해주세요."
+                    if key in unreadable
+                    else "이 환경변수의 값을 입력하고 설정을 저장해주세요.",
                 }
             )
         for row in checks:
@@ -1262,35 +1548,6 @@ class ProjectSetup:
         result["warnings"] = sum(c["status"] == "warn" for c in checks)
         result["authentication_probed"] = check_auth
         return result
-
-
-def auth_probe(provider, command):
-    if provider == "gemini_cli":
-        # No non-generating login-status command; do not infer auth from --version.
-        from agent_dev.adapters.ai_providers import gemini_auth_ready
-
-        return gemini_auth_ready(os.environ)
-    args = (
-        [command, "login", "status"]
-        if provider == "codex_cli"
-        else [command, "auth", "status", "--json"]
-    )
-    from agent_dev.core.cli_home import isolated_environment
-
-    try:
-        result = subprocess.run(
-            windows_command(args),
-            capture_output=True,
-            text=True, encoding="utf-8", errors="replace",
-            timeout=10,
-            check=False,
-            env=isolated_environment(),
-        )
-        if provider == "claude_cli":
-            return result.returncode == 0 and json.loads(result.stdout).get("loggedIn") is True
-        return result.returncode == 0
-    except (OSError, ValueError, subprocess.TimeoutExpired):
-        return False
 
 
 def shared_default():

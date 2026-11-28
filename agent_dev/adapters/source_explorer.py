@@ -17,10 +17,12 @@ from collections.abc import Iterator
 from pathlib import Path, PurePosixPath
 from typing import Any, NoReturn
 
+from agent_dev.adapters.project_roots import protected_root_problem
 from agent_dev.adapters.project_setup import ProjectSetup, atomic_json
 from agent_dev.adapters.secrets import registered_secrets
 from agent_dev.domain.content import content_digest, digest, redact
 from agent_dev.domain.errors import DomainError, ErrorCode
+from agent_dev.domain.sensitive_paths import secret_name
 
 EXCLUDED = {
     ".git",
@@ -32,19 +34,12 @@ EXCLUDED = {
     "dist",
     "__pycache__",
     ".cache",
-    "credentials",
-    "secrets",
-    ".ssh",
 }
 
 
 def forbidden(name):
-    return (
-        name in EXCLUDED
-        or name.lower().startswith(".env")
-        or name.lower().endswith((".pem", ".key", ".p12", ".pfx"))
-        or name.lower() in {"id_rsa", "id_ed25519", "credentials.json", "service-account.json"}
-    )
+    """Noise folders, and every secret name of the shared list (domain/sensitive_paths)."""
+    return name in EXCLUDED or secret_name(name)
 
 
 UNSUPPORTED = (
@@ -136,6 +131,17 @@ class SourceExplorer:
         self.secrets = registered_secrets(self.setup.config)
         self._local = threading.local()
 
+    def _protection(self, folder):
+        # Per-file reads call _module: within one pinned operation (search, index) the answer is
+        # reused; every other request checks again (a long-lived explorer must not keep a result).
+        held = getattr(self._local, "protected", None)
+        if held is None:
+            return protected_root_problem(folder)
+        key = str(folder)
+        if key not in held:
+            held[key] = protected_root_problem(folder)
+        return held[key]
+
     def _current(self):
         held = getattr(self._local, "profile", None)
         return held if held is not None else self.setup.current_profile()
@@ -147,11 +153,14 @@ class SourceExplorer:
         Nested pins reuse the outer profile and restore it on exit, even after errors.
         """
         previous = getattr(self._local, "profile", None)
+        protected = getattr(self._local, "protected", None)
         self._local.profile = previous if previous is not None else self.setup.current_profile()
+        self._local.protected = protected if protected is not None else {}
         try:
             yield self._local.profile
         finally:
             self._local.profile = previous
+            self._local.protected = protected
 
     def modules(self):
         project, version, profile = self._current()
@@ -176,14 +185,30 @@ class SourceExplorer:
         if not row:
             invalid("등록된 소스 모듈을 선택해주세요.", ErrorCode.INVALID_INPUT)
         relative = row.get("path", ".")
+        if not isinstance(relative, str) or len(relative) > 1000 or "\x00" in relative:
+            invalid("허용된 소스 상대 경로가 필요합니다.")
         if Path(relative).is_absolute():
             target = Path(relative)
-            self._relative(str(target).lstrip("/"), dot=True)
+            if descriptor_reads():
+                self._relative(str(target).lstrip("/"), dot=True)
+            else:
+                # Windows reads every path from the project folder: a module inside it (the setup
+                # screen stores absolute paths) is read relative to it, any other is refused (T-100).
+                try:
+                    inside = target.resolve().relative_to(self.root.resolve())
+                except (OSError, ValueError):
+                    invalid("Windows에서는 프로젝트 폴더 안의 모듈만 읽을 수 있습니다.")
+                relative = inside.as_posix()
+                self._relative(relative, dot=True)
         else:
             self._relative(relative, dot=True)
             target = self.root / relative
         if not target.is_dir():
             invalid("모듈 폴더가 없습니다.", ErrorCode.CAPABILITY_UNAVAILABLE)
+        # A project registered before T-30 part 3 may sit on the home folder (audit Q12).
+        problem = self._protection(self.root) or self._protection(target)
+        if problem:
+            invalid(problem, ErrorCode.POLICY_VIOLATION)
         return relative, row.get("read_paths", row.get("allowed_paths", []))
 
     @staticmethod
@@ -410,11 +435,6 @@ class SourceExplorer:
         # Redact the whole file first so a multi-line secret is never split across lines.
         return redact(content, self.secrets), content_digest(raw), None
 
-    def search(self, module, query):
-        from agent_dev.adapters.source_search import SourceSearch
-
-        return SourceSearch(self).search(module, query)
-
     def manifest(self, module):
         pending = [""]
         rows = []
@@ -608,8 +628,3 @@ class SourceExplorer:
             "generation": record["generation"],
             "graph_digest": record["graph_digest"],
         }
-
-    def build(self, module):
-        from agent_dev.adapters.source_jobs import SourceJobs
-
-        return SourceJobs.for_root(self.setup.config).start(module)

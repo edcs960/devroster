@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>납품 문서</title><link rel="icon" href="/brand-mark.svg" type="image/svg+xml"><link rel="stylesheet" href="/ui-tokens.css"><link rel="stylesheet" href="/ui-base.css"><link rel="stylesheet" href="/ui-components.css"><link rel="stylesheet" href="/journey.css"><link rel="stylesheet" href="/navigation.css"><link rel="stylesheet" href="/deliverables.css"><script src="/ui-feedback.js" defer></script><script src="/branding.js" defer></script><script src="/navigation.js" defer></script><script src="/deliverables.js" defer></script></head>
+<body class="page-deliverables"><header class="app-header" data-page-title="납품 문서"></header><main>
+<div class="page-intro"><p class="breadcrumb">개발</p><h1>납품 문서</h1></div>
+<p class="dlv-lead">인계 하나를 기준으로 납품 문서 초안을 만들고 확정한 뒤, 고른 문서를 ZIP으로 내려받습니다. 확정하지 않은 초안은 파일과 목록에 <strong>초안</strong>으로 표시됩니다.</p>
+<div id="dlv-loading" class="loading-state" role="status" aria-live="polite">납품 문서 정보를 불러오는 중…</div>
+<div id="dlv-error" class="error-state" hidden role="alert"></div>
+<div id="dlv-empty" class="empty-state" hidden><p>아직 개발로 인계한 기획이 없습니다.</p><p><a href="/studio">Studio에서 기획과 화면을 확정하고 개발로 인계</a>한 뒤 다시 열어주세요.</p></div>
+<section id="dlv-main" hidden>
+<div class="dlv-import-bar"><label for="dlv-import">인계</label><select id="dlv-import"></select><button id="dlv-refresh" type="button" class="ghost">다시 불러오기</button></div>
+
+<section id="dlv-carry" class="card dlv-section" hidden aria-labelledby="dlv-carry-title">
+<div class="card-head"><h2 id="dlv-carry-title">이전 인계 문서 이어받기</h2><p class="sub">문구 수정으로 만든 인계입니다. 이전 인계의 납품 문서에 같은 문구 바꾸기를 적용해 초안으로 만듭니다. AI는 쓰지 않으며, 이어받은 초안은 검토한 뒤 다시 확정합니다.</p></div>
+<div id="dlv-carry-items" aria-live="polite"></div>
+<div class="dlv-actions"><button id="dlv-carry-preview" type="button">미리보기</button><button id="dlv-carry-apply" type="button" class="primary" disabled>초안으로 이어받기</button></div>
+</section>
+
+<section class="card dlv-section" aria-labelledby="dlv-drafts-title">
+<div class="card-head"><h2 id="dlv-drafts-title">AI 초안 4종</h2><p class="sub">인계 명세와 개발 기록 중 정해진 항목만 AI에 보냅니다. 만든 초안은 검토·수정한 뒤 확정하세요.</p></div>
+<div id="dlv-drafts" class="dlv-drafts" aria-live="polite"></div>
+</section>
+
+<section id="dlv-preview" class="card dlv-section" hidden tabindex="-1" aria-labelledby="dlv-preview-title">
+<div class="card-head"><h2 id="dlv-preview-title">생성 전 확인</h2><p class="sub">아래 내용이 그대로 AI에 전달됩니다. 실제 AI 호출이라 비용이 듭니다.</p></div>
+<dl id="dlv-preview-facts" class="dlv-facts"></dl>
+<details><summary>보낼 내용 전체 보기</summary><pre id="dlv-preview-input" class="dlv-pre"></pre></details>
+<div class="dlv-actions"><button id="dlv-start" type="button" class="primary">이 내용으로 생성 시작</button><button id="dlv-preview-close" type="button" class="ghost">닫기</button></div>
+</section>
+
+<section id="dlv-editor" class="card dlv-section" hidden tabindex="-1" aria-labelledby="dlv-editor-title">
+<div class="card-head"><h2 id="dlv-editor-title">초안 보기·편집</h2><p id="dlv-editor-meta" class="sub"></p></div>
+<div id="dlv-editor-notice" class="dlv-notice" hidden role="status"></div>
+<label for="dlv-content">문서 내용(Markdown)</label><textarea id="dlv-content" rows="18" maxlength="120000"></textarea>
+<label for="dlv-checks">확인 필요 항목(한 줄에 하나)</label><textarea id="dlv-checks" rows="5"></textarea>
+<div id="dlv-editor-field-error" class="field-error" hidden role="alert"></div>
+<div class="dlv-actions"><button id="dlv-save" type="button">새 버전으로 저장</button><button id="dlv-confirm" type="button" class="primary">이 버전 확정</button><button id="dlv-editor-close" type="button" class="ghost">닫기</button></div>
+<details><summary>버전 기록</summary><div class="table-scroll"><table><thead><tr><th>버전</th><th>만든 방식</th><th>상태</th><th>시각</th></tr></thead><tbody id="dlv-history"></tbody></table></div></details>
+</section>
+
+<section class="card dlv-section" aria-labelledby="dlv-report-title">
+<div class="card-head"><h2 id="dlv-report-title">시험 실행·수용 기준 근거 결과서</h2><p class="sub">AI 없이 개발 기록에서 조립합니다. 내려받을 때마다 그 시점의 기록으로 다시 만듭니다.</p></div>
+<dl id="dlv-report" class="dlv-facts"></dl>
+<div class="table-scroll"><table><caption>시험 단계별 검증 결과</caption><thead><tr><th>시험 단계</th><th>통과</th><th>실패</th><th>변경 없어 생략</th><th>필수 누락</th><th>미실행</th><th>알 수 없음</th></tr></thead><tbody id="dlv-levels"></tbody></table></div>
+</section>
+
+<section class="card dlv-section" aria-labelledby="dlv-download-title">
+<div class="card-head"><h2 id="dlv-download-title">내려받기</h2><p class="sub">ZIP에는 고른 문서와 목록(index.md), 기준 정보(manifest.json)가 들어갑니다.</p></div>
+<p id="dlv-spec-problem" class="dlv-notice" hidden role="status"></p>
+<fieldset><legend>시험 결과서</legend><label><input type="checkbox" id="dlv-pick-report" value="report" checked> 시험 실행·수용 기준 근거 결과서</label></fieldset>
+<fieldset><legend>AI 초안</legend><div id="dlv-pick-drafts" class="dlv-picks"></div></fieldset>
+<fieldset><legend>명세 문서 <button id="dlv-pick-all" type="button" class="ghost sm">작성한 문서 모두 고르기</button><button id="dlv-pick-none" type="button" class="ghost sm">모두 해제</button></legend><div id="dlv-pick-specs" class="dlv-picks"></div></fieldset>
+<label><input type="checkbox" id="dlv-html" checked> 인쇄용 HTML도 함께 넣기(브라우저에서 PDF로 저장)</label>
+<div class="dlv-actions"><a id="dlv-download" class="btn primary" href="#" download aria-disabled="true">ZIP 내려받기</a><span id="dlv-download-count" class="dlv-count" aria-live="polite"></span></div>
+</section>
+</section>
+<p class="page-footnote"><a href="/traceability">요구사항 근거</a> · <a href="/home">프로젝트 홈</a></p></main></body></html>

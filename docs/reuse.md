@@ -1,6 +1,6 @@
 # 다른 프로젝트에서 사용하기
 
-DevRoster 0.5.0. Python 3.11+와 Git을 사용하는 로컬 개발 프로젝트용이다. 기본 명령은 `devroster`이고 `fa`·`agent-dev`는 같은 명령의 별칭이다. 특정 도메인의 역할 파일이나 폴더 구조를 요구하지 않는다.
+DevRoster 0.5.1. Python 3.11+와 Git을 사용하는 로컬 개발 프로젝트용이다. 기본 명령은 `devroster`이고 `fa`·`agent-dev`는 같은 명령의 별칭이다. 특정 도메인의 역할 파일이나 폴더 구조를 요구하지 않는다.
 
 **목차**
 
@@ -29,7 +29,7 @@ python -m venv .venv
 # macOS/Linux
 source .venv/bin/activate
 # Windows는 .venv/Scripts/activate 사용
-python -m pip install /path/to/devroster-0.5.0-py3-none-any.whl
+python -m pip install /path/to/devroster-0.5.1-py3-none-any.whl
 devroster init --root /path/to/my-project --name MyProject --preset python
 cd /path/to/my-project
 devroster doctor
@@ -45,7 +45,7 @@ devroster dashboard
 - 기존 wheel 설치를 업데이트할 때는 같은 버전의 실행 파일도 갱신되도록 다시 설치한다.
 
 ```sh
-python -m pip install --force-reinstall --no-deps /path/to/devroster-0.5.0-py3-none-any.whl
+python -m pip install --force-reinstall --no-deps /path/to/devroster-0.5.1-py3-none-any.whl
 ```
 
 **초기 상태**
@@ -127,7 +127,7 @@ devroster doctor --root /path/to/project --check-auth --json
 **검사 범위**
 
 - 기본은 offline/read-only이다.
-- Python/Git, marker/runtime, DB quick_check/FK/schema, source HEAD/branch, ignore 규칙, profile 미반영, 실제 test gate 유무, runner executable/선언, tool 등록/credential 환경 참조, lease/recovery, disk를 확인한다.
+- Python/Git, marker/runtime, DB quick_check/FK/schema, source HEAD/branch, ignore 규칙, profile 미반영, 실제 test gate 유무, runner executable/선언, tool 등록/credential 환경 참조, lease/recovery, disk를 확인한다. recovery는 실행 중인 시도나 리스 없이 실행 중으로 남은 작업이 있으면 경고한다(멈춘 프로세스가 남긴 command 행만으로는 경고하지 않음).
 - DB가 없으면 생성하지 않는다.
 
 **모델 확인**
@@ -144,7 +144,7 @@ devroster doctor --root /path/to/project --check-auth --json
 
 **`--check-auth`**
 
-- 최대 10초의 Codex `login status`/Claude `auth status --json`만 실행한다.
+- 최대 10초의 Codex `login status`/Claude `auth status --json`만 실행한다. Claude는 `--version`도 한 번 읽어 2.1.314 미만이면 작업 폴더 밖 읽기·쓰기 차단을 지원하지 않는다고 경고한다(비밀 파일 차단 규칙은 적용됨).
 - 계정/토큰 원문을 출력하지 않고 성공 여부만 표시한다.
 - 모델 generation은 수행하지 않는다.
 - Tool connection의 registered auth/health는 선언이며 live service 인증 검증이 아니다.
@@ -188,7 +188,7 @@ devroster project profile MyProject .agent-dev/config/profile.json --json
 
 ### 프로젝트 역할 구성
 
-설정 화면 **3 개발 역할**에서 프로젝트별 역할과 순서를 정한다. 저장하면 `profile["roles"]`(`domain`, `order`, `custom`)와 `project-roles` Workflow가 함께 갱신된다.
+설정 화면 **3 개발 역할**(`/setup#roles`)에서 프로젝트별 역할과 순서를 정한다. 이 단계를 저장하면 `profile["roles"]`(`domain`, `order`, `custom`)와 `project-roles` Workflow가 함께 갱신된다.
 
 | 구분 | 규칙 |
 |---|---|
@@ -196,7 +196,8 @@ devroster project profile MyProject .agent-dev/config/profile.json --json
 | **선택 역할 (FMEA Expert)** | 도메인 프로필 `fmea`면 기본 포함(항상 실행), `generic`이면 미포함. 직접 추가·삭제 가능. `generic`에서 추가하면 FMEA 위험이 감지된 작업에서만 실행 |
 | **추가 역할 (최대 20)** | 이름·지시문 직접 작성. 권한(읽기 전용/문서 작성/코드 수정)은 생성 시 고정 |
 
-- 역할을 바꾸지 않고 저장하면 `/workflows`에서 적용한 Workflow를 유지한다.
+- 역할을 바꾸지 않고 저장하거나 다른 단계만 저장하면 `/workflows`에서 적용한 Workflow를 유지한다.
+- 역할별 스킬·프로젝트 AI 규칙은 다음 단계 **4 AI 지침**(`/setup#guidance`)에 있다.
 - FMEA 관련 작업인데 FMEA Expert가 빠져 있으면 실행 전 차단된다.
 - 이 저장소 개발자는 `agent_dev/defaults/`를 수정한 뒤 `python scripts/sync_defaults.py`로 상위 폴더 개발용 사본을 갱신한다. `--check`는 차이만 보고한다.
 
@@ -230,7 +231,9 @@ devroster dashboard --port 8766
 **대시보드가 보여주는 것**
 
 - 터미널에 출력된 주소(`http://127.0.0.1:8766/launch?key=…`)로 연다. 한 번만 쓸 수 있는 주소이고, 연 브라우저에서는 끌 때까지 `http://127.0.0.1:8766`을 그대로 쓸 수 있다.
-- 전체/진행/확인 필요/완료 건수, 클릭 가능한 작업 목록, 목표·완료 기준, 한글 다음 행동, 승인·진행 단계와 검증 결과를 표시한다.
+- 전체/진행 중/확인 필요/완료 건수, 클릭 가능한 작업 목록, 목표·완료 기준, 한글 다음 행동, 승인·진행 단계와 검증 결과를 표시한다.
+  - 상태 이름과 건수 묶음은 작업실·사용량 화면과 같다(`/api/tasks`의 `group_counts`). 진행 중은 실행 준비·실행 중·검증 중·AI 사용량 대기, 확인 필요는 확인·승인 필요(승인 대기·게시 준비·사용자 검토·피드백 필요)와 조치 필요(차단됨)를 합친 수다.
+  - 다음 명령은 작업실 주 버튼과 같은 다음 할 일에서 고르되, 실행(`task run`)·검증(`task verify`) 외에는 `task explain`만 제안한다.
 - 명령 복사 버튼은 명령을 실행하지 않는다.
 - `#task=TASK-ID`로 작업 상세를 직접 열 수 있다.
 - 5초마다 갱신하며 상세 증적은 접어 볼 수 있다.
@@ -243,6 +246,8 @@ devroster dashboard --port 8766
 - 전체 상태 건수/total은 모든 작업, filtered_total/pages는 필터 결과 기준이다.
 - 검색 `%`/`_`는 문자 그대로 취급한다.
 - 목록에 없는 task는 ID로 explain을 조회한다.
+- `task list --json`의 작업마다 상태 이름(`label`)·묶음(`group`, `group_label`)·다음 할 일(`next`: `id`, `button`, `label`, `href`, `fields`, `note`)이 붙고, 응답에 묶음별 건수(`group_counts`)와 준비 모드 여부(`preparation_mode`)가 붙는다. DB 없는 기존 환경 목록에는 `next`가 없다.
+- `task explain --json`은 작업 기록 DB가 있는 작업이면 같은 다음 할 일을 `guidance`로 주고, `gates`마다 기존 `passed`(0/1)에 더해 화면 이름(`label`)과 판정(`verdict`: `pass`/`fail`)을 준다.
 
 **기존 환경**
 
@@ -261,7 +266,7 @@ devroster backup inspect /safe/my-project.zip --json
 - Canonical DB(`state.db`)나 Studio DB(`studio/studio.db`) 중 하나 이상이 있어야 한다.
 - 둘 다 있으면 같은 시점으로 함께 담는다(format 2, manifest `studio_present`).
 - 웹 화면에서 만드는 백업은 canonical DB가 필요하다.
-- 실행/검증/command/attempt/lease가 활성화되어 있으면 거부한다.
+- 실행/검증/command/attempt/lease가 활성화되어 있으면 거부한다. command 행은 그 리스(`command:`·`agent-web:`)가 살아 있거나 웹 요청이 대기한 지 1분 안일 때만 활성으로 본다(멈춘 프로세스가 남긴 행은 막지 않음, [운영 가이드](operations.md#실행이-갑자기-끝났을-때)).
 - 기존 writers를 직렬화한 상태에서 SQLite snapshot과 managed 설정·task 산출물을 복사하고, 입력이 변경되면 거부한다.
 - backup은 managed config/output 바깥의 새 `.zip`에 저장한다.
 
@@ -369,7 +374,7 @@ devroster upgrade --recover --json              # 중단된 journal이 있을 �
 
 **안전 장치**
 
-- 실행/검증/command/lease가 활성 상태이면 거부한다.
+- 실행/검증/command/lease가 활성 상태이면 거부한다. command 행은 백업과 같은 기준으로 그 리스가 살아 있거나 웹 요청이 대기한 지 1분 안일 때만 활성으로 본다.
 - 적용 전 기존 bundle 규칙의 backup을 만들고, backup 중 DB/config가 바뀌면 거부한다.
 - `--backup` 생략 시 프로젝트 상위의 `<project-name>-agent-dev-backups/` 아래 새 ZIP을 만든다.
 - config는 private durable journal과 atomic replace로 갱신한다.
@@ -378,6 +383,23 @@ devroster upgrade --recover --json              # 중단된 journal이 있을 �
 - 원본 config가 나중에 수정됐다면 자동 복구로 덮어쓰지 않고 수동 검토를 요구한다.
 - 검증된 ZIP은 복구 수단이며 bundle restore는 기존 승인 해제 정책을 따른다.
 - 지원하지 않는/newer workspace·schema는 거부한다.
+
+### 0.5.0에서 0.5.1로 올릴 때
+
+올리기 전에 `devroster backup create /safe/pre-0.5.1.zip`으로 통합 백업을 만든다. **0.5.1에서 쓴 자료를 0.5.0으로 되돌려 쓰는 것은 지원하지 않는다.** 0.5.1이 새로 쓰는 신뢰 기록·키체인 값·설정 항목을 0.5.0은 읽지 못하거나 다르게 읽을 수 있다.
+
+| 바뀌는 것 | 올린 뒤 | 0.5.0으로 되돌리면 |
+|---|---|---|
+| 설정 신뢰 기록 | 신뢰 기록 형식이 3으로 바뀐다. 이미 신뢰한 설정은 처음 열 때 지금 파일 내용으로 고정되어 다시 묻지 않는다. 그 뒤 메신저 설정·환경변수 파일이 밖에서 바뀌면 다시 확인한다 | 시험한 경우(복사한 작업 공간을 신뢰한 뒤 올렸다가 되돌림)에는 0.5.0도 신뢰 상태를 그대로 읽었지만, 지원하지 않는다 |
+| 프로젝트 환경변수·OAuth 토큰 | macOS에서 새로 저장하거나 다시 저장하는 값부터 로그인 키체인에 보관한다 | 키체인에 넣은 값을 읽지 못한다 |
+| 환경변수 분류 | 환경변수마다 비밀값/일반 설정을 구분한다. 0.5.0에서 저장한 값은 아직 분류되지 않았고, `devroster doctor`가 경고한다. 분류를 확정하기 전에는 이름만으로 비밀값인지 알 수 없는 값(예: `APP_PORT`)이 화면·기록에서는 가려지지만 **AI·커밋·PR로 보낼 때는 가려지지 않는다.** 올린 뒤 설정 화면의 환경변수 단계에서 비밀값/일반 설정을 표시하고 '이 표시대로 분류 확정' 뒤 저장한다 | 분류를 저장한 환경변수 파일은 형식이 바뀌어(형식 2) 0.5.0이 읽지 못한다 |
+| 프로젝트 폴더 | 홈 폴더·DevRoster 관리 폴더·로그인 폴더(`.ssh`·`.aws` 등)를 프로젝트로 쓸 수 없다. 이런 폴더를 프로젝트로 쓰던 경우 열리지 않으니 저장소 폴더로 옮긴다 | - |
+| 프로젝트 훅 | 이미 승인된 작업도 그 작업에 고정된 훅이 지금 프로젝트 폴더의 훅 파일과 같고 **이 컴퓨터에서 승인한 훅**일 때만 실행한다(0.5.0은 훅 파일만 같으면 실행했다). 이 컴퓨터에서 훅을 승인해 쓰던 경우는 그대로다. 폴더째 복사해 온 작업처럼 여기서 승인하지 않은 훅은 실행하지 않고 '승인 확인' 결과로 남기므로 `devroster rules approve-hooks`(또는 설정 화면)로 승인한다 | - |
+| 비용과 예산 | 도구별 구독형·종량제를 구분한다. 구분 이후 새로 승인한 작업과 새 Studio 기록부터 예산에는 종량제만 계산한다(계산 기준 2). 그 전 기록은 "이전 계산 기준"으로 따로 보인다 | - |
+| Gemini CLI | 개인 Google 로그인(AI Pro·Ultra·무료)은 CLI가 요청을 거부하므로 `/ai`·진단에서 안내한다. API 키나 Google Cloud 로그인으로 바꾼다. 작업 폴더와 그 위 폴더의 `.env`·`.gemini/.env`는 더 이상 Gemini 실행에 쓰지 않으므로, 그곳에 둔 `GOOGLE_CLOUD_PROJECT` 같은 Gemini 설정은 앱 실행 환경이나 `<앱 홈>/cli/gemini/.gemini/.env`로 옮긴다([AI 도구 가이드](multi-ai-user-guide.md#작업-폴더의-env는-쓰지-않는다)) | - |
+
+- 작업 공간 형식(`engine_version` 0.3.0)과 DB schema(4)는 바뀌지 않으므로 `devroster upgrade`는 필요 없다.
+- 이번 버전에도 남은 위험이 있다. [README의 남은 위험](../README.md#남은-위험)을 확인하고 신뢰하는 저장소에서만 쓴다.
 
 ### 0.4.x에서 0.5.0으로 올릴 때
 
@@ -392,7 +414,7 @@ devroster upgrade --recover --json              # 중단된 journal이 있을 �
 
 - **인증 값과 백업:** 통합 백업에는 인증 값이 들어가지 않는다. 프로젝트 폴더를 직접 복사할 때는 그 안의 `environment.json`·OAuth 파일이 함께 복사되는지 확인한다. 키체인에 보관한 값은 복사본을 따라가지 않으므로 다른 컴퓨터나 다른 계정으로 옮기면 키를 다시 입력한다. 키체인이 저장을 거부한 값은 지금처럼 파일에 남는다(`devroster doctor`가 알려준다).
 - **`DEVROSTER_VAULT=file`:** 새로 저장하는 값만 파일에 두게 하는 설정이다. 이미 키체인에 옮긴 값을 파일로 되돌리지는 않는다.
-- **보호 범위:** 키체인 보관은 공통 연결 값만 해당한다. 프로젝트 환경변수(`environment.json`)와 OAuth 자료는 지금처럼 파일에 있다.
+- **보호 범위:** 0.5.0에서 키체인 보관은 공통 연결 값만 해당한다. 0.5.1부터 프로젝트 환경변수와 OAuth 액세스 토큰도 키체인에 보관한다([설정 안내](setup-user-guide.md) "OS 보안 저장소").
 - **비용과 예산:** 전에는 가격 정보가 없어 비용을 계산하지 못하던 API 실행도 이제 비용이 계산된다. 예산 알림과 예산 초과 일시정지가 전보다 일찍 걸릴 수 있으니 올린 뒤 `/usage`에서 예산을 확인한다.
 - **막힌 작업 이어서 실행:** 허용 경로 밖 변경으로 막힌 작업을 이어서 실행하면 그 경로의 파일을 단계 시작 상태로 되돌린다. 되돌리기 전 파일은 `.attempts/<시도 ID>-refused`에 남는다. 막힌 뒤 같은 파일을 직접 고쳤다면 이어서 실행하기 전에 확인한다. 0.4.x에서 이미 막힌 작업에는 적용되지 않으니 직접 확인한다.
 - **프로젝트에 복사된 역할 파일:** 이미 프로젝트에 복사된 역할 파일은 옛 문서 이름을 그대로 쓴다. 개발 인계 문서 앞에 이전 이름과 새 이름의 대응이 적혀 있다.

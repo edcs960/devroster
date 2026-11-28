@@ -51,7 +51,9 @@ def run_gate(args, cwd, environment, timeout, db_path, lease):
             else:
                 process.terminate()
             try:
-                process.wait(timeout=3)
+                # Longer than the supervisor's own grace (process_guard.GUARD_GRACE, 2 s) so it can
+                # end the gate's group itself before we kill it (T-39, D3).
+                process.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 if os.name == "nt":
                     process.kill()

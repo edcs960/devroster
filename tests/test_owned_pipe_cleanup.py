@@ -4,42 +4,13 @@ import signal
 import subprocess
 import sys
 import time
-from pathlib import Path
 
 import pytest
+from process_helpers import alive, cleanup_record
 
 from agent_dev.adapters import pipe_ownership as ownership
-from agent_dev.adapters.bounded_process import _exited_pid, run_bounded
-
-
-def alive(pid):
-    if sys.platform == 'darwin':
-        return len(ownership._mac_info(ownership._mac_library(), pid, 3, 136)) == 136
-    try:
-        return Path(f'/proc/{pid}/stat').read_text(encoding="utf-8").split(') ')[1][0] != 'Z'
-    except FileNotFoundError:
-        return False
-
-
-def cleanup_record(record):
-    if not record.exists():
-        return
-    value = json.loads(record.read_text(encoding="utf-8"))
-    if not alive(value['pid']):
-        return
-    if sys.platform == 'darwin':
-        import ctypes
-        token = (ctypes.c_uint32 * 8)(0, os.getuid(), os.getgid(), os.getuid(), os.getgid(), value['pid'], 0, value['version'])
-        ownership._mac_library().proc_signal_with_audittoken(ctypes.byref(token), signal.SIGKILL)
-    else:
-        # Fixture records its own process start time; pin PID before validating it.
-        fd = os.pidfd_open(value['pid'])
-        try:
-            start = Path(f"/proc/{value['pid']}/stat").read_text(encoding="utf-8").split(') ')[1].split()[19]
-            if start == value['version']:
-                signal.pidfd_send_signal(fd, signal.SIGKILL)
-        finally:
-            os.close(fd)
+from agent_dev.adapters.bounded_process import run_bounded
+from agent_dev.adapters.process_group import _exited_pid
 
 
 def child_source(record, closed):
@@ -99,11 +70,9 @@ def test_closed_pipe_daemon_is_outside_selected_scope(tmp_path):
 def test_normal_eof_does_not_scan_processes(tmp_path, monkeypatch):
     monkeypatch.setattr(ownership, '_mac_cleanup', lambda fd: pytest.fail('normal path scanned'))
     monkeypatch.setattr(ownership, '_linux_cleanup', lambda fd: pytest.fail('normal path scanned'))
-    for _ in range(3):
-        started=time.monotonic()
-        result=run_bounded([sys.executable,'-c','import sys;sys.stdout.buffer.write(b"x"*5000000)'],cwd=tmp_path,env=None,timeout=2,limit=6000000,tail=12000)
+    for _ in range(3):  # the scan functions above fail the test if they are called (no wall clock: D21)
+        result=run_bounded([sys.executable,'-c','import sys;sys.stdout.buffer.write(b"x"*5000000)'],cwd=tmp_path,env=None,timeout=10,limit=6000000,tail=12000)
         assert result.returncode==0 and not result.overflow
-        assert time.monotonic()-started < .5
 
 
 @pytest.mark.skipif(os.name != 'nt', reason='Windows kernel Job ownership')
@@ -315,12 +284,12 @@ def test_verification_cleanup_failure_records_gate_and_continues(runtime, monkey
 
 @pytest.mark.skipif(os.name == 'nt', reason='POSIX waitid preflight')
 def test_missing_waitid_fails_before_spawning(tmp_path, monkeypatch):
-    from agent_dev.adapters import bounded_process
+    from agent_dev.adapters import bounded_process, process_group
     from agent_dev.domain.errors import DomainError, ErrorCode
 
     # Neither os.waitid nor the macOS libc fallback: refuse before spawning.
     monkeypatch.delattr(os, 'waitid', raising=False)
-    monkeypatch.setattr(bounded_process, '_LIBC_WAITID', None)
+    monkeypatch.setattr(process_group, '_LIBC_WAITID', None)
     monkeypatch.setattr(bounded_process, 'spawn', lambda *a, **k: pytest.fail('unsafe child spawned'))
     with pytest.raises(DomainError) as caught:
         run_bounded([sys.executable, '-c', 'pass'], cwd=tmp_path, env=None, timeout=1, limit=1000)

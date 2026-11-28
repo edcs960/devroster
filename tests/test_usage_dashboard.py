@@ -232,7 +232,7 @@ import json, sys
 from pathlib import Path
 args = sys.argv[1:]
 if "--help" in args or "--version" in args:
-    print("Usage: fake [options] --model --output-format --output-last-message --ask-for-approval --admin-policy")
+    print("Usage: fake [options] --model --output-format --output-last-message --admin-policy")
     sys.exit(0)
 sys.stdin.read()
 payload = Path({payload!r}).read_text(encoding="utf-8")

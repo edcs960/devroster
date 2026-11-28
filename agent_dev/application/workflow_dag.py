@@ -10,9 +10,13 @@ from agent_dev.domain.contracts import PhaseRequest, PhaseResult
 from agent_dev.domain.errors import DomainError, ErrorCode
 from agent_dev.domain.execution_limits import limits, safe_usage
 from agent_dev.domain.role_policy import session_policy
+from agent_dev.domain.session_ids import PROVIDERS as SESSION_PROVIDERS
+from agent_dev.domain.session_ids import split as split_session
 from agent_dev.domain.session_output import instructions, split
 from agent_dev.domain.status import TaskStatus
 from agent_dev.domain.transitions import TransitionContext
+from agent_dev.domain.usage_record import merge as merge_detail
+from agent_dev.domain.usage_record import valid as valid_detail
 from agent_dev.domain.workflow_graph import (
     condition,
     descendants,
@@ -20,6 +24,9 @@ from agent_dev.domain.workflow_graph import (
     schedule,
     session_spans,
 )
+
+# Gates DevRoster adds itself when a check rewrote the source or moved HEAD.
+INTEGRITY_GATES = frozenset({"source_unchanged", "commit_unchanged"})
 
 EFFORTS = ("auto", "low", "medium", "high", "xhigh", "max", "ultra")
 
@@ -45,7 +52,15 @@ REPAIR_NOTE = (
 )
 
 
-def parse_with_repair(parser, phases, request, result, runners, capture=None, seconds_left=None, record=None):
+def repair_saver(catalog, task_id, node_id, attempt_id):
+    save_baseline = getattr(catalog, "save_baseline", None)
+    if save_baseline is None:
+        return None
+    return lambda before: save_baseline(task_id, node_id, attempt_id, before, repair=True)
+
+
+def parse_with_repair(parser, phases, request, result, runners, capture=None, seconds_left=None, record=None,
+                      save_repair=None):  # fmt: skip
     """(result, decision); a format error gets one repair request in the same conversation.
 
     Only a runner that returned a resumable session is asked (a fresh call would redo the
@@ -62,11 +77,16 @@ def parse_with_repair(parser, phases, request, result, runners, capture=None, se
     context["control_repair"] = REPAIR_NOTE
     repair = with_fields(
         request,
+        purpose="repair",
+        # Read-only, like the session repair: the repair only rewrites its answer (T-49, D12).
+        capabilities=frozenset({"code.read"}),
         context=json.dumps(context, ensure_ascii=False),
         resume_session=result.resume_session,
         timeout_seconds=max(1, min(request.timeout_seconds, left, 600)),
     )
     before = capture() if capture else None
+    if save_repair and before is not None:
+        save_repair(before)  # where the repair started: what it changes is undone later (T-31)
     repaired = runners.execute(repair)
     if capture and capture() != before:
         raise DomainError(ErrorCode.POLICY_VIOLATION, "Control repair changed files.")
@@ -76,6 +96,7 @@ def parse_with_repair(parser, phases, request, result, runners, capture=None, se
     merged = with_fields(
         result,
         usage=merge_usage(result.usage, repaired.usage),
+        usage_detail=merge_detail(result.usage_detail, repaired.usage_detail),
         resume_session=repaired.resume_session or result.resume_session,
     )
     return merged, decision
@@ -240,6 +261,16 @@ class DagExecution:
                     # Red check: the tests written from the acceptance criteria must fail before
                     # development; tests that already pass cannot show the work was done.
                     results = self.c.catalog.verify_node(task_id, node.get("gate_ids", []), lease)
+                    tampered = [
+                        g["gate"]
+                        for g in results.get("gates", [])
+                        if g.get("gate") in INTEGRITY_GATES and not g.get("passed")
+                    ]
+                    if tampered:
+                        # A gate that rewrote the source or moved HEAD is not an expected test
+                        # failure: the red check can never pass on it.
+                        record("failed", results)
+                        return self.block(task_id, lease, "VERIFICATION_CHANGED_SOURCE", ErrorCode.VERIFICATION_FAILED)
                     if not results["passed"]:
                         record("passed", dict(results, red_check="tests failed before development, as expected"))
                         continue
@@ -503,6 +534,7 @@ class DagExecution:
             frozenset(context["role_policy"].get("capabilities", ["code.read"])),
             json.dumps(context, ensure_ascii=False),
             timeout_seconds=max(1, timeout),
+            purpose="fallback" if node_id in self.session_fallback else "phase",
         )
         batch = None
         fallback = node_id in self.session_fallback
@@ -543,8 +575,11 @@ class DagExecution:
                 result = self.c.runners.execute(request)
                 if node_id in self.session_usage:
                     # The failed session invocation was paid too; keep it in this node's usage.
+                    paid_usage, paid_detail = self.session_usage.pop(node_id)
                     result = with_fields(
-                        result, usage=merge_usage(self.session_usage.pop(node_id), result.usage)
+                        result,
+                        usage=merge_usage(paid_usage, result.usage),
+                        usage_detail=merge_detail(paid_detail, result.usage_detail),
                     )
             # Preserve malformed output as fenced evidence; it cannot apply structured edits.
             self.c.artifacts.write(task_id, node_id, attempt["id"], result.output)
@@ -564,6 +599,7 @@ class DagExecution:
                     record=lambda: self.store.event(
                         task_id, "ControlRepairRequested", {"attempt_id": attempt["id"], "node_id": node_id}
                     ),
+                    save_repair=repair_saver(self.c.catalog, task_id, node_id, attempt["id"]),
                 )
             cross_policy = node.get("cross_check", "off")
             review_remaining = int(remaining - (time.monotonic() - started))
@@ -647,11 +683,18 @@ class DagExecution:
                     "runner_seconds": round(time.monotonic() - started, 6),
                     "provider": result.provider if result else "",
                     "usage": safe_usage(result.usage) if result else {},
+                    **({"usage_detail": detail} if result and (detail := valid_detail(result.usage_detail)) else {}),
                     "selection": result.selection if result else {},
                     "ai_call": ai_call,
                     "context_chars": context_profile((batch or request).context) if ai_call else None,
+                    # The paid calls of this attempt are AICallUsage records (T-26); readers use those.
+                    **getattr(self.c.runners, "usage_fields", lambda _attempt: {})(attempt["id"]),
                 },
             )
+            # Budget alerts for the workflow path too (the linear path always recorded them).
+            record_thresholds = getattr(self.store, "record_usage_thresholds", None)
+            if record_thresholds and ai_call and result:
+                record_thresholds(task_id, resolved.get("usage_policy"))
 
     def session_members(self, task_id, graph, metadata, node):
         """Role nodes the serial scheduler would run next inside ``node``'s session."""
@@ -704,6 +747,7 @@ class DagExecution:
             timeout_seconds=max(1, min(total, int(remaining))),
             node_ids=tuple(ids),
             resume_session=resume,
+            purpose="session",
         )
         return request
 
@@ -740,7 +784,16 @@ class DagExecution:
         ):
             payload = json.loads(row["payload_json"])
             if payload.get("attempt_id") in attempts and payload["result"].get("resume_session"):
-                return payload["result"]["resume_session"]
+                stored = payload["result"]["resume_session"]
+                if split_session(stored)[1]:
+                    return stored
+                # Not an id a CLI gave: start a new conversation, never pass it on (T-49, D6).
+                provider = stored.partition(":")[0] if isinstance(stored, str) else ""
+                self.store.event(task_id, "ResumeSessionIgnored", {  # never the value itself
+                    "attempt_id": payload["attempt_id"], "node_id": node.get("id"),
+                    "provider": provider if provider in SESSION_PROVIDERS else "", "reason": "invalid_format",
+                })  # fmt: skip
+                return ""
         return ""
 
     def run_session(self, task_id, request, capture, graph):
@@ -748,7 +801,8 @@ class DagExecution:
         save_baseline = getattr(self.c.catalog, "save_baseline", None)
         if save_baseline and before is not None:
             # Lets a refused change of this session be put back when the task is run again.
-            save_baseline(task_id, request.phase_id, request.attempt_id, before, session=True)
+            save_baseline(task_id, request.phase_id, request.attempt_id, before, session=True,
+                          node_ids=list(request.node_ids))  # fmt: skip
         result = self.c.runners.execute(request)
         keep = getattr(self.c.artifacts, "session_output", None)
         if keep:
@@ -762,6 +816,7 @@ class DagExecution:
             repaired = self.c.runners.execute(
                 with_fields(
                     request,
+                    purpose="repair",
                     capabilities=frozenset({"code.read"}),
                     context=json.dumps(
                         {
@@ -782,7 +837,11 @@ class DagExecution:
             fixed = split(repaired.output, request.node_ids)
             if all(fixed[n] is not None for n in request.node_ids):
                 sections = fixed
-            result = with_fields(result, usage=merge_usage(result.usage, repaired.usage))
+            result = with_fields(
+                result,
+                usage=merge_usage(result.usage, repaired.usage),
+                usage_detail=merge_detail(result.usage_detail, repaired.usage_detail),
+            )
         declared = self.declared_changes(sections, graph)
         enforce = getattr(self.c.catalog, "enforce_session", None)
         if enforce and before is not None:
@@ -799,7 +858,7 @@ class DagExecution:
             if section is None:
                 self.session_fallback.add(node_id)
                 if node_id == request.phase_id:
-                    self.session_usage[node_id] = dict(result.usage)
+                    self.session_usage[node_id] = (dict(result.usage), result.usage_detail)
                 continue
             paid = node_id == request.phase_id
             self.session_results[node_id] = PhaseResult(
@@ -809,6 +868,7 @@ class DagExecution:
                 result.usage if paid else {},
                 result.selection,
                 resume_session=getattr(result, "resume_session", "") if paid else "",
+                usage_detail=result.usage_detail if paid else {},
             )
 
     def sections_missing(self, sections, node_ids, graph):

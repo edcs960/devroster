@@ -1,58 +1,14 @@
 """Local project-folder registry; never stores project data or credentials."""
 
-import json
 import sqlite3
 from pathlib import Path
 
+from agent_dev.adapters.project_roots import protected_root_problem
 from agent_dev.adapters.project_setup import ProjectSetup
+from agent_dev.adapters.registry_state import LIMIT, read_state, root_path, roots, state_file
 from agent_dev.adapters.workspace_locator import remembered_configuration
-from agent_dev.core.cli_home import app_home
 from agent_dev.core.io import atomic_json, locked
-from agent_dev.domain.errors import DomainError
-
-LIMIT = 100
-
-
-def root_path(value):
-    if not isinstance(value, str) or not value.strip() or len(value) > 4096:
-        raise ValueError("프로젝트 폴더 경로를 입력해주세요.")
-    path = Path(value).expanduser()
-    if not path.is_absolute():
-        raise ValueError("최상위 폴더의 절대 경로를 입력해주세요.")
-    return path.resolve()
-
-
-def state_file():
-    return app_home() / "app.json"
-
-
-def read_state():
-    try:
-        value = json.loads(state_file().read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        return {}
-    if not isinstance(value, dict):
-        raise TypeError("앱의 프로젝트 목록 형식을 확인해주세요.")
-    return value
-
-
-def roots():
-    value = read_state()
-    entries = value.get("roots", [])
-    if not isinstance(entries, list):
-        raise TypeError("앱의 프로젝트 목록 형식을 확인해주세요.")
-    result = []
-    for entry in [value.get("root"), *entries]:
-        if not isinstance(entry, str):
-            continue
-        path = str(root_path(entry))
-        try:
-            path = str(ProjectSetup(path).root)
-        except (OSError, ValueError, DomainError):
-            pass  # Keep damaged project entries visible with their own error state.
-        if path not in result:
-            result.append(path)
-    return result[:LIMIT]
+from agent_dev.domain.errors import DomainError, ErrorCode
 
 
 def register_root(root, *, remember=False):
@@ -60,6 +16,10 @@ def register_root(root, *, remember=False):
     root = str(service.root)
     if not Path(root).is_dir():
         raise ValueError("존재하는 프로젝트 폴더를 선택해주세요.")
+    # The source folder decides (an external configuration folder lives in the managed folder).
+    problem = protected_root_problem(service.root)
+    if problem:  # a DomainError so the screen shows the reason, not the generic input error
+        raise DomainError(ErrorCode.INVALID_INPUT, problem)
     with locked(state_file()):
         value = read_state()
         entries = roots()
@@ -121,6 +81,9 @@ def project_list(current):
         try:
             if not Path(path).is_dir():
                 raise ValueError("폴더가 없거나 이동되었습니다.")
+            problem = protected_root_problem(path)
+            if problem:  # registered before T-30: listed with the reason, not usable
+                raise ValueError(problem)
             settings = (
                 current_service if path == current else ProjectSetup(configuration_for(path))
             ).read()

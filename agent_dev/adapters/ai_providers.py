@@ -20,7 +20,7 @@ PROVIDERS = {
         "label": "Gemini CLI",
         "kind": "cli",
         "command": "gemini",
-        "login": "gemini (로그인 선택)",
+        "login": "API 키(GEMINI_API_KEY) 또는 Google Cloud 프로젝트 로그인",
     },
     "openai_api": {
         "label": "OpenAI API",
@@ -211,23 +211,7 @@ def credential_ready(provider, config, environment):
 
 
 def gemini_auth_ready(environment):
-    """Local readiness only, without reading OAuth token values or making an AI call."""
-    import json
-    import os
-    from pathlib import Path
+    """Local readiness only (gemini_login.login_state): no process, no token value, no AI call."""
+    from agent_dev.adapters.gemini_login import login_state
 
-    if environment.get("GEMINI_API_KEY"):
-        return True
-    folder = Path(os.environ.get("GEMINI_CLI_HOME", str(Path.home()))) / ".gemini"
-    settings, credentials = folder / "settings.json", folder / "oauth_creds.json"
-    if settings.is_symlink() or not settings.is_file() or settings.stat().st_size > 100_000:
-        return False
-    try:
-        data = json.loads(settings.read_text(encoding="utf-8"))
-        return (
-            data.get("security", {}).get("auth", {}).get("selectedType") == "oauth-personal"
-            and credentials.is_file()
-            and not credentials.is_symlink()
-        )
-    except (OSError, ValueError, AttributeError):
-        return False
+    return login_state(environment)["ready"]

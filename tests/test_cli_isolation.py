@@ -7,9 +7,10 @@ import time
 from pathlib import Path
 
 import pytest
+from cli_fakes import route_runs
 
 from agent_dev import app
-from agent_dev.adapters import cli_login
+from agent_dev.adapters import cli_auth, cli_login
 from agent_dev.adapters.environment import process_environment
 from agent_dev.core import cli_home
 from agent_dev.core.models import AgentConfig, PipelineStep, Task
@@ -64,6 +65,7 @@ def _capture(monkeypatch, calls):
             return "done", ""
 
     monkeypatch.setattr("subprocess.Popen", Process)
+    route_runs(monkeypatch, Process)
 
 
 def _run(runner, tmp_path):
@@ -82,7 +84,6 @@ def test_codex_runner_ignores_project_agents_md_and_uses_app_home(tmp_path, monk
             "load_env_files": False,
             "inject_shared_mcp": False,
             "inline_prompt": True,
-            "approval": "",
             "workspace_path": str(tmp_path),
             "process_registry_path": str(tmp_path / "registry.json"),
         }
@@ -91,6 +92,32 @@ def test_codex_runner_ignores_project_agents_md_and_uses_app_home(tmp_path, monk
     command, env = calls[-1]
     assert command[command.index("project_doc_max_bytes=0") - 1] == "-c"
     assert env["CODEX_HOME"] == homes()["CODEX_HOME"]
+
+
+def test_codex_runner_never_waits_for_input_on_the_app_stdin(tmp_path, monkeypatch):
+    """Codex reads extra input from a non-terminal stdin until it ends (seen in T-08): close it."""
+    import subprocess
+
+    from agent_dev.runners.codex_cli import CodexCliRunner
+
+    seen = []
+
+    class Process:
+        pid, returncode, stdout, stderr = 1, 0, None, None
+
+        def __init__(self, command, **kwargs):
+            seen.append(kwargs.get("stdin"))
+
+        def communicate(self, **kwargs):
+            return "done", ""
+
+    monkeypatch.setattr("subprocess.Popen", Process)
+    route_runs(monkeypatch, Process)
+    config = {"load_env_files": False, "inject_shared_mcp": False, "inline_prompt": True,
+              "workspace_path": str(tmp_path), "process_registry_path": str(tmp_path / "registry.json")}  # fmt: skip
+    _run(CodexCliRunner(config), tmp_path)
+    _run(CodexCliRunner(dict(config, stdin_prompt=True)), tmp_path)
+    assert seen == [subprocess.DEVNULL, subprocess.PIPE]
 
 
 def test_claude_runner_uses_only_devroster_mcp_and_app_home(tmp_path, monkeypatch):
@@ -108,7 +135,6 @@ def test_claude_runner_uses_only_devroster_mcp_and_app_home(tmp_path, monkeypatc
             "process_registry_path": str(tmp_path / "registry.json"),
         }
     )
-    runner._help_text = "--setting-sources"
     _run(runner, tmp_path)
     command, env = calls[-1]
     settings = json.loads(Path(command[command.index("--settings") + 1]).read_text(encoding="utf-8"))
@@ -116,7 +142,7 @@ def test_claude_runner_uses_only_devroster_mcp_and_app_home(tmp_path, monkeypatc
     assert command[command.index("--append-system-prompt") + 1] == cli_home.RUNNER_NOTE
     assert "--strict-mcp-config" in command
     assert command[command.index("--mcp-config") + 1] == str(tmp_path / ".mcp.json")
-    assert command[command.index("--setting-sources") + 1] == "user"
+    assert command.count("--setting-sources") == 1 and command[command.index("--setting-sources") + 1] == ""
     assert env["CLAUDE_CONFIG_DIR"] == homes()["CLAUDE_CONFIG_DIR"]
 
 
@@ -214,17 +240,20 @@ def test_login_timeout_and_shutdown_stop_owned_processes(tmp_path, monkeypatch):
     monkeypatch.setattr(cli_login, "_JOBS", {})
     monkeypatch.setattr(cli_login, "TIMEOUT_SECONDS", .15)
     script = tmp_path / "fake-cli"
-    script.write_text(f"#!{sys.executable}\nimport time\ntime.sleep(10)\n", encoding="utf-8")
+    # The fake CLI outlives every wait below by far: "done" can only come from the timeout or
+    # shutdown, never from the process ending on its own (T-91).
+    script.write_text(f"#!{sys.executable}\nimport time\ntime.sleep(120)\n", encoding="utf-8")
     script.chmod(0o700)
     first = cli_login.start("codex_cli", str(script), owner="server")
-    deadline = time.monotonic() + 3
+    deadline = time.monotonic() + 30  # a completion wait, not a time limit (T-91)
     while not cli_login.status(first["job_id"], owner="server")["done"] and time.monotonic() < deadline:
         time.sleep(.02)
     assert cli_login.status(first["job_id"], owner="server")["done"]
-    monkeypatch.setattr(cli_login, "TIMEOUT_SECONDS", 10)
+    # Longer than the wait below, so "done" here can only come from shutdown() (T-91).
+    monkeypatch.setattr(cli_login, "TIMEOUT_SECONDS", 100)
     second = cli_login.start("codex_cli", str(script), owner="server")
     cli_login.shutdown("server")
-    deadline = time.monotonic() + 3
+    deadline = time.monotonic() + 30  # a completion wait, not a time limit (T-91)
     while not cli_login.status(second["job_id"], owner="server")["done"] and time.monotonic() < deadline:
         time.sleep(.02)
     assert cli_login.status(second["job_id"], owner="server")["done"]
@@ -277,7 +306,6 @@ def test_login_cancel_stops_descendant_holding_stdout(tmp_path, monkeypatch):
 
 
 def test_login_home_and_saved_command_are_frozen(tmp_path, monkeypatch):
-    from agent_dev.adapters import project_setup
     from agent_dev.ui.setup_server import cli_login_request
 
     monkeypatch.setattr(cli_login, "_JOBS", {})
@@ -296,13 +324,16 @@ def test_login_home_and_saved_command_are_frozen(tmp_path, monkeypatch):
     service = Service()
     calls = []
     monkeypatch.setattr(
-        project_setup, "auth_probe", lambda provider, command: calls.append(command) or True
+        cli_auth, "auth_probe", lambda provider, command: calls.append(command) or True
     )
     job = cli_login_request(service, "cli-login", {"provider": "codex_cli"}, owner="server")
-    deadline = time.monotonic() + 3
+    # Completion waits return as soon as the job ends; a loaded parallel run can take longer than
+    # a few seconds to start the fake CLI (T-91).
+    deadline = time.monotonic() + 30
     while not job["done"] and time.monotonic() < deadline:
         time.sleep(.02)
         job = cli_login_request(service, "cli-login-status", {"job_id": job["job_id"]}, owner="server")
+    assert job["done"], job
     service.saved = "newer-command"
     result = cli_login_request(service, "cli-login-status", {"job_id": job["job_id"]}, owner="server")
     assert result["logged_in"] and calls[-1] == str(script)
@@ -339,10 +370,8 @@ def test_claude_canonical_mcp_opt_out_keeps_legacy_shared_config(tmp_path, monke
     (tmp_path / ".mcp.json").write_text('{"mcpServers":{"unapproved":{}}}', encoding="utf-8")
     monkeypatch.setattr(claude_cli, "PROJECT_ROOT", tmp_path)
     canonical = CliRunnerAdapter("claude_cli", {"process_env": {"PATH": "/bin"}}, tmp_path)
-    canonical.runner._help_text = "--setting-sources"
     assert "--mcp-config" not in canonical.runner.isolation_args()
     legacy = claude_cli.ClaudeCliRunner({"load_env_files": False, "workspace_path": str(tmp_path)})
-    legacy._help_text = "--setting-sources"
     assert legacy.isolation_args()[1] == str(tmp_path / ".mcp.json")
 
 
@@ -394,8 +423,9 @@ def test_gemini_home_and_system_settings_load_only_internal_note():
     env = cli_home.isolated_environment({})
     assert env["GEMINI_CLI_HOME"] == homes()["GEMINI_CLI_HOME"]
     settings = json.loads(Path(env["GEMINI_CLI_SYSTEM_SETTINGS_PATH"]).read_text(encoding="utf-8"))
-    assert settings["context"]["fileName"] == [cli_home.GEMINI_CONTEXT_FILE]
-    note = Path(env["GEMINI_CLI_HOME"]) / ".gemini" / cli_home.GEMINI_CONTEXT_FILE
+    assert settings["context"]["fileName"] == [cli_home.gemini_context_file()]
+    assert cli_home.gemini_context_file().startswith(cli_home.GEMINI_CONTEXT_PREFIX)
+    note = Path(env["GEMINI_CLI_HOME"]) / ".gemini" / cli_home.gemini_context_file()
     assert note.read_text(encoding="utf-8").strip() == cli_home.RUNNER_NOTE
 
 
@@ -444,9 +474,9 @@ def test_app_reports_restart_when_its_code_changes(tmp_path, monkeypatch):
             with urllib.request.urlopen(url, timeout=5) as response:
                 return json.loads(response.read())
 
-        assert status() == {"restart_required": False, "can_quit": False, "workspace_trusted": True}
+        assert status() == {"restart_required": False, "can_quit": False, "workspace_trusted": True, "secrets_incomplete": False, "secrets_checking": False, "environment_unclassified": False}
         current["stamp"] = "pulled"
-        assert status() == {"restart_required": True, "can_quit": False, "workspace_trusted": True}
+        assert status() == {"restart_required": True, "can_quit": False, "workspace_trusted": True, "secrets_incomplete": False, "secrets_checking": False, "environment_unclassified": False}
     finally:
         server.shutdown()
         server.studio.close()
@@ -497,17 +527,16 @@ def test_cli_limit_messages_become_capacity_errors(tmp_path, monkeypatch, provid
             return output, ""
 
     monkeypatch.setattr("subprocess.Popen", Process)
+    route_runs(monkeypatch, Process)
     config = {
         "load_env_files": False,
         "inject_shared_mcp": False,
         "inline_prompt": True,
-        "approval": "",
         "workspace_path": str(tmp_path),
         "process_registry_path": str(tmp_path / "registry.json"),
     }
     if provider == "claude_cli":
         runner, error = claude_cli.ClaudeCliRunner(config), claude_cli.ClaudeUsageLimitError
-        runner._help_text = "--setting-sources"
     else:
         runner, error = codex_cli.CodexCliRunner(config), codex_cli.CodexUsageLimitError
     with pytest.raises(error if limited else RuntimeError) as raised:

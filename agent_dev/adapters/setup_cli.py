@@ -153,6 +153,8 @@ def wizard(root):
         value["ports"][key] = int(ask(key + " 웹 포트", str(val)))
     print("환경변수 값은 화면에 표시하지 않습니다. 기존 이름 입력으로 변경, -이름으로 삭제합니다.")
     env = {row["key"]: row["value"] for row in value["environment"]}
+    # Classification (T-27) stays as it was; a value added here is a secret until marked in the web screen.
+    settings = {row["key"]: row["setting"] for row in value["environment"] if "setting" in row}
     while True:
         key = input("환경변수 이름 (끝내려면 Enter): ").strip()
         if not key:
@@ -162,7 +164,10 @@ def wizard(root):
         else:
             val = getpass.getpass("새 값 (Enter=기존 값 유지): ")
             env[key] = val or env.get(key, MASK)
-    value["environment"] = [{"key": key, "value": val} for key, val in env.items()]
+    value["environment"] = [
+        {"key": key, "value": val} | ({"setting": settings.get(key, False)} if value.get("environment_classified") else {})
+        for key, val in env.items()
+    ]
     value["create_directories"] = ask("없는 프로젝트 내부 폴더 생성 (y/N)", "N").lower() == "y"
     auth = ask("저장하며 CLI 로그인 상태 확인 (Y/n)", "Y").lower() != "n"
     return service.save(value, check_auth=auth)
@@ -212,8 +217,13 @@ def run(args):
             target_environment = {row["key"]: row["value"] for row in target["environment"]}
             for row in value.get("environment", []):
                 target_environment.setdefault(row["key"], "")
+            # The target keeps its own classification (T-27); copied names start as secrets.
+            target_settings = {row["key"]: row["setting"] for row in target["environment"] if "setting" in row}
+            value["environment_classified"] = target.get("environment_classified", False)
             value["environment"] = [
-                {"key": key, "value": val} for key, val in target_environment.items()
+                {"key": key, "value": val}
+                | ({"setting": target_settings.get(key, False)} if value["environment_classified"] else {})
+                for key, val in target_environment.items()
             ]
         result = service.save(value, check_auth=args.check_auth)
         if args.copy and value.get("environment"):

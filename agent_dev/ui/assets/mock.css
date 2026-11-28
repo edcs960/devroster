@@ -1,31 +1,51 @@
-/* Generated mock documents deliberately keep their original theme and controls. */
-.mock-canvas{font:14px/1.6 Inter,Pretendard,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;color:#1c2741;--border:#e3e8f2;--muted:#64748b;--accent:#4f46e5}
-.mock-canvas *{box-sizing:border-box}
+/* Generated mock documents deliberately keep their original theme and controls. Every colour,
+   radius and shadow is a --mock-* variable on the canvas: the defaults are the original look,
+   tone-* only sets the accent, and style-* (the project's design direction, T-23 2/2) owns every
+   value, the accent included. */
+.mock-canvas{
+  --mock-surface:#fff;--mock-card:#fff;--mock-text:#1c2741;--mock-muted:#64748b;--mock-border:#e3e8f2;
+  --mock-accent:#4f46e5;--mock-on-accent:#fff;--mock-link:var(--mock-accent);
+  --mock-secondary-bg:#fff;--mock-secondary-text:#334155;--mock-strong:#334155;--mock-metric:#1e293b;
+  --mock-input-bg:#fff;--mock-input-border:#ccd5e5;--mock-chip-bg:#f4f5fc;--mock-chip-text:#475569;
+  --mock-th-bg:#f7f9fc;--mock-list-text:#475569;--mock-focus:#a5b4fc;
+  --mock-select:#6366f1;--mock-select-bg:#eef0ff55;--mock-badge-bg:#4f46e5;--mock-badge-text:#fff;
+  --mock-note-bg:#fff;--mock-note-text:#175cd3;--mock-feedback-bg:#eef2ff;--mock-feedback-text:#4338ca;
+  --mock-radius-canvas:9px;--mock-radius-card:10px;--mock-radius-control:9px;--mock-radius-input:8px;
+  --mock-shadow:0 5px 20px #1f35551a;
+  font:14px/1.6 Inter,Pretendard,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;color:var(--mock-text);
+  background:var(--mock-surface);box-shadow:var(--mock-shadow);min-height:420px;border-radius:var(--mock-radius-canvas);max-width:100%;margin:auto;padding:28px;
+  /* Isolation: values set here instead of inherited from the page (Studio, handoff ZIP). They are
+     what the Studio page showed before, so unstyled mocks look the same there. */
+  letter-spacing:-0.01em;word-break:keep-all;overflow-wrap:anywhere;text-transform:none;-webkit-font-smoothing:antialiased
+}
+/* T-24 K16: the canvas sets its own box model too, so a page's global reset cannot change it. */
+.mock-canvas,.mock-canvas *{box-sizing:border-box}
 .mock-canvas button,.mock-canvas input,.mock-canvas textarea,.mock-canvas select{font:inherit}
-.mock-canvas button{cursor:pointer;border:1px solid transparent;border-radius:9px;padding:10px 15px;background:var(--accent);color:white;font-weight:650;transition:background .15s}
+.mock-canvas button{cursor:pointer;border:1px solid transparent;border-radius:var(--mock-radius-control);padding:10px 15px;background:var(--mock-accent);color:var(--mock-on-accent);font-weight:650;transition:background .15s}
 .mock-canvas button:hover{filter:brightness(.95)}
 .mock-canvas button:disabled{opacity:.45;cursor:default}
-.mock-canvas button.secondary{background:white;color:#334155;border-color:var(--border)}
-.mock-canvas input,.mock-canvas select,.mock-canvas textarea{border:1px solid #ccd5e5;border-radius:8px;padding:10px 12px;background:white;color:#1c2741;max-width:100%}
+.mock-canvas button.secondary{background:var(--mock-secondary-bg);color:var(--mock-secondary-text);border-color:var(--mock-border)}
+.mock-canvas input,.mock-canvas select,.mock-canvas textarea{border:1px solid var(--mock-input-border);border-radius:var(--mock-radius-input);padding:10px 12px;background:var(--mock-input-bg);color:var(--mock-text);max-width:100%}
 .mock-canvas input,.mock-canvas textarea{width:100%}
 .mock-canvas textarea{resize:vertical;line-height:1.7}
 .mock-canvas label{display:block;font-weight:600;margin:12px 0 7px}
-.mock-canvas label small{font-weight:400;color:var(--muted)}
-.mock-canvas button:focus-visible,.mock-canvas a:focus-visible,.mock-canvas input:focus-visible,.mock-canvas textarea:focus-visible,.mock-canvas select:focus-visible,.mock-canvas [tabindex]:focus-visible{outline:3px solid #a5b4fc;outline-offset:3px}
+.mock-canvas label small{font-weight:400;color:var(--mock-muted)}
+.mock-canvas button:focus-visible,.mock-canvas a:focus-visible,.mock-canvas input:focus-visible,.mock-canvas textarea:focus-visible,.mock-canvas select:focus-visible,.mock-canvas [tabindex]:focus-visible{outline:3px solid var(--mock-focus);outline-offset:3px}
 .mock-canvas h1,.mock-canvas h2,.mock-canvas h3,.mock-canvas p{margin-top:0}
 .mock-canvas h1{font-size:clamp(24px,3vw,32px);letter-spacing:-.9px;margin-bottom:8px}
 .mock-canvas h2{font-size:23px;letter-spacing:-.6px;margin-bottom:8px}
 .mock-canvas h3{font-size:16px}
-.mock-canvas p{color:var(--muted)}
-.mock-canvas a{color:var(--accent);text-decoration:none}
-.mock-canvas hr{border:0;border-top:1px solid var(--border);margin:23px 0}
+.mock-canvas p{color:var(--mock-muted)}
+/* The size and spacing the page's hint class gave it before (ui-components.css, studio.css). */
+.mock-canvas .mock-hint{font-size:12px;line-height:1.5;margin:6px 0 0}
+.mock-canvas a{color:var(--mock-link);text-decoration:none}
+.mock-canvas hr{border:0;border-top:1px solid var(--mock-border);margin:23px 0}
 .mock-canvas details{margin-top:18px}
-.mock-canvas summary{cursor:pointer;color:#334155;font-weight:650;padding:8px 0}
-.mock-canvas{background:white;box-shadow:0 5px 20px #1f35551a;min-height:420px;border-radius:9px;max-width:100%;margin:auto;padding:28px;--accent:#4f46e5}
+.mock-canvas summary{cursor:pointer;color:var(--mock-strong);font-weight:650;padding:8px 0}
 .mock-canvas.mobile{width:375px;padding:18px}
-.mock-canvas.tone-blue{--accent:#2563eb}
-.mock-canvas.tone-green{--accent:#059669}
-.mock-canvas.tone-neutral{--accent:#334155}
+.mock-canvas.tone-blue{--mock-accent:#2563eb}
+.mock-canvas.tone-green{--mock-accent:#059669}
+.mock-canvas.tone-neutral{--mock-accent:#334155}
 .mock-root{display:grid;gap:16px}
 .mock-root.layout-dashboard{grid-template-columns:repeat(2,minmax(0,1fr))}
 .mock-root.layout-split{grid-template-columns:1fr 1fr}
@@ -35,27 +55,93 @@
 .mock-element h2{font-size:23px;margin-bottom:4px}
 .mock-element h3{margin:0 0 10px}
 .mock-element p{margin:0 0 10px;white-space:pre-wrap;overflow-wrap:anywhere}
-.mock-element.kind-card,.mock-element.kind-metric{border:1px solid var(--border);border-radius:10px;padding:18px;background:#fff}
-.mock-element.kind-metric .metric-value{font-size:28px;color:#1e293b;font-weight:750}
+.mock-element.kind-card,.mock-element.kind-metric{border:1px solid var(--mock-border);border-radius:var(--mock-radius-card);padding:18px;background:var(--mock-card)}
+.mock-element.kind-metric .metric-value{font-size:28px;color:var(--mock-metric);font-weight:750}
 .mock-children{display:grid;gap:12px}
 .mock-element.kind-section{padding:10px 0}
 .mock-element.kind-input label,.mock-element.kind-select label,.mock-element.kind-checkbox label{margin-top:0}
 .mock-element input[type=checkbox]{width:auto}
 .mock-element button{width:auto}
-.mock-nav{display:flex;gap:8px;flex-wrap:wrap;border-bottom:1px solid var(--border);padding-bottom:12px}
-.mock-nav button{background:#f4f5fc;color:#475569;font-size:12px}
+.mock-nav{display:flex;gap:8px;flex-wrap:wrap;border-bottom:1px solid var(--mock-border);padding-bottom:12px}
+.mock-nav button{background:var(--mock-chip-bg);color:var(--mock-chip-text);font-size:12px}
 .mock-table-wrap{overflow:auto}
 .mock-element table{width:100%;border-collapse:collapse;font-size:12px;white-space:nowrap}
-.mock-element th{background:#f7f9fc;text-align:left;color:#64748b;font-weight:600}
-.mock-element td,.mock-element th{padding:12px;border-bottom:1px solid var(--border)}
-.mock-element ul{padding-left:20px;color:#475569}
+.mock-element th{background:var(--mock-th-bg);text-align:left;color:var(--mock-muted);font-weight:600}
+.mock-element td,.mock-element th{padding:12px;border-bottom:1px solid var(--mock-border);overflow-wrap:inherit}
+.mock-element ul{padding-left:20px;color:var(--mock-list-text)}
 .commenting .mock-element{cursor:crosshair;outline:1px dashed transparent;outline-offset:4px;border-radius:5px}
-.commenting .mock-element:hover{outline-color:#a5b4fc}
-.commenting .mock-element.selected{outline:2px solid #6366f1;background-color:#eef0ff55}
-.commenting .mock-element.has-comment:after{content:attr(data-comments);position:absolute;right:-7px;top:-9px;background:#4f46e5;border-radius:100%;color:white;min-width:22px;padding:1px 5px;text-align:center;font-size:11px;font-weight:bold}
+.commenting .mock-element:hover{outline-color:var(--mock-focus)}
+.commenting .mock-element.selected{outline:2px solid var(--mock-select);background-color:var(--mock-select-bg)}
+.commenting .mock-element.has-comment:after{content:attr(data-comments);position:absolute;right:-7px;top:-9px;background:var(--mock-badge-bg);border-radius:100%;color:var(--mock-badge-text);min-width:22px;padding:1px 5px;text-align:center;font-size:11px;font-weight:bold}
+.commenting .mock-element.has-note-only:after{background:var(--mock-note-bg);color:var(--mock-note-text);border:1px dashed var(--mock-note-text)}
 .mobile .mock-root{grid-template-columns:1fr}
 .export-preview .mock-canvas{margin-top:25px}
-.mock-feedback{grid-column:1/-1;background:#eef2ff;padding:10px;border-radius:7px;color:#4338ca;font-size:12px}
+.mock-feedback{grid-column:1/-1;background:var(--mock-feedback-bg);padding:10px;border-radius:7px;color:var(--mock-feedback-text);font-size:12px}
+
+/* Design directions (catalog ui-style skills). Opaque colours only; text pairs meet WCAG AA,
+   checked by tests/test_mock_styles.py. */
+.mock-canvas.style-clean-minimal-beige-light-mode{
+  --mock-surface:#f6f2ea;--mock-card:#fbf8f2;--mock-text:#2b2620;--mock-muted:#625a50;--mock-border:#e3dccf;
+  --mock-accent:#6f5329;--mock-on-accent:#ffffff;--mock-link:#6f5329;--mock-secondary-bg:#fbf8f2;--mock-secondary-text:#3d362e;
+  --mock-strong:#3d362e;--mock-metric:#2b2620;--mock-input-bg:#fffdf9;--mock-input-border:#cfc5b4;--mock-chip-bg:#ece5d8;
+  --mock-chip-text:#4a4238;--mock-th-bg:#efe9de;--mock-list-text:#4a4238;--mock-focus:#8a6a35;--mock-select:#6f5329;
+  --mock-select-bg:#ece2cf;--mock-badge-bg:#6f5329;--mock-badge-text:#ffffff;--mock-note-bg:#fbf8f2;--mock-note-text:#6f5329;
+  --mock-feedback-bg:#efe7d6;--mock-feedback-text:#4f3b1f;--mock-placeholder:#7a7166;
+  --mock-radius-canvas:6px;--mock-radius-card:6px;--mock-radius-control:6px;--mock-radius-input:6px;--mock-shadow:0 1px 3px #2b26201a
+}
+.mock-canvas.style-light-mode-paper-technical{
+  --mock-surface:#f4efe4;--mock-card:#faf6ee;--mock-text:#1f1d1a;--mock-muted:#5a544a;--mock-border:#d6cdbd;
+  --mock-accent:#9a3412;--mock-on-accent:#ffffff;--mock-link:#9a3412;--mock-secondary-bg:#faf6ee;--mock-secondary-text:#2f2c27;
+  --mock-strong:#2f2c27;--mock-metric:#1f1d1a;--mock-input-bg:#fffcf6;--mock-input-border:#c9bfae;--mock-chip-bg:#e9e1d2;
+  --mock-chip-text:#3a362f;--mock-th-bg:#ece5d7;--mock-list-text:#3a362f;--mock-focus:#9a3412;--mock-select:#9a3412;
+  --mock-select-bg:#f1dfd2;--mock-badge-bg:#9a3412;--mock-badge-text:#ffffff;--mock-note-bg:#faf6ee;--mock-note-text:#9a3412;
+  --mock-feedback-bg:#ece5d7;--mock-feedback-text:#5c2410;--mock-placeholder:#736c60;
+  --mock-radius-canvas:14px;--mock-radius-card:4px;--mock-radius-control:4px;--mock-radius-input:4px;
+  --mock-shadow:0 0 0 10px #262420,0 12px 30px #0000002e
+}
+.mock-canvas.style-orange-clean-paper-saas{
+  --mock-surface:#fbf7f0;--mock-card:#fffdf8;--mock-text:#2a211a;--mock-muted:#655a4f;--mock-border:#ece2d3;
+  --mock-accent:#c2410c;--mock-on-accent:#ffffff;--mock-link:#b13b0b;--mock-secondary-bg:#fffdf8;--mock-secondary-text:#3c3027;
+  --mock-strong:#3c3027;--mock-metric:#2a211a;--mock-input-bg:#fffdf8;--mock-input-border:#e2d5c2;--mock-chip-bg:#f6ece0;
+  --mock-chip-text:#4a3d32;--mock-th-bg:#f6efe5;--mock-list-text:#4a3d32;--mock-focus:#c2410c;--mock-select:#c2410c;
+  --mock-select-bg:#fbe4d6;--mock-badge-bg:#c2410c;--mock-badge-text:#ffffff;--mock-note-bg:#fffdf8;--mock-note-text:#b13b0b;
+  --mock-feedback-bg:#fdebdd;--mock-feedback-text:#7c2d12;--mock-placeholder:#7b7064;
+  --mock-radius-canvas:18px;--mock-radius-card:16px;--mock-radius-control:12px;--mock-radius-input:12px;--mock-shadow:0 10px 28px #c2410c1f
+}
+.mock-canvas.style-dark-glass-clean-layout{
+  color-scheme:dark;
+  --mock-surface:#0e1013;--mock-card:#171a1f;--mock-text:#e8eaed;--mock-muted:#a3a9b3;--mock-border:#2a2f37;
+  --mock-accent:#e5e7eb;--mock-on-accent:#111317;--mock-link:#e5e7eb;--mock-secondary-bg:#1b1f25;--mock-secondary-text:#e8eaed;
+  --mock-strong:#e8eaed;--mock-metric:#ffffff;--mock-input-bg:#13161a;--mock-input-border:#3a414c;--mock-chip-bg:#1f242b;
+  --mock-chip-text:#cfd4db;--mock-th-bg:#15181d;--mock-list-text:#cfd4db;--mock-focus:#9aa4b2;--mock-select:#9aa4b2;
+  --mock-select-bg:#242a33;--mock-badge-bg:#e5e7eb;--mock-badge-text:#111317;--mock-note-bg:#171a1f;--mock-note-text:#cfd4db;
+  --mock-feedback-bg:#1b1f25;--mock-feedback-text:#e8eaed;--mock-placeholder:#8a919c;
+  --mock-radius-canvas:16px;--mock-radius-card:14px;--mock-radius-control:999px;--mock-radius-input:10px;
+  --mock-shadow:0 0 0 1px #2a2f37,0 18px 40px #00000066
+}
+.mock-canvas.style-tech-green-dark-mode-modern{
+  color-scheme:dark;
+  --mock-surface:#0b0f0d;--mock-card:#121815;--mock-text:#e6efe9;--mock-muted:#9db1a5;--mock-border:#24302a;
+  --mock-accent:#34d399;--mock-on-accent:#052e1c;--mock-link:#34d399;--mock-secondary-bg:#16201b;--mock-secondary-text:#e6efe9;
+  --mock-strong:#e6efe9;--mock-metric:#ffffff;--mock-input-bg:#0f1512;--mock-input-border:#33433a;--mock-chip-bg:#16201b;
+  --mock-chip-text:#c7d8ce;--mock-th-bg:#101612;--mock-list-text:#c7d8ce;--mock-focus:#34d399;--mock-select:#34d399;
+  --mock-select-bg:#173026;--mock-badge-bg:#34d399;--mock-badge-text:#052e1c;--mock-note-bg:#121815;--mock-note-text:#34d399;
+  --mock-feedback-bg:#123024;--mock-feedback-text:#bff3dd;--mock-placeholder:#7f9488;
+  --mock-radius-canvas:12px;--mock-radius-card:8px;--mock-radius-control:6px;--mock-radius-input:6px;
+  --mock-shadow:0 0 0 1px #24302a,0 16px 36px #00000059
+}
+.mock-canvas.style-dark-blue-contrasting-clean{
+  color-scheme:dark;
+  --mock-surface:#081126;--mock-card:#0d1a36;--mock-text:#f5f7ff;--mock-muted:#a9b7d6;--mock-border:#1f2d50;
+  --mock-accent:#2f5be8;--mock-on-accent:#ffffff;--mock-link:#8fb0ff;--mock-secondary-bg:#0f1f42;--mock-secondary-text:#f5f7ff;
+  --mock-strong:#f5f7ff;--mock-metric:#ffffff;--mock-input-bg:#0b1630;--mock-input-border:#2b3c66;--mock-chip-bg:#13234a;
+  --mock-chip-text:#d6e0ff;--mock-th-bg:#0b1630;--mock-list-text:#d6e0ff;--mock-focus:#8fb0ff;--mock-select:#8fb0ff;
+  --mock-select-bg:#16295a;--mock-badge-bg:#2f5be8;--mock-badge-text:#ffffff;--mock-note-bg:#0d1a36;--mock-note-text:#8fb0ff;
+  --mock-feedback-bg:#13234a;--mock-feedback-text:#dbe5ff;--mock-placeholder:#8796b8;
+  --mock-radius-canvas:12px;--mock-radius-card:10px;--mock-radius-control:8px;--mock-radius-input:8px;
+  --mock-shadow:0 0 0 1px #1f2d50,0 18px 40px #00000066
+}
+.mock-canvas[class*="style-"] ::placeholder{color:var(--mock-placeholder)}
 @media(max-width:700px){
 .mock-canvas{padding:18px}
 .mock-root.layout-dashboard,.mock-root.layout-split{grid-template-columns:1fr}

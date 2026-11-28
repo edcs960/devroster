@@ -443,6 +443,10 @@ def test_atomic_fault_rolls_back_every_business_row(canonical_db, studio_root, m
 def test_studio_writer_lock_held_through_canonical_commit(canonical_db, studio_root, monkeypatch):
     import threading
 
+    from agent_dev.adapters import backup as backup_module
+
+    monkeypatch.setattr(backup_module, "BUSY_TIMEOUT_SECONDS", 0.05)  # the capture's own busy wait (was 10 s)
+
     prepared = selection(canonical_db, studio_root)
     original = studio_handoff._write_handoff
     outcomes = []

@@ -1,0 +1,589 @@
+"""One lifecycle for every AI CLI run (T-39, audit #7).
+
+``run_cli`` starts the CLI in its own session (POSIX) or Job (Windows), with or without a lease
+supervisor in front, and does not return before everything the run started is gone, however it
+ends: normal exit, failure, timeout, output overflow, Ctrl+C or a registry failure.
+
+- One deadline, taken before the start, covers registration, the stdin prompt, reading and the
+  wait for exit; cleanup steps have their own small bounds.
+- Output is bounded while it is read (kept stdout, stderr tail, live-log line buffers). A line
+  over the live-log limit is replaced by a fixed notice so no raw model reasoning reaches the log.
+- The group is ended on every path, also after a normal exit: SIGTERM -> grace -> pinned SIGKILL
+  while the CLI still runs, a pinned SIGKILL at once when it already exited (D13).
+"""
+
+from __future__ import annotations
+
+import codecs
+import contextlib
+import io
+import json
+import logging
+import os
+import selectors
+import signal
+import subprocess
+import threading
+import time
+from collections.abc import Callable
+from dataclasses import dataclass, field
+
+from agent_dev.adapters.bounded_process import wait_options
+from agent_dev.adapters.pipe_ownership import cleanup_pipe, spawn
+from agent_dev.adapters.process_group import exited_unreaped, signal_owned_group, terminate_tree
+from agent_dev.domain.errors import DomainError, ErrorCode
+
+logger = logging.getLogger(__name__)
+
+GRACE = 5.0  # the runners' previous communicate(timeout=5)
+DRAIN_AFTER_EXIT = 2.0
+STDOUT_LIMIT = 64 * 1024 * 1024
+STDERR_TAIL = 256 * 1024
+STDOUT_LINE_LIMIT = 1024 * 1024
+STDERR_LINE_LIMIT = 64 * 1024
+REGISTRY_WAIT = 5.0
+
+OVERFLOW = "AI 도구의 출력이 {size}MB를 넘어 실행을 멈췄습니다. 같은 단계를 다시 실행하거나 작업 범위를 줄여주세요."
+NOT_PROVEN = (
+    "AI 도구가 남긴 프로세스를 모두 정리했는지 확인하지 못해 이번 결과를 쓰지 않았습니다. "
+    "같은 단계를 다시 실행해주세요. 반복되면 진단(doctor) 결과와 함께 알려주세요."
+)
+LINE_SKIPPED = "(출력 한 줄이 {size}KB를 넘어 실시간 로그에 표시하지 않습니다)\n"
+LINE_CUT = "(출력 읽기가 중간에 끝나 마지막 줄을 실시간 로그에 표시하지 않습니다)\n"
+OUTPUT_CUT = (
+    "AI 도구의 출력을 끝까지 읽지 못해 이번 결과를 쓰지 않았습니다. "
+    "같은 단계를 다시 실행해주세요. 반복되면 진단(doctor) 결과와 함께 알려주세요."
+)
+
+
+@dataclass
+class CliRun:
+    returncode: int
+    stdout: str
+    stderr: str
+    stats: dict = field(default_factory=dict)
+
+
+def decode(data: bytes | bytearray) -> str:
+    """Bytes as the previous text pipes gave them: UTF-8 with replacement, universal newlines."""
+    text = codecs.getincrementaldecoder("utf-8")(errors="replace")
+    lines = io.IncrementalNewlineDecoder(text, translate=True)
+    return lines.decode(bytes(data), final=True)
+
+
+class _Stream:
+    """One output pipe: kept bytes (all, or a tail), live-log lines, read errors."""
+
+    def __init__(self, name, *, keep, tail, line_limit, on_line):
+        self.name, self.keep, self.tail, self.line_limit, self.on_line = name, keep, tail, line_limit, on_line
+        self.data = bytearray()
+        self.total = 0
+        self.overflow = False
+        self.errors: list[OSError] = []
+        self.done = threading.Event()
+        self.eof = False  # end of file was read (by the reader or by the pipe cleanup)
+        self.thread: threading.Thread | None = None
+        self.longest = 0
+        self.skipped_lines = 0
+        self._line = 0  # characters of the current line seen so far
+        self._pending = ""
+        self._skipping = False
+        self._decoder = (
+            io.IncrementalNewlineDecoder(codecs.getincrementaldecoder("utf-8")(errors="replace"), translate=True)
+            if on_line is not None
+            else None
+        )
+
+    def feed(self, chunk: bytes):
+        self.keep_bytes(chunk)
+        if self._decoder is not None:
+            self._lines(self._decoder.decode(chunk))
+
+    def keep_bytes(self, chunk: bytes):
+        """Counted and kept (all, or the tail), without the live log."""
+        self.total += len(chunk)
+        if self._decoder is None:  # line lengths for the stats, counted on the raw bytes
+            newline = chunk.rfind(b"\n")
+            if newline < 0:
+                self._line += len(chunk)
+            else:
+                first = chunk.find(b"\n")
+                self.longest = max(self.longest, self._line + first, max(map(len, chunk[:newline].split(b"\n"))))
+                self._line = len(chunk) - newline - 1
+            self.longest = max(self.longest, self._line)
+        if self.tail:
+            self.data.extend(chunk)
+            del self.data[: -self.tail]
+        elif not self.overflow:
+            room = self.keep - len(self.data)
+            self.data.extend(chunk[: max(room, 0)])
+            if len(chunk) > room:
+                self.overflow = True
+
+    def finish(self, complete=True):
+        """``complete``: end of file was read. A line cut by a stopped read never reaches the log
+        as raw text (a half JSON event would be shown unparsed: model reasoning)."""
+        if self._decoder is not None:
+            self._lines(self._decoder.decode(b"", final=True), final=True, complete=complete)
+
+    def _emit(self, line):
+        with contextlib.suppress(Exception):  # a live-log failure never breaks the run
+            assert self.on_line is not None
+            self.on_line(self.name, line)
+
+    def _lines(self, text, final=False, complete=True):
+        while text:
+            newline = text.find("\n")
+            piece = text if newline < 0 else text[: newline + 1]
+            text = "" if newline < 0 else text[newline + 1 :]
+            self._line += len(piece)
+            self.longest = max(self.longest, self._line)
+            if not self._skipping:
+                self._pending += piece
+                if len(self._pending) > self.line_limit:
+                    # The raw line never reaches the log, not even its start (model reasoning).
+                    self._pending, self._skipping = "", True
+                    self.skipped_lines += 1
+                    self._emit(LINE_SKIPPED.format(size=self.line_limit // 1024))
+            if newline >= 0:
+                if not self._skipping:
+                    self._emit(self._pending)
+                self._pending, self._skipping, self._line = "", False, 0
+        if final and self._pending and not self._skipping:
+            self._emit(self._pending if _whole(self._pending, complete) else LINE_CUT)
+            self._pending = ""
+
+
+def _whole(piece, complete):
+    """A last line without a newline is shown as is only when the read reached end of file and
+    it is not a cut structured event (a killed CLI stops mid JSON: raw reasoning, #2)."""
+    if not complete:
+        return False
+    if not piece.lstrip().startswith(("{", "[")):
+        return True
+    try:
+        json.loads(piece)
+    except ValueError:
+        return False
+    return True
+
+
+def _read(stream: _Stream, pipe, stop: threading.Event):
+    try:
+        fd = pipe.fileno()
+        if os.name != "nt":
+            os.set_blocking(fd, False)
+            with selectors.DefaultSelector() as selector:
+                selector.register(fd, selectors.EVENT_READ)
+                while not stop.is_set():
+                    if not selector.select(timeout=0.05):
+                        continue
+                    try:
+                        chunk = os.read(fd, 65536)
+                    except BlockingIOError:
+                        continue
+                    if not chunk:
+                        stream.eof = True
+                        break
+                    stream.feed(chunk)
+        else:
+            while not stop.is_set():
+                chunk = pipe.read1(65536)
+                if not chunk:
+                    stream.eof = True
+                    break
+                stream.feed(chunk)
+    except OSError as exc:
+        stream.errors.append(exc)
+    finally:
+        with contextlib.suppress(Exception):
+            stream.finish(complete=stream.eof)
+        stream.done.set()
+
+
+class _DeferredInterrupt:
+    """Ctrl+C never cuts a run's cleanup short (main thread only).
+
+    While any run is active, SIGINT is only noted. The original handler (the standard one that
+    raises KeyboardInterrupt, or the caller's own) runs at a safe point: in a watch loop, where
+    what it raises ends the run through the normal cleanup, or after the outermost run cleaned
+    up. Nested runs (a run started from a callback of another) share the note, so the inner run
+    reacts at once, and only the outermost one restores the handler.
+    """
+
+    _depth = 0
+    _saved = None
+    _noted = False
+    _frame = None
+
+    def __init__(self):
+        self.active = threading.current_thread() is threading.main_thread()
+
+    def __enter__(self):
+        if not self.active:
+            return self
+        cls = _DeferredInterrupt
+        if cls._depth == 0:
+            with contextlib.suppress(ValueError, OSError):
+                current = signal.getsignal(signal.SIGINT)
+                if callable(current):  # SIG_DFL/SIG_IGN keep their meaning
+                    cls._saved = current
+                    signal.signal(signal.SIGINT, cls._note)
+        cls._depth += 1
+        return self
+
+    @staticmethod
+    def _note(signum, frame):
+        _DeferredInterrupt._noted, _DeferredInterrupt._frame = True, frame
+
+    @property
+    def pending(self):
+        return self.active and _DeferredInterrupt._noted
+
+    @property
+    def outermost(self):
+        return self.active and _DeferredInterrupt._depth == 1
+
+    def deliver(self):
+        """At a safe point before the cleanup: run the original handler now."""
+        cls = _DeferredInterrupt
+        if self.pending and cls._saved is not None:
+            cls._noted = False
+            cls._saved(signal.SIGINT, cls._frame)
+
+    def __exit__(self, *exc):
+        if not self.active:
+            return False
+        cls = _DeferredInterrupt
+        cls._depth -= 1
+        if cls._depth > 0:
+            return False  # the outer run delivers it
+        saved, cls._saved = cls._saved, None
+        try:
+            if saved is not None:
+                # Restore first, then read the note: a Ctrl+C from here on reaches the original
+                # handler directly and can never stay noted for the next run.
+                with contextlib.suppress(ValueError, OSError):
+                    if signal.getsignal(signal.SIGINT) is cls._note:
+                        signal.signal(signal.SIGINT, saved)
+        finally:
+            # One statement without calls: never split by a handler, and always run, even when a
+            # second Ctrl+C reaches the restored handler and raises above.
+            noted, frame, cls._noted, cls._frame = cls._noted, cls._frame, False, None
+        if saved is not None and noted:
+            saved(signal.SIGINT, frame)  # what it raises follows the run's own outcome
+        return False
+
+
+def _write(pipe, data: bytes, stop: threading.Event):
+    """The prompt, without ever blocking past ``stop`` (a reader that never reads stdin)."""
+    try:
+        if os.name != "nt":
+            fd = pipe.fileno()
+            os.set_blocking(fd, False)
+            view = memoryview(data)
+            with selectors.DefaultSelector() as selector:
+                selector.register(fd, selectors.EVENT_WRITE)
+                while view and not stop.is_set():
+                    if not selector.select(timeout=0.05):
+                        continue
+                    try:
+                        written = os.write(fd, view[:65536])
+                    except BlockingIOError:
+                        continue
+                    view = view[written:]
+        else:
+            for start in range(0, len(data), 65536):
+                if stop.is_set():
+                    break
+                pipe.write(data[start : start + 65536])
+            pipe.flush()
+    except (BrokenPipeError, OSError):
+        pass  # the CLI closed its input: it reads what it needs or fails on its own
+
+
+def spawn_cli(command, *, env, cwd, stdin):
+    """Start the CLI in its own session (POSIX) or behind the Job gate (Windows)."""
+    if os.name != "nt":
+        wait_options()  # refuse before starting when the group cannot be pinned
+    return spawn(
+        command, cwd=cwd, env=env, stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        start_new_session=os.name != "nt", keep_stdin=stdin == subprocess.PIPE,
+    )  # fmt: skip
+
+
+def _exited(process):
+    return exited_unreaped(process) if os.name != "nt" else process.poll() is not None
+
+
+def stop_cli(process, job, *, grace=GRACE):
+    """End the CLI's group or Job (pipes and threads are run_cli's)."""
+    if os.name == "nt":
+        if job is not None:
+            job.close()
+        else:
+            terminate_tree(process)
+        return
+    if _exited(process):
+        signal_owned_group(process, signal.SIGKILL)  # nothing to wait for (D13)
+        return
+    signal_owned_group(process, signal.SIGTERM)
+    deadline = time.monotonic() + grace
+    while time.monotonic() < deadline and not _exited(process):
+        time.sleep(0.02)
+    signal_owned_group(process, signal.SIGKILL)
+
+
+def run_cli(
+    command,
+    *,
+    env,
+    cwd,
+    input_text,
+    timeout,
+    on_line: Callable[[str, str], object] | None = None,
+    on_start: Callable[[int, float], object] | None = None,
+    on_partial: Callable[[str], object] | None = None,
+    on_end: Callable[[int], object] | None = None,
+    limit=STDOUT_LIMIT,
+    grace=GRACE,
+) -> CliRun:
+    deadline = time.monotonic() + timeout
+    stdin = subprocess.DEVNULL if input_text is None else subprocess.PIPE
+    out = _Stream("stdout", keep=limit, tail=0, line_limit=STDOUT_LINE_LIMIT, on_line=on_line)
+    err = _Stream("stderr", keep=0, tail=STDERR_TAIL, line_limit=STDERR_LINE_LIMIT, on_line=on_line)
+    with _DeferredInterrupt() as interrupt:
+        process, job = spawn_cli(command, env=env, cwd=cwd, stdin=stdin)
+        return _watch(process, job, command, interrupt, out, err, input_text, timeout, deadline,
+                      on_start, on_partial, on_end, limit, grace)  # fmt: skip
+
+
+def _watch(process, job, command, interrupt, out, err, input_text, timeout, deadline,
+           on_start, on_partial, on_end, limit, grace) -> CliRun:  # fmt: skip
+    stop = threading.Event()
+    threads: list[threading.Thread] = []
+    remembered: BaseException | None = None
+    try:
+        if on_start is not None:
+            on_start(process.pid, deadline)
+        if input_text is not None:
+            data = input_text.replace("\n", os.linesep).encode("utf-8", errors="replace")
+            threads.append(threading.Thread(target=_write_and_close, args=(process.stdin, data, stop), daemon=True))
+        out.thread = threading.Thread(target=_read, args=(out, process.stdout, stop), daemon=True)
+        err.thread = threading.Thread(target=_read, args=(err, process.stderr, stop), daemon=True)
+        threads += [out.thread, err.thread]
+        for thread in threads:
+            thread.start()
+        while True:
+            interrupt.deliver()  # a noted Ctrl+C: its handler runs here, before the cleanup
+            if out.overflow:
+                raise DomainError(ErrorCode.INVALID_INPUT, OVERFLOW.format(size=limit // (1024 * 1024)))
+            # The deadline first: an exit seen only after it (a slow registration) is a timeout.
+            if time.monotonic() >= deadline:
+                raise subprocess.TimeoutExpired(command, timeout)
+            if _exited(process):
+                drain = time.monotonic() + min(DRAIN_AFTER_EXIT, max(deadline - time.monotonic(), 0))
+                while time.monotonic() < drain and not (out.done.is_set() and err.done.is_set()):
+                    time.sleep(0.01)
+                break
+            time.sleep(0.02)
+    except BaseException as exc:  # noqa: BLE001 -- cleaned up below, then raised again
+        remembered = exc
+    remembered, stdout_text, stderr_text = _finish(
+        process, job, threads, (out, err), stop, remembered, grace, limit, on_partial, on_end
+    )
+    if remembered is None and interrupt.pending and interrupt.outermost and on_partial is not None:
+        with contextlib.suppress(Exception):  # Ctrl+C during the cleanup of a complete run: keep its usage
+            on_partial(stdout_text)
+    if remembered is not None:
+        raise remembered
+    assert process.returncode is not None
+    stats = {"stdout_bytes": out.total, "longest_line": out.longest, "skipped_lines": out.skipped_lines}
+    return CliRun(process.returncode, stdout_text, stderr_text, stats)
+
+
+def _verdict(streams, proof_failed, limit) -> BaseException | None:
+    """The error of a run whose CLI exited on its own, or None: success needs every byte counted
+    up to end of file, no read error, no overflow and a proven cleanup."""
+    out, err = streams
+    # A last chunk may have overflowed, or a read failed, after the exit was seen (#5).
+    if out.overflow:
+        return DomainError(ErrorCode.INVALID_INPUT, OVERFLOW.format(size=out.keep // (1024 * 1024)))
+    if out.errors or err.errors:
+        return (out.errors or err.errors)[0]
+    if proof_failed:
+        return DomainError(ErrorCode.CAPABILITY_UNAVAILABLE, NOT_PROVEN)
+    if not all(stream.eof for stream in streams):
+        return DomainError(ErrorCode.CAPABILITY_UNAVAILABLE, OUTPUT_CUT)
+    return None
+
+
+def _finish(process, job, threads, streams, stop, remembered, grace, limit, on_partial, on_end):
+    """Cleanup in its fixed order, the final judgement, then usage and registry removal."""
+    out, err = streams
+    proof_failed = _cleanup(process, job, threads, streams, stop, remembered, grace)
+    if remembered is None:
+        remembered = _verdict(streams, proof_failed, limit)
+    stdout_text, stderr_text = decode(out.data), decode(err.data)
+    try:
+        if remembered is not None:
+            if isinstance(remembered, subprocess.TimeoutExpired):
+                remembered.output = stdout_text
+                remembered.stderr = stderr_text  # pyright: ignore[reportAttributeAccessIssue]
+            if on_partial is not None:
+                try:
+                    on_partial(stdout_text)
+                except Exception:
+                    logger.warning("Usage of an interrupted AI run could not be kept", exc_info=True)
+    finally:  # also when on_partial is interrupted (a nested run's Ctrl+C)
+        if on_end is not None:
+            try:
+                on_end(process.pid)
+            except Exception:
+                logger.warning("The AI run could not be removed from the process registry", exc_info=True)
+    return remembered, stdout_text, stderr_text
+
+
+def _write_and_close(pipe, data, stop):
+    try:
+        _write(pipe, data, stop)
+    finally:
+        with contextlib.suppress(OSError):
+            pipe.close()
+
+
+def _cleanup(process, job, threads, streams, stop, remembered, grace) -> bool:
+    """Fixed order; True when we could not prove that nothing is left (D6)."""
+    proof_failed = False
+    try:
+        stop_cli(process, job, grace=grace)  # readers keep collecting during the grace
+    except Exception:
+        logger.warning("Could not end the AI CLI process group", exc_info=True)
+        proof_failed = True
+
+    def finished(stream):  # a reader that never started (an on_start failure) has nothing left
+        return stream.done.is_set() or stream.thread is None or stream.thread.ident is None
+
+    end = time.monotonic() + 0.5
+    while time.monotonic() < end and not all(finished(s) for s in streams):
+        time.sleep(0.01)
+    stop.set()
+    for thread in threads:
+        if thread.ident is not None:
+            thread.join(timeout=1)
+    if any(thread.is_alive() for thread in threads):
+        proof_failed = True
+    pipes = (process.stdout, process.stderr)
+    if os.name != "nt":
+        for stream, pipe in zip(streams, pipes, strict=True):
+            if pipe is None or not finished(stream):
+                continue
+            try:
+                # The exited CLI's last bytes and a writer that left the group but holds our pipe:
+                # every byte read here is counted, and end of file proves the stream complete.
+                cleanup_pipe(pipe.fileno(), sink=stream.keep_bytes)
+                stream.eof = True
+            except DomainError:
+                if remembered is None:
+                    proof_failed = True
+                else:
+                    logger.warning("Process cleanup could not be proven; preserving the original error.")
+    try:
+        process.wait(timeout=grace)
+    except subprocess.TimeoutExpired:
+        proof_failed = True
+    for stream, pipe in zip(streams, pipes, strict=True):
+        if pipe is not None and finished(stream):
+            with contextlib.suppress(OSError):
+                pipe.close()
+    writer_running = any(t.is_alive() and t not in (s.thread for s in streams) for t in threads)
+    if process.stdin is not None and not writer_running:
+        with contextlib.suppress(OSError):
+            process.stdin.close()  # never handed to a writer, or the writer is done
+    return proof_failed
+
+MISSING = (
+    "{name} 실행 파일을 찾지 못했습니다. 설치한 뒤 PATH에 절대 경로로 등록하거나 "
+    "프로젝트 설정에 절대 경로를 적어주세요."
+)
+REGISTRY_FAILED = (
+    "실행 중인 AI 도구를 기록하지 못해 실행을 멈췄습니다. 관리 폴더의 쓰기 권한과 "
+    "디스크 공간을 확인한 뒤 다시 실행해주세요."
+)
+
+
+def _missing(name) -> DomainError:
+    return DomainError(ErrorCode.CAPABILITY_UNAVAILABLE, MISSING.format(name=name))
+
+
+def pin_executable(command, env):
+    """The CLI as an absolute path (D14): an absolute setting, or a bare name found only through
+    absolute PATH entries. Never a relative path, an empty/relative PATH entry or the current
+    folder: the work folder (where a supervisor runs) is writable by the AI. Windows tries the
+    PATHEXT suffixes like windows_launch.find_executable."""
+    from pathlib import Path, PureWindowsPath
+
+    first = str(command[0])
+    nt = os.name == "nt"
+    if nt:
+        suffixes = [s.lower() for s in (os.environ.get("PATHEXT") or ".COM;.EXE;.BAT;.CMD").split(";") if s]
+        names = [first] if Path(first).suffix.lower() in suffixes else [first + s for s in suffixes]
+        absolute = PureWindowsPath(first).is_absolute()  # needs a drive or UNC share
+    else:
+        names, absolute = [first], Path(first).is_absolute()
+    if absolute:
+        candidates = [Path(name) for name in names]
+    elif "/" in first or "\\" in first or (nt and PureWindowsPath(first).drive):  # C:cli is relative
+        raise _missing(first)
+    else:
+        source = (env if env is not None else os.environ) if not nt else os.environ
+        folders = [d for d in source.get("PATH", "").split(os.pathsep) if d and Path(d).is_absolute()]
+        candidates = [Path(folder) / name for folder in folders for name in names]
+    for candidate in candidates:
+        if candidate.is_file() and (nt or os.access(candidate, os.X_OK)):
+            return [str(candidate), *command[1:]]
+    raise _missing(Path(first).name or first)
+
+
+def launch(runner, command, *, kind, task_id, phase, input_text, on_line=None, env=None):
+    """A runner's CLI call: pinned executable, lease supervisor, process registry, one lifecycle."""
+    import sys
+
+    from agent_dev.core.cli_home import isolated_environment
+    from agent_dev.storage.process_registry import ProcessRegistry
+
+    env = isolated_environment(runner.process_env) if env is None else env
+    command = pin_executable(command, env)
+    grant = getattr(runner, "lease_config", None)
+    if grant:
+        from agent_dev.adapters import process_guard
+
+        command = [sys.executable, process_guard.__file__, "--parent", str(os.getpid()),
+                   "--db", grant["db"], "--resource", grant["resource"],
+                   "--holder", grant["holder"], "--token", str(grant["token"]), "--", *command]  # fmt: skip
+    path = getattr(runner, "process_registry_path", None)
+    held: dict = {}
+
+    def on_start(pid, deadline):
+        runner.call_started = True
+        try:
+            wait = max(0.0, min(REGISTRY_WAIT, deadline - time.monotonic()))
+            registry = ProcessRegistry(path, lock_timeout=wait) if path else ProcessRegistry(lock_timeout=wait)
+            registry.register(task_id=task_id, phase=phase, pid=pid, command=command, kind=kind)
+        except (OSError, ValueError) as exc:  # TimeoutError is an OSError
+            raise DomainError(ErrorCode.POLICY_VIOLATION, REGISTRY_FAILED) from exc
+        registry.lock_timeout = REGISTRY_WAIT
+        held["registry"] = registry
+
+    def on_end(pid):
+        if "registry" in held:
+            held["registry"].unregister(pid)
+
+    run = run_cli(
+        command, env=env, cwd=runner.workspace_path, input_text=input_text,
+        timeout=runner.timeout_seconds, on_line=on_line, on_start=on_start,
+        on_partial=runner._keep_usage, on_end=on_end,
+    )  # fmt: skip
+    # Numbers only (D20): the size of real outputs, to check the limits against.
+    logger.info("AI CLI output %s: %s", kind, run.stats)
+    return run

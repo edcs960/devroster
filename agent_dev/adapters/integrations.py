@@ -152,7 +152,14 @@ class Integrations:
 
     def configure(self, config, expected_version=0, *, _persist=True):
         row = self.connection_row(config, self.project)
-        return self.store.save(row, expected_version) if _persist else row
+        from agent_dev.adapters.environment import refuse_settings_as_credentials, setup_lock
+
+        if not _persist:
+            refuse_settings_as_credentials(self.store.config, [row["credential_ref"], *row["environment_keys"]])
+            return row
+        with setup_lock(self.store.config):  # checked and saved while no classification is saved
+            refuse_settings_as_credentials(self.store.config, [row["credential_ref"], *row["environment_keys"]])
+            return self.store.save(row, expected_version)
 
     @staticmethod
     def connection_row(config, project):
@@ -268,7 +275,7 @@ class Integrations:
         """None when usable; otherwise why a shared binding is blocked right now."""
         if not row.get("shared"):
             return None
-        from agent_dev.adapters.shared_integrations import binding_state
+        from agent_dev.adapters.shared_binding_state import binding_state
 
         return binding_state(row["shared"])
 
@@ -293,7 +300,7 @@ class Integrations:
                 reference, locations.workspace_id, row["endpoint"]
             )
             return next(iter(values.values()))
-        values = read_environment(self.store.config)
+        values = read_environment(self.store.config, keys=[row["credential_ref"]] if row["credential_ref"] else [])
         return (
             values.get(row["credential_ref"], os.environ.get(row["credential_ref"], ""))
             if row["credential_ref"]
@@ -350,7 +357,6 @@ class Integrations:
         }
 
     def approve_launch(self, key, digest_value, actor="local-user"):
-        from agent_dev.adapters import workspace_trust
 
         launch = self.launch(key)
         if not launch["found"]:
@@ -360,24 +366,31 @@ class Integrations:
                 "확인한 뒤에 실행 명령이 바뀌었습니다. 다시 열어 확인해주세요.",
                 ErrorCode.STALE_VERSION,
             )
-        workspace_trust.approve_command(self.store.config, launch["id"], launch["digest"], actor)
+        from agent_dev.adapters import trust_approvals
+
+        trust_approvals.approve_command(self.store.config, launch["id"], launch["digest"], actor)
         return self.launch(key)
 
-    def _client(self, row, timeout=30):
-        if row.get("transport") == "stdio":
+    def _require_trust(self, row):
+        """A project's own connection came with its settings: a stdio command to run, or an address
+        that receives this computer's credential. Either needs the settings trusted (T-58)."""
+        if not row.get("shared"):
             from agent_dev.adapters import workspace_trust
 
-            if not row.get("shared"):
-                # A project stdio server is a command from the project's own settings.
-                workspace_trust.require(self.store.config, "MCP 서버 실행")
-            if not self.launch(row)["approved"]:
-                raise DomainError(
-                    ErrorCode.APPROVAL_REQUIRED,
-                    "이 MCP 서버가 실제로 실행할 명령을 아직 확인하지 않았습니다. 외부 도구 연결 "
-                    "화면의 '실행 확인'(또는 `devroster integration launch <연결 ID>`)에서 실행 파일 경로와 "
-                    "인수를 확인해주세요.",
-                )
-        values = read_environment(self.store.config)
+            workspace_trust.require(
+                self.store.config, "MCP 서버 실행" if row.get("transport") == "stdio" else "MCP 연결 사용"
+            )
+
+    def _client(self, row, timeout=30):
+        self._require_trust(row)
+        if row.get("transport") == "stdio" and not self.launch(row)["approved"]:
+            raise DomainError(
+                ErrorCode.APPROVAL_REQUIRED,
+                "이 MCP 서버가 실제로 실행할 명령을 아직 확인하지 않았습니다. 외부 도구 연결 "
+                "화면의 '실행 확인'(또는 `devroster integration launch <연결 ID>`)에서 실행 파일 경로와 "
+                "인수를 확인해주세요.",
+            )
+        values = read_environment(self.store.config, keys=row["environment_keys"])
         config = dict(
             row,
             _environment={
@@ -388,6 +401,13 @@ class Integrations:
 
     def check(self, key, *, operation="", arguments=None, scope=""):
         row, base = self.show(key), provider(self.show(key)["provider"])
+        masks = ()
+        if operation or row["transport"] == "api":
+            from agent_dev.adapters.secrets import require_readable
+
+            # D-20: a real read (an operation, or the API check that reads a file) returns or
+            # stores content; refuse before anything is requested or the connection state changes.
+            masks = require_readable(self.store.config)
         if not row["enabled"]:
             state, message = "disabled", "연결이 비활성화되어 있습니다."
         elif self.shared_state(row):
@@ -430,7 +450,7 @@ class Integrations:
                         "선택한 Figma 파일 읽기 성공",
                     )
                     self.store.save(row, row["version"])
-                    return dict(self.show(key), sample=redact(result, (self._credentials(row),)))
+                    return dict(self.show(key), sample=redact(result, (*masks, self._credentials(row))))
                 with self._client(row) as client:
                     tools = client.tools()
                     row['protocol_version'] = getattr(client, 'protocol_version', '')
@@ -468,6 +488,10 @@ class Integrations:
                     return self.store.save(row, row["version"])
                 return self.show(key)
             except (DomainError, OSError, ValueError) as exc:
+                from agent_dev.adapters.secrets import SecretsUnreadable
+
+                if isinstance(exc, SecretsUnreadable):
+                    raise  # about this computer's stored values, not this connection: keep its state
                 row = self.show(key)
                 state = (
                     "auth_required"
@@ -538,8 +562,14 @@ class Integrations:
 
     def call(
         self, connection_id, operation, arguments, *, scope="", _checking=False, expected_grant=None,
-        timeout_seconds=30
+        timeout_seconds=30, extract=None, limit=None
     ):
+        """Read through an approved operation. Internal only (never from HTTP/CLI input):
+        ``extract(content) -> (content, found)`` runs before anything is redacted, cached or
+        logged, so download URLs and image blocks never reach storage (T-28); ``found`` is returned
+        as ``bundle["extracted"]``. ``limit`` widens the delivered size, up to 300,000 bytes."""
+        if limit is not None and (type(limit) is not int or not 1 <= limit <= 300_000):
+            invalid("자료 크기 한도를 확인해주세요.")
         if type(timeout_seconds) is not int or not 1 <= timeout_seconds <= 30:
             invalid("도구 실행 제한은 1~30초입니다.")
         row = self.show(connection_id)
@@ -547,7 +577,7 @@ class Integrations:
         if not row["enabled"] or not _checking and row["state"] != "ready":
             invalid("실제 읽기 검사를 완료한 연결이 필요합니다.", ErrorCode.CAPABILITY_UNAVAILABLE)
         if expected_grant is not None:
-            from agent_dev.adapters.snapshot_tools import binding_digest
+            from agent_dev.domain.integration_binding import binding_digest
 
             if binding_digest(row) != expected_grant.get("binding_digest") or row[
                 "schema_digest"
@@ -567,6 +597,11 @@ class Integrations:
         ):
             invalid("도구의 고정 입력값을 변경할 수 없습니다.", ErrorCode.POLICY_VIOLATION)
         args = self._bound(row, dict(arguments, **operation_fixed), scope)
+        from agent_dev.adapters.secrets import require_readable
+
+        # D-20: refuse before anything is requested from the server; the content is stored and
+        # later handed to AI roles, masked with exactly this list.
+        masks = require_readable(self.store.config)
         if row["transport"] == "api":
             content = self._figma(row, scope, operation, args, timeout_seconds)
         else:
@@ -590,12 +625,11 @@ class Integrations:
                     )
                 validate_arguments(schema, args)
                 content = client.call(spec["tool"], args)
+        found = []
+        if extract is not None:
+            content, found = extract(content)
         secret = self._credentials(row)
-        from agent_dev.adapters.secrets import registered_secrets
-
-        content = redact(
-            content, (*registered_secrets(self.store.config), *((secret,) if secret else ()))
-        )
+        content = redact(content, (*masks, *((secret,) if secret else ())))
         bundle = {
             "provider": row["provider"],
             "connection_id": connection_id,
@@ -624,7 +658,7 @@ class Integrations:
         from agent_dev.adapters.project_setup import ProjectSetup
         _project, _version, profile = ProjectSetup(self.root).current_profile()
         token_mode = (profile or {}).get("context_policy", {}).get("token_mode", row["token_mode"])
-        limit = (
+        limit = limit or (
             20_000
             if token_mode == "off"
             else 12_000
@@ -640,9 +674,12 @@ class Integrations:
         )
         if bundle["truncated"]:
             bundle["content"] = encoded.encode()[:limit].decode(errors="ignore")
+        if extract is not None:
+            bundle["extracted"] = found
         return bundle
 
     def _figma(self, row, file_key, operation="get_file", arguments=None, timeout=30):
+        self._require_trust(row)
         from agent_dev.adapters.mcp_client import request_remote
 
         if not re.fullmatch(r"[A-Za-z0-9]{1,120}", file_key) or file_key not in row["scopes"]:

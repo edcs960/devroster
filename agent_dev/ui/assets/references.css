@@ -36,3 +36,15 @@ body.app-shell.page-references #reference-detail-view pre{max-height:440px;overf
 body.app-shell.page-references .reference-import{margin:20px 0}.app-shell.page-references .reference-import>summary{padding:12px 0;color:var(--ui-accent)}
 @media(max-width:900px){body.app-shell.page-references .reference-workbench{grid-template-columns:1fr}}
 @media(min-width:1000px){body.app-shell.page-references .reference-workbench>section{min-height:620px}}
+
+/* Approved designs (T-28 1/3). */
+body.app-shell.page-references #approve-screens{border:1px solid var(--ui-border);border-radius:var(--r-md);padding:var(--sp-3);margin:var(--sp-2) 0;min-width:0}
+body.app-shell.page-references .approve-screen-list{display:flex;flex-direction:column;gap:var(--sp-1);max-height:220px;overflow:auto}
+body.app-shell.page-references .approve-screen-list label{display:flex;align-items:center;gap:var(--sp-2);margin:0;font-weight:var(--fw-regular)}
+body.app-shell.page-references #approve-error:empty{display:none}
+body.app-shell.page-references .approved-section{margin-top:var(--sp-5)}
+body.app-shell.page-references .approved-list{display:grid;grid-template-columns:repeat(auto-fill,minmax(280px,1fr));gap:var(--sp-4)}
+body.app-shell.page-references .approved-item{display:flex;flex-direction:column;gap:var(--sp-2);min-width:0}
+body.app-shell.page-references .approved-item img{display:block;max-width:100%;max-height:240px;object-fit:contain;border:1px solid var(--ui-border);border-radius:var(--r-sm);background:var(--c-sunken)}
+body.app-shell.page-references .approved-item p{overflow-wrap:anywhere}
+body.app-shell.page-references .approved-item .actions{margin-top:auto}

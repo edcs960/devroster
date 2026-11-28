@@ -9,6 +9,26 @@ from agent_dev.domain.content import digest
 from agent_dev.domain.errors import DomainError, ErrorCode
 
 
+def live_commands(connection, now, exclude="") -> int:
+    """How many queued/running command rows still belong to a live process (read only).
+
+    A row counts while its ``command:<key>`` lease or its web ``agent-web:<key>`` lease lives, or,
+    for a web request still queued, during its first minute before that lease exists (the
+    agent_console rule). A row whose lease ended belongs to a process that stopped: it never
+    blocks a backup or an upgrade, and running the task again settles it. Works on a plain
+    connection (positional row access), as backup and upgrade checks use.
+    """
+    row = connection.execute(
+        "SELECT COUNT(*) FROM commands c "
+        "LEFT JOIN leases ck ON ck.resource='command:'||c.key "
+        "LEFT JOIN leases wl ON wl.resource='agent-web:'||c.key "
+        "WHERE c.state IN('queued','running') AND c.key<>? AND (ck.expires_at>? OR wl.expires_at>? "
+        "OR (c.state='queued' AND c.created_at+60>? AND wl.resource IS NULL))",
+        (exclude, now, now, now),
+    ).fetchone()
+    return int(row[0])
+
+
 class ExecutionSafety:
     def __init__(self, repository: WorkflowRepository):
         self.repository = repository
@@ -52,8 +72,9 @@ class ExecutionSafety:
             )
 
     @contextmanager
-    def lease(self, resource: str, ttl: float = 300, heartbeat_seconds: float = 30):
-        grant = self.acquire(resource, identifier(), ttl)
+    def lease(self, resource: str, ttl: float = 300, heartbeat_seconds: float = 30, holder=None):
+        # ``holder`` names the owner in the lease row (a drift check's id, T-54); random otherwise.
+        grant = self.acquire(resource, holder or identifier(), ttl)
         stop = threading.Event()
         errors = []
 

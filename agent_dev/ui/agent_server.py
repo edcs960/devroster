@@ -18,12 +18,14 @@ class AgentWeb(LocalWeb):
 
     def get(self, action, query):
         if action == "bootstrap":
+            tasks = TaskQueries(self.root).tasks(100)
             return {
                 "catalog": catalog(),
                 "workspace": str(self.console.workspace),
-                "tasks": TaskQueries(self.root).tasks(100),
+                "tasks": tasks,
                 "jobs": self.console.history(),
-                "context": self.console.context(),
+                # One preparation-mode read per request (T-24 K3): the list already has it.
+                "context": self.console.context(preparation_mode=tasks["preparation_mode"]),
             }
         if action == "history":
             return {"jobs": self.console.history(query.get("limit", 50))}

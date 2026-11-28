@@ -11,6 +11,7 @@ from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 from agent_dev.domain.errors import DomainError, ErrorCode
+from agent_dev.domain.studio import StudioError
 from agent_dev.ui.local_server import LocalHTTPServer
 from agent_dev.ui.page_navigation import local_page_navigation
 from agent_dev.ui.responses import send
@@ -20,6 +21,9 @@ from agent_dev.ui.shared_assets import NAVIGATION_ASSETS, shared_asset_name
 class LocalWeb:
     prefix = ""
     page = ""
+    # Pages built on Studio-side services answer StudioError with its own status (404/409).
+    # Off by default: other pages keep answering such errors as input errors (400).
+    keep_studio_status = False
 
     def __init__(self, root):
         self.root = root
@@ -102,8 +106,8 @@ class LocalWeb:
                     )
                 else:
                     result = self.get(parsed.path.rsplit("/", 1)[-1], query)
-                    if isinstance(result, tuple):  # (bytes, media type) e.g. owned screenshots
-                        send(handler, result[0], result[1])
+                    if isinstance(result, tuple):  # (bytes, media type[, download name])
+                        send(handler, result[0], result[1], filename=result[2] if len(result) > 2 else None)
                         return
                     if parsed.path.endswith("/bootstrap"):
                         result = dict(result, token=self.token)
@@ -136,6 +140,11 @@ class LocalWeb:
                 {"error": str(exc)},
                 status=409 if exc.code == ErrorCode.STALE_VERSION else 400,
             )
+        except StudioError as exc:
+            if not self.keep_studio_status:
+                send(handler, {"error": "입력 형식을 확인해주세요."}, status=400)
+                return
+            send(handler, {"error": str(exc)}, status=exc.status if exc.status in {403, 404, 409, 413} else 400)
         except (ValueError, TypeError, KeyError, AttributeError, RecursionError):
             send(handler, {"error": "입력 형식을 확인해주세요."}, status=400)
         except sqlite3.Error:

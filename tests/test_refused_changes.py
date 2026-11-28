@@ -1,7 +1,9 @@
 """Running a task again puts back what an earlier attempt changed outside its role's scope."""
 
 import json
+import stat
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -241,3 +243,65 @@ def test_a_case_only_rename_is_put_back_without_losing_the_file(tmp_path):
     names = sorted(p.name for p in root.iterdir() if p.name.lower() == "config.txt")
     assert names == ["Config.txt"]
     assert (root / "Config.txt").read_text(encoding="utf-8") == "original"
+
+
+def _repo_with(tmp_path, files, *config):
+    root = tmp_path / "repo"
+    (root / "src").mkdir(parents=True)
+    git(root, "init", "-q")
+    for key, value in config:
+        git(root, "config", key, value)
+    for name, data in files.items():
+        (root / name).write_bytes(data)
+    git(root, "add", "-A")
+    git(root, "-c", "user.name=T", "-c", "user.email=t@example.test", "commit", "-qm", "base")
+    return root, {"frontend": {"worktree": str(root), "allowed_paths": ["src"]}}
+
+
+def test_put_back_keeps_the_original_line_endings_under_autocrlf(tmp_path):
+    """With core.autocrlf=true, git restore would write CRLF where the file had LF (Windows default)."""
+    root, bindings = _repo_with(tmp_path, {"notes.txt": b"one\ntwo\n"}, ("core.autocrlf", "true"))
+    (root / "notes.txt").write_bytes(b"one\ntwo\n")  # what the earlier role left on disk
+    save_baseline(bindings, "attempt-1", capture(bindings))
+    (root / "notes.txt").write_bytes(b"changed\r\n")
+    restore_paths(bindings, load_baseline(bindings, "attempt-1"), {"frontend": ["notes.txt"]}, tmp_path / "copies")
+    assert (root / "notes.txt").read_bytes() == b"one\ntwo\n"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX permission bits")
+def test_put_back_keeps_the_original_permission_bits(tmp_path):
+    root, bindings = _repo_with(tmp_path, {"secret.cfg": b"key=1\n"})
+    (root / "secret.cfg").chmod(0o600)
+    save_baseline(bindings, "attempt-1", capture(bindings))
+    (root / "secret.cfg").write_bytes(b"key=2\n")
+    (root / "secret.cfg").chmod(0o644)
+    restore_paths(bindings, load_baseline(bindings, "attempt-1"), {"frontend": ["secret.cfg"]}, tmp_path / "copies")
+    assert (root / "secret.cfg").read_bytes() == b"key=1\n"
+    assert stat.S_IMODE((root / "secret.cfg").stat().st_mode) == 0o600
+
+
+def test_a_baseline_saved_by_an_earlier_version_is_still_put_back(tmp_path):
+    root, bindings = _repo_with(tmp_path, {"LICENSE": b"license\n"})
+    save_baseline(bindings, "attempt-1", capture(bindings))
+    path = tmp_path / ".attempts" / "attempt-1.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data.pop("format"), data.pop("modes")  # what 0.5.0 wrote
+    path.write_text(json.dumps(data), encoding="utf-8")
+    (root / "LICENSE").write_bytes(b"changed\n")
+    restore_paths(bindings, load_baseline(bindings, "attempt-1"), {"frontend": ["LICENSE"]}, tmp_path / "copies")
+    assert (root / "LICENSE").read_bytes() == b"license\n"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="symbolic links need extra rights on Windows")
+def test_put_back_never_writes_through_a_folder_replaced_by_a_link(tmp_path):
+    root, bindings = _repo_with(tmp_path, {"src/app.js": b"app\n"})
+    save_baseline(bindings, "attempt-1", capture(bindings))
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    import shutil
+
+    shutil.rmtree(root / "src")
+    (root / "src").symlink_to(outside, target_is_directory=True)
+    with pytest.raises(OSError):
+        restore_paths(bindings, load_baseline(bindings, "attempt-1"), {"frontend": ["src/app.js"]}, tmp_path / "copies")
+    assert not (outside / "app.js").exists()

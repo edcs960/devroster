@@ -12,7 +12,7 @@ from agent_dev.ui.local_web import LocalWeb
 
 class ChangesWeb(LocalWeb):
     prefix = page = "changes"
-    get_routes: ClassVar = {"/api/changes/bootstrap", "/api/changes/query", "/api/changes/detail"}
+    get_routes: ClassVar = {"/api/changes/bootstrap", "/api/changes/query", "/api/changes/detail", "/api/changes/wording-draft"}
     post_routes: ClassVar = {
         "/api/changes/preview",
         "/api/changes/propose",
@@ -63,7 +63,9 @@ class ChangesWeb(LocalWeb):
             change_id = query.get("change_id", "")
             if not change_id:
                 raise DomainError(ErrorCode.INVALID_INPUT, "change_id가 필요합니다.")
-            return rc.detail(self._db(), change_id, query.get("project_id"))
+            return rc.detail(self._db(), change_id, query.get("project_id"), self._root)
+        if action == "wording-draft":
+            return rc.wording_draft(self._db(), self._root, query)
         raise DomainError(ErrorCode.INVALID_INPUT, "조회 기능을 찾을 수 없습니다.")
 
     def post(self, action, payload):

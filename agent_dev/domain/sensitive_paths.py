@@ -1,0 +1,50 @@
+"""The one list of secret file and folder names every boundary uses (T-30, audit #1).
+
+The source explorer, the Claude settings deny rules, the Gemini policy and ignore file, and the
+check after a code role all read these constants, so one name added here reaches all of them.
+Pure data and functions: no file or environment access.
+"""
+
+from __future__ import annotations
+
+from pathlib import PurePosixPath, PureWindowsPath
+
+# Whole file names (case does not matter).
+SECRET_NAMES = frozenset(
+    {
+        "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", "credentials.json", "service-account.json",
+        ".netrc", "_netrc", ".npmrc", ".pypirc", ".git-credentials", ".pgpass", ".dockercfg",
+    }
+)
+# Name beginnings: ".env", ".env.local", ".envrc", ".env.example" (kept as wide as before).
+SECRET_PREFIXES = (".env",)
+# Name endings: private keys and key stores.
+SECRET_SUFFIXES = (".pem", ".key", ".p12", ".pfx")
+# Folder names at any depth.
+SECRET_DIRS = frozenset({".ssh", "credentials", "secrets", ".aws", ".gnupg"})
+# Paths under the user's home folder holding logins (folders unless marked as a file name).
+HOME_SECRET_PATHS = (
+    ".ssh", ".aws", ".gnupg", ".kube", ".docker", ".azure", ".config/gcloud", ".config/gh",
+    ".password-store", ".netrc", ".npmrc", ".pypirc", ".git-credentials", "Library/Keychains",
+    # Personal CLI homes: DevRoster runs the CLIs with its own homes, so it never needs these.
+    ".claude", ".codex", ".gemini",
+)
+HOME_SECRET_FILES = frozenset({".netrc", ".npmrc", ".pypirc", ".git-credentials"})
+
+
+def secret_file_name(name: str) -> bool:
+    """A file name (one path part) that holds a secret."""
+    lowered = str(name).lower()
+    return lowered in SECRET_NAMES or lowered.startswith(SECRET_PREFIXES) or lowered.endswith(SECRET_SUFFIXES)
+
+
+def secret_name(name: str) -> bool:
+    """One path part that is a secret file name or a secret folder name."""
+    return secret_file_name(name) or str(name).lower() in SECRET_DIRS
+
+
+def secret_relative(path: str) -> bool:
+    """A relative path (either separator) with a secret name in any part."""
+    text = str(path)
+    parts = PureWindowsPath(text).parts if "\\" in text else PurePosixPath(text).parts
+    return any(secret_name(part) for part in parts if part not in ("", ".", "/"))

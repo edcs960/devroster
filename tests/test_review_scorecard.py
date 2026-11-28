@@ -147,7 +147,7 @@ def test_a_later_drift_check_is_told_the_earlier_decisions_and_the_scorecard_cou
             ]
         }  # fmt: skip
 
-    monkeypatch.setattr(drift_check, "reviewer", lambda config_root, developer: ("claude_cli", "m", {}))
+    monkeypatch.setattr(drift_check, "reviewer", lambda config_root, developer, trust=None: ("claude_cli", "m", {}))
     first = drift_check.start(root, repo.db, task_id, generator=reviewer, wait=True)["latest"]
     drift_check.decide(repo.db, task_id, first["id"], "D1", "rebutted", "테스트 고정값은 의도된 예시")
     second = drift_check.start(root, repo.db, task_id, generator=reviewer, wait=True)["latest"]

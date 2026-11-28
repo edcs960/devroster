@@ -27,14 +27,17 @@ def reject(message) -> NoReturn:
 
 
 def idle(sql):
-    for query, args in [
+    from agent_dev.adapters.state.sqlite.safety import live_commands
+
+    # A command row whose lease ended was left by a stopped process (T-54): not activity. A web
+    # request queued in the last minute counts (it is about to start).
+    checks = [
         ("SELECT 1 FROM leases WHERE expires_at>? LIMIT 1", (time.time(),)),
         ("SELECT 1 FROM tasks WHERE state IN ('running','verifying') LIMIT 1", ()),
-        ("SELECT 1 FROM commands WHERE state='running' LIMIT 1", ()),
         ("SELECT 1 FROM phase_attempts WHERE state='running' LIMIT 1", ()),
-    ]:
-        if sql.execute(query, args).fetchone():
-            reject("Workspace is active; finish or recover execution before upgrade.")
+    ]
+    if live_commands(sql, time.time()) > 0 or any(sql.execute(query, args).fetchone() for query, args in checks):
+        reject("Workspace is active; finish or recover execution before upgrade.")
 
 
 def atomic(path, payload):

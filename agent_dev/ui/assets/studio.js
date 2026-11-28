@@ -2,7 +2,9 @@
   'use strict';
   const $ = id => document.getElementById(id);
   const preparationReason='준비 모드에서는 AI 실행을 할 수 없습니다. 프로젝트 설정의 AI 도구에서 기본 AI를 활성화하고 인증을 확인해주세요.';
-  const state = {preparationMode:false,data:null, token:'', template:'', documents:[], documentGroups:null, optionalKey:'', step:'brief', screen:'', element:'', document:'', specDraft:null, specDirty:false, briefDirty:false, commenting:true, preview:false, pending:false, history:false, timer:null};
+  const state = {preparationMode:false,data:null, token:'', template:'', documents:[], documentGroups:null, optionalKey:'', step:'brief', screen:'', element:'', document:'', specDraft:null, specDirty:false, briefDirty:false, commenting:true, commentKind:'change', selected:new Set(), selectionKey:'', batchMemo:'', preview:false, pending:false, history:false, timer:null};
+  // T-22 1/2: wording edit (find → replace on display text of the confirmed revisions).
+  const wording = {open:false,pairs:[{old:'',new:''}],preview:null,previewContext:'',generation:0,pending:false,opener:null};
   const make = (tag, text, cls) => {const e=document.createElement(tag);if(text!==undefined)e.textContent=text;if(cls)e.className=cls;return e;};
   const button = (title, action, cls='secondary') => {const b=make('button',title,cls);b.type='button';b.addEventListener('click',action);return b;};
   // Feedback rules: blocking errors stay in a dismissible banner until handled; successes are toasts.
@@ -17,6 +19,11 @@
   const current = () => !!state.data?.mock && !state.history && state.data.mock.revision===state.data.project.mock_revision;
   const approved = screen => state.data?.approvals.some(a=>a.screen_id===screen);
   const writable = () => current() && !approved(state.screen) && !live() && !state.pending;
+  // T-17: only open change requests block approval and handoff; notes go to the handoff as reference.
+  const blocking = c => c.state==='open' && c.kind!=='note';
+  const allApproved = () => !!state.data?.mock && state.data.mock.payload.screens.every(s=>approved(s.id));
+  const commentEditable = c => current() && !live() && !state.pending && (c.orphaned ? !allApproved() : !approved(c.screen_id));
+  const KIND_LABEL = {change:'수정 요청', note:'참고'};
   async function api(path, payload) {
     let response,value;
     try {response=await fetch('/api/studio/'+path,{method:payload ? 'POST':'GET',headers:payload ? {'Content-Type':'application/json','X-Studio-Token':state.token}:undefined,body:payload ? JSON.stringify(payload):undefined});value=await response.json();}
@@ -26,17 +33,46 @@
   function base() {return {id:state.data.project.id,version:state.data.project.version,revision:state.data.mock?.revision};}
   function apply(data, {brief=false}={}) {
     const previous=state.data;
+    if(data?.handoff_targets)state.handoffTargets={project:data.project.id,list:data.handoff_targets};
+    // A style preview belongs to one mock revision of one project (T-23 2/2).
+    if(previous?.project.id!==data.project.id || previous?.mock?.revision!==data.mock?.revision || previous?.mock?.digest!==data.mock?.digest)state.stylePreview=undefined;
     if(previous?.project.id!==data.project.id){$('journey-editor').hidden=true;$('journey-result').replaceChildren();journeySelection=null;invalidateJourney();}
     else if(previous?.project.version!==data.project.version){invalidateJourney();journeyStatus('Studio 변경됨 · 입력을 확인하고 새 미리보기를 준비해주세요.');}
     state.data=data;state.history=!!data.readonly;syncOptionalGroups(data);$('projects').value=data.project.id;
+    syncDesigns();
     if(brief || !state.briefDirty) {$('title').value=data.project.title;$('brief').value=data.project.brief;state.briefDirty=false;}
     if(!state.specDirty || previous?.spec?.revision!==data.spec?.revision) {
       state.specDraft=data.spec ? structuredClone(data.spec.payload):null;state.specDirty=false;
     }
     render();poll();
   }
-  function setStep(step) {
+  // T-24 K13: the step (and the open document or screen) lives in the address. A step the user
+  // chooses adds a history entry; restoring, polling and selection changes replace the current one.
+  const STEPS=['brief','spec','mock','handoff'];
+  let navIndex=0,urlReady=false,popBusy=false,expected=null;  // expected: the history index a corrective move is heading to
+  function syncUrl(mode='replace'){
+    if(!urlReady||mode==='none'||popBusy||expected!==null)return;
+    const q=new URLSearchParams(location.search);
+    if(state.data?.project?.id)q.set('project_id',state.data.project.id);else q.delete('project_id');
+    q.set('step',state.step);
+    const view=state.step==='spec'?state.document:state.step==='mock'?state.screen:'';
+    if(view)q.set('view',view);else q.delete('view');
+    const url=location.pathname+'?'+q;
+    if(mode==='push'&&url!==location.pathname+location.search){navIndex++;history.pushState({i:navIndex},'',url);}
+    else history.replaceState({i:navIndex},'',url);
+  }
+  // A project change writes one new history entry at the end (renders during it do not).
+  async function navigate(work){const was=urlReady;urlReady=false;try{await work();}finally{urlReady=was;}syncUrl('push');}
+  function applyAddress(q){
+    const step=STEPS.includes(q.get('step'))?q.get('step'):null,view=q.get('view')||'';
+    if(view&&step==='spec')state.document=view;
+    if(view&&step==='mock')state.screen=view;
+    if(step)setStep(step,'none');else syncUrl('replace');
+  }
+  function setStep(step, mode='replace') {
     state.step=step;
+    // A new entry first; the render below then fills in the open document or screen.
+    if(mode==='push')syncUrl('push');
     const stepTitle = $('studio-step-title');
     if(stepTitle) stepTitle.textContent = {brief:'기획서 작성',spec:'명세서 검토',mock:'화면 검토',handoff:'개발 인계'}[step];
     const stepDescription = $('studio-step-description');
@@ -44,6 +80,7 @@
     ['brief','spec','mock','handoff'].forEach(s=>{$(s+'-panel').hidden=s!==step;});
     $('steps').querySelectorAll('button').forEach(b=>{if(b.dataset.step===step)b.setAttribute('aria-current','step');else b.removeAttribute('aria-current');});
     render();
+    syncUrl(mode==='push'?'replace':mode);
   }
   function syncButtons() {
     const busy=!!live() || state.pending, spec=state.data?.spec;
@@ -59,14 +96,17 @@
     $('generate-mock').disabled=state.preparationMode || busy || !spec?.approved || state.specDirty || state.history || !spec.payload.screens.length;
     $('regenerate-mock').disabled=state.preparationMode || busy || !spec?.approved || state.history || !state.data?.mock;
     $('new-review').disabled=busy || !current();
+    syncStyle();
     $('carry-mock').disabled=busy || !spec?.approved || state.history || !!state.data?.mock;
     $('download-spec').disabled=busy || !spec || state.history || state.specDirty;
-    $('approve-screen').disabled=!writable() || state.data?.comments.some(c=>c.state==='open' && (c.screen_id===state.screen || c.orphaned));
-    const ready=current() && !!spec?.approved && state.data.mock.payload.screens.every(s=>approved(s.id)) && !state.data.comments.some(c=>c.state==='open');
+    $('approve-screen').disabled=!writable() || state.data?.comments.some(c=>blocking(c) && (c.screen_id===state.screen || c.orphaned));
+    // The server's source conditions decide (the same rule the ZIP and the registration apply).
+    const ready=current() && !!(state.data?.handoff_readiness||[]).length && state.data.handoff_readiness.every(c=>c.ok);
     $('download-handoff').disabled=busy || !ready;
     $('prepare-development').disabled=busy || !ready;
     renderJob();
     renderSteps(busy);
+    syncWording();
   }
   // Step completion and gate reasons: say what is done and why a step's main action is unavailable.
   const STEP_ICON={done:'check',locked:'lock'};
@@ -74,13 +114,13 @@
     const data=state.data, spec=data?.spec, mock=current() ? data.mock : null;
     const unanswered=(state.specDraft?.questions||[]).filter(q=>!q.answer?.trim()).length;
     const screens=mock?.payload.screens||[], done=screens.filter(s=>approved(s.id)).length;
-    const open=(data?.comments||[]).filter(c=>c.state==='open').length;
+    const open=(data?.comments||[]).filter(blocking).length;
     const ready=!!mock && !!spec?.approved && screens.length>0 && done===screens.length && !open;
     return {
       brief: state.briefDirty ? ['attention','변경됨 · 저장 필요'] : data ? ['done','저장됨'] : ['active','작성 중'],
       spec: !spec ? ['locked','기획서 저장 후 생성'] : state.specDirty ? ['attention','수정됨 · 저장 필요'] : spec.approved ? ['done','버전 '+spec.revision+' 확정'] : unanswered ? ['attention','확인 질문 '+unanswered+'개 남음'] : ['active','버전 '+spec.revision+' 검토 중'],
       mock: !spec?.approved ? ['locked','명세서 확정 후'] : !mock ? ['active','목업 생성 전'] : ready ? ['done',screens.length+'개 화면 확정'] : ['attention',done+'/'+screens.length+' 확정'+(open?' · 의견 '+open+'개':'')],
-      handoff: ready ? ['active','인계 준비 완료'] : ['locked','모든 화면 확정 후']
+      handoff: (()=>{const c=data?.handoff_readiness||[],left=c.filter(x=>!x.ok);return !ready?['locked','모든 화면 확정 후']:c.length&&!left.length?['active','인계 준비 완료']:['attention',(left[0]?.label||'인계 조건')+' 확인 필요'];})()
     };
   }
   function renderSteps(busy) {
@@ -194,7 +234,7 @@
       card.append(field('수용 기준 (한 줄에 하나)',r.acceptance.join('\n'),v=>{r.acceptance=v.split('\n').filter(x=>x.trim());markSpec();},true));
       card.querySelectorAll('input,textarea').forEach(e=>e.disabled=state.history || !!live() || state.pending);requirements.append(card);
     });
-    if(!draft.documents[state.document])state.document=state.documents[0];
+    if(!Object.hasOwn(draft.documents||{},state.document))state.document=state.documents[0];
     renderDocList();
     renderDocument();
   }
@@ -266,6 +306,7 @@
     if(!shown)nav.append(make('p','‘'+needle+'’와 일치하는 문서가 없습니다.','hint'));
   }
   function renderDocument() {
+    if(state.step==='spec')syncUrl('replace');
     if(!state.specDraft)return;
     $('document-title').textContent=state.document;$('document-body').value=state.specDraft.documents[state.document]||'';
     $('document-body').disabled=state.history || !!live() || state.pending;$('document-body').hidden=state.preview;$('document-preview').hidden=!state.preview;
@@ -276,42 +317,149 @@
     const blocked=state.preparationMode||state.history||!!live()||state.pending||state.specDirty||state.document==='개발기획서'||!state.data?.spec;
     $('regenerate-document').disabled=blocked;$('document-note').disabled=blocked;$('regenerate-document').title=state.document==='개발기획서'?'개발기획서는 입력한 기획서 원문입니다.':state.specDirty?'수정 내용을 저장한 뒤 다시 생성할 수 있습니다.':'';
   }
+  // T-28 3/4: approved designs linked to the current screens (workspace project profile). The
+  // request names the spec revision; a late answer for another project, spec revision or request
+  // is dropped; a failure is retried on the next update; past versions show none.
+  let designSeq=0;
+  function syncDesigns(force=false) {
+    const key=state.history||!state.data?.spec?'':state.data.project.id+':'+state.data.spec.revision;
+    if(key===state.designsKey&&!force)return;
+    state.designsKey=key;if(key!==state.designsShownKey)state.designs=null;
+    if(!key)return;
+    const mine=++designSeq,revision=state.data.spec.revision;
+    api('designs?id='+encodeURIComponent(state.data.project.id)+'&spec_revision='+revision).then(data=>{
+      if(mine!==designSeq||key!==state.designsKey||state.history)return;
+      if(data.spec_revision!==revision){state.designsKey='';return;}  // ask again on the next update
+      state.designs=data;state.designsShownKey=key;if(state.data?.mock)renderMock();
+    }).catch(()=>{if(mine===designSeq)state.designsKey='';});
+  }
+  // Coming back from the references page (approve or release) asks again.
+  window.addEventListener('focus',()=>{if(state.data)syncDesigns(true);});
+  const designsFor=screen=>(state.history?[]:state.designs?.designs||[]).filter(d=>d.screens.includes(screen));
+  function renderScreenDesign() {
+    const box=$('screen-design');box.replaceChildren();const items=designsFor(state.screen);
+    const live=!state.history&&state.designs;
+    const conflict=live&&(state.designs.conflicts||[]).includes(state.screen);
+    const ambiguous=live&&(state.designs.ambiguous||[]).some(a=>a.screens.includes(state.screen));
+    const broken=live?(state.designs.broken||[]).length:0;
+    box.hidden=!items.length&&!ambiguous&&!broken;if(box.hidden)return;
+    box.append(make('h3','확정 디자인'));
+    const basis=state.designs.basis||{};
+    box.append(make('p','기준: '+basis.project_id+' 프로젝트 설정 (프로필 '+basis.profile_version+')','hint'));
+    if(conflict)box.append(make('p','이 화면에 확정 디자인이 둘 이상 연결되어 있습니다. 화면 참고 자료에서 하나만 남겨주세요. 인계가 막힙니다.','warning'));
+    if(ambiguous)box.append(make('p','이름이 같은 화면이 여럿이라 이름으로 연결한 확정 디자인을 연결하지 않았습니다. 화면 참고 자료에서 이 화면을 직접 골라 다시 확정해주세요.','warning'));
+    if(broken)box.append(make('p',`확인할 수 없는 확정 디자인이 ${broken}개 있습니다(기록이나 이미지가 바뀜). 화면 참고 자료에서 다시 확정해주세요. 인계가 막힙니다.`,'warning'));
+    for(const item of items){
+      const shot=item.assets.find(a=>a.media_type.startsWith('image/'));
+      if(shot){const img=document.createElement('img');img.src='/api/studio/design-asset?id='+encodeURIComponent(state.data.project.id)+'&name='+encodeURIComponent(shot.name);img.alt='확정 디자인 화면 이미지';img.loading='lazy';box.append(img);}
+      else box.append(make('p','화면 이미지 없이 구조만 확정되었습니다.','hint'));
+      box.append(make('p',item.provider+' · 내용 '+item.content_digest.slice(0,12)));
+      if(item.revision_changed)box.append(make('p','이전 명세 버전에서 연결한 디자인입니다. 화면이 같은지 확인해주세요.','warning'));
+      if(item.note)box.append(make('p','메모: '+item.note,'hint'));
+    }
+    const link=make('a','화면 참고 자료에서 보기','text-link');link.href='/references';box.append(link);
+  }
   function collect(items,result={}) {items.forEach(e=>{result[e.id]=e;collect(e.children || [],result);});return result;}
   function renderMock() {
+    if(state.step==='mock')syncUrl('replace');
     const mock=state.data?.mock;$('mock-empty').hidden=!!mock;$('mock-content').hidden=!mock;if(!mock)return;
     const screens=mock.payload.screens;
     if(!screens.some(s=>s.id===state.screen)){state.screen=screens[0].id;state.element='';}
     $('mock-badge').textContent=state.history?'과거 버전 · 읽기 전용':`명세 ${mock.spec_revision} · 목업 ${mock.revision}`;
     const revisions=$('revisions');revisions.replaceChildren();state.data.mock_versions.forEach(v=>{const option=make('option',`목업 ${v.revision} · 명세 ${v.spec_revision}`);option.value=v.revision;revisions.append(option);});revisions.value=mock.revision;
-    const nav=$('screens');nav.replaceChildren();screens.forEach(s=>{const b=button((approved(s.id)?'✓ ':'')+s.title,()=>{state.screen=s.id;state.element='';renderMock();syncButtons();});b.classList.toggle('active',s.id===state.screen);nav.append(b);});
-    drawCanvas();renderInspector();renderScreenComments();
+    const nav=$('screens');nav.replaceChildren();screens.forEach(s=>{const b=button((approved(s.id)?'✓ ':'')+s.title,()=>{state.screen=s.id;state.element='';renderMock();syncButtons();});b.classList.toggle('active',s.id===state.screen);if(designsFor(s.id).length){b.append(make('span','디자인','design-badge'));b.setAttribute('aria-label',(approved(s.id)?'확정됨, ':'')+s.title+', 확정 디자인 있음');}nav.append(b);});
+    drawCanvas();renderStyle();renderInspector();renderScreenComments();renderScreenDesign();
     $('screen-status').textContent=state.history?'이전 검토 결과':approved(state.screen)?'✓ 이 화면은 확정되었습니다.':'이 화면은 검토 중입니다.';
-    $('screen-help').textContent=state.history?'최신 버전에서 의견과 확정을 진행해주세요.':approved(state.screen)?'변경이 필요하면 새 검토 버전을 만드세요.':'미해결 의견을 처리한 뒤 개발할 화면을 확정해주세요.';
+    $('screen-help').textContent=state.history?'최신 버전에서 의견과 확정을 진행해주세요.':approved(state.screen)?'변경이 필요하면 새 검토 버전을 만드세요.':'미해결 수정 요청을 처리한 뒤 개발할 화면을 확정해주세요. 참고 의견은 확정을 막지 않습니다.';
     const orphan=$('orphan-comments');orphan.replaceChildren();state.data.comments.filter(c=>c.orphaned && c.state==='open').forEach(c=>orphan.append(commentCard(c,true)));
-    if(!orphan.children.length)orphan.append(make('p','삭제된 요소에 남은 미해결 의견이 없습니다.','hint'));
+    if(!orphan.children.length)orphan.append(make('p','삭제된 요소에 남은 열린 의견이 없습니다.','hint'));
     syncButtons();
   }
   function renderScreenComments(){
-    const area=$('screen-comments-list');area.replaceChildren();
+    const area=$('screen-comments-list');area.replaceChildren();area.tabIndex=-1;
+    // The selection is a set of comment ids, kept while the same project, revision and screen stay.
+    const key=[state.data.project.id,state.data.mock.revision,state.screen].join('|');
+    if(state.selectionKey!==key){state.selected=new Set();state.batchMemo='';state.selectionKey=key;}
     const rows=state.data.comments.filter(c=>c.screen_id===state.screen||c.orphaned);
+    const selectable=rows.filter(c=>c.state==='open' && commentEditable(c));
+    for(const id of [...state.selected])if(!selectable.some(c=>c.id===id))state.selected.delete(id);
     if(!rows.length){area.append(make('p','이 화면에 남긴 의견이 없습니다.','hint'));return;}
-    const table=make('table'),head=make('tr');['상태','요소','의견'].forEach(t=>head.append(make('th',t)));const thead=make('thead');thead.append(head);table.append(thead);const body=make('tbody');
-    for(const c of rows){const tr=make('tr');tr.append(make('td',c.state==='open'?'미해결':'처리 완료'),make('td',c.orphaned?'삭제된 요소 · '+c.element_id:c.element_id));const cell=make('td');cell.append(make('p',c.body));if(!c.orphaned)cell.append(button('요소·처리 근거 보기',()=>{state.element=c.element_id;drawCanvas();renderInspector();$('inspector').scrollIntoView({block:'nearest'});}));tr.append(cell);body.append(tr);}table.append(body);area.append(table);
+    if(selectable.length)area.append(batchBar(selectable));
+    const table=make('table'),head=make('tr');['선택','종류·상태','요소','의견'].forEach(t=>head.append(make('th',t)));const thead=make('thead');thead.append(head);table.append(thead);const body=make('tbody');
+    for(const c of rows){
+      const tr=make('tr'),pick=make('td');
+      if(selectable.includes(c)){const box=make('input');box.type='checkbox';box.checked=state.selected.has(c.id);box.setAttribute('aria-label',`${KIND_LABEL[c.kind]||'수정 요청'} 선택: ${c.orphaned?'삭제된 요소 ':''}${c.element_id} · ${c.body.slice(0,40)}`);box.addEventListener('change',()=>{if(box.checked)state.selected.add(c.id);else state.selected.delete(c.id);renderScreenComments();area.querySelector(`[data-comment="${c.id}"]`)?.focus();});box.dataset.comment=c.id;pick.append(box);}
+      tr.append(pick,make('td',(KIND_LABEL[c.kind]||'수정 요청')+' · '+(c.state==='open'?(c.kind==='note'?'열림':'미해결'):'처리 완료')),make('td',c.orphaned?'삭제된 요소 · '+c.element_id:c.element_id));
+      const cell=make('td');cell.append(make('p',c.body));if(!c.orphaned)cell.append(button('요소·처리 근거 보기',()=>{state.element=c.element_id;drawCanvas();renderInspector();$('inspector').scrollIntoView({block:'nearest'});}));tr.append(cell);body.append(tr);
+    }
+    table.append(body);area.append(table);
   }
+  function batchBar(selectable) {
+    // D-05 A: several comments closed with one memo; the memo is required when a change request is among them.
+    const bar=make('div',undefined,'comment-batch'),all=make('input'),label=make('label');all.type='checkbox';all.id='comment-select-all';
+    const chosen=selectable.filter(c=>state.selected.has(c.id));all.checked=chosen.length===selectable.length;all.indeterminate=chosen.length>0&&chosen.length<selectable.length;
+    all.addEventListener('change',()=>{state.selected=new Set(all.checked?selectable.map(c=>c.id):[]);renderScreenComments();$('comment-select-all')?.focus();});
+    label.append(all,' 이 화면의 열린 의견 모두 선택');
+    const count=make('span',`${chosen.length}개 선택됨`,'hint');count.id='comment-selected-count';count.setAttribute('aria-live','polite');
+    const memo=make('input');memo.id='comment-batch-memo';memo.maxLength=8000;memo.placeholder='처리 메모 (수정 요청이 있으면 필수)';memo.setAttribute('aria-label','선택한 의견의 처리 메모');memo.setAttribute('aria-describedby','comment-batch-error');memo.value=state.batchMemo;memo.addEventListener('input',()=>{state.batchMemo=memo.value;});
+    const error=make('p','','field-error');error.id='comment-batch-error';error.hidden=true;
+    const go=button(`선택한 의견 ${chosen.length}개 처리 완료`,async()=>{
+      if(state.pending)return;  // A second click while the first request is on its way does nothing.
+      const picked=selectable.filter(c=>state.selected.has(c.id));
+      if(picked.some(c=>c.kind!=='note') && !memo.value.trim()){error.textContent='수정 요청이 있으면 처리 메모를 입력해주세요.';error.hidden=false;memo.setAttribute('aria-invalid','true');memo.focus();return;}
+      // Memo and selection are locked while the request is on its way, so what was sent is what stays.
+      // The draft is emptied before the answer redraws the list, so the next one is never cleared later.
+      const locked=[memo,go,...document.querySelectorAll('#screen-comments-list input[type=checkbox]')];locked.forEach(e=>{e.disabled=true;});
+      const sentMemo=memo.value,sentSelection=state.selected;state.batchMemo='';state.selected=new Set();
+      if(await mutate('comment-batch',{comment_ids:picked.map(c=>c.id),state:'resolved',resolution:sentMemo},{message:`의견 ${picked.length}개를 처리했습니다.`})){if(!document.activeElement||document.activeElement===document.body)$('screen-comments-list')?.focus();}
+      // Restore only when the comments were not processed (a later project-list refresh can fail after success).
+      else if(picked.every(c=>state.data.comments.find(x=>x.id===c.id)?.state==='open')){state.batchMemo=sentMemo;state.selected=sentSelection;locked.forEach(e=>{e.disabled=false;});}
+    });go.id='comment-batch-resolve';go.disabled=!chosen.length;
+    bar.append(label,count,memo,go,error);return bar;
+  }
+  // T-23 2/2: the mock's design direction. A preview only redraws the canvas; applying makes a new revision.
+  const STYLE_NAMES={'clean-minimal-beige-light-mode':'베이지 미니멀(밝음)','light-mode-paper-technical':'종이 질감 기술형(밝음)','orange-clean-paper-saas':'따뜻한 종이 + 주황(밝음)','dark-glass-clean-layout':'다크 글래스(어두움)','tech-green-dark-mode-modern':'다크 + 초록(어두움)','dark-blue-contrasting-clean':'진한 파랑 고대비(어두움)'};
+  const styleName=value=>value?STYLE_NAMES[value]||value:'기본';
+  function renderStyle() {
+    const mock=state.data?.mock,select=$('mock-style');if(!mock)return;
+    const stored=mock.payload.style||'',shown=state.stylePreview===undefined?stored:state.stylePreview;
+    select.replaceChildren(make('option','기본'));select.firstChild.value='';
+    (window.StudioMock.styles||[]).forEach(v=>{const o=make('option',styleName(v));o.value=v;select.append(o);});
+    select.value=shown;
+    const previewing=state.stylePreview!==undefined && state.stylePreview!==stored;
+    $('mock-style-bar').hidden=!previewing;
+    $('mock-style-preview').textContent=previewing?`미리보기: ${styleName(state.stylePreview)} · 저장되지 않았습니다.`:'';
+    syncStyle();
+  }
+  // Enabled state and the reason shown under the toolbar (a disabled select cannot show a tooltip to keyboard users).
+  function syncStyle() {
+    const mock=state.data?.mock;if(!mock)return;
+    const stored=mock.payload.style||'',direction=state.designDirection||'';
+    const why=state.history?'과거 버전은 목업 스타일을 바꿀 수 없습니다.':!current()?'목업 스타일은 최신 목업에서 바꿀 수 있습니다.':live()?'AI 생성이 끝난 뒤 목업 스타일을 바꿀 수 있습니다.':'';
+    $('mock-style').disabled=!!why || state.pending;
+    $('mock-style-apply').disabled=$('mock-style-bar').hidden || state.pending || !!live();
+    const hint=why || (direction===stored?'':`프로젝트 설정의 디자인 방향: ${styleName(direction)}. 목업을 다시 생성하거나 이어 쓰면 이 방향으로 그려집니다.`);
+    $('mock-style-hint').hidden=!hint;$('mock-style-hint').textContent=hint;
+  }
+  function cancelStylePreview() {if(state.stylePreview===undefined)return;state.stylePreview=undefined;drawCanvas();renderStyle();}
   function drawCanvas() {
     if(!state.data?.mock)return;
-    window.StudioMock.render($('canvas'),state.data.mock.payload,state.screen,{mobile:$('viewport').value==='mobile',commenting:state.commenting,selected:state.element,comments:state.data.comments,
+    const preview=state.stylePreview===undefined?{}:{styleOverride:state.stylePreview||null};
+    window.StudioMock.render($('canvas'),state.data.mock.payload,state.screen,{...preview,mobile:$('viewport').value==='mobile',commenting:state.commenting,selected:state.element,comments:state.data.comments,
       onSelect:id=>{state.element=id;drawCanvas();renderInspector();const selected=$('canvas').querySelector('[data-element-id="'+id+'"]');selected?.focus({preventScroll:true});},
       onNavigate:id=>{state.screen=id;state.element='';renderMock();}});
   }
   function commentCard(comment, orphan=false) {
-    const card=make('article',undefined,'comment-card '+(comment.state==='resolved'?'resolved':''));
-    card.append(make('small',(orphan?comment.screen_id+' / '+comment.element_id+' · ':'')+(comment.state==='open'?'미해결':'처리 완료')));
+    const note=comment.kind==='note';
+    const card=make('article',undefined,'comment-card '+(note?'note ':'')+(comment.state==='resolved'?'resolved':''));
+    card.append(make('small',(orphan?comment.screen_id+' / '+comment.element_id+' · ':'')+(KIND_LABEL[comment.kind]||'수정 요청')+' · '+(comment.state==='open'?(note?'열림 · 확정을 막지 않음':'미해결'):'처리 완료')));
     card.append(make('p',comment.body));if(comment.resolution)card.append(make('small','처리 메모: '+comment.resolution));
-    const editable=current() && !approved(comment.screen_id) && !live() && !state.pending;
+    const editable=commentEditable(comment);
     if(comment.state==='open') {
-      const input=make('input');input.placeholder='어떻게 처리했는지 작성해주세요.';input.maxLength=8000;input.setAttribute('aria-label','코멘트 처리 메모');input.disabled=!editable;
-      const b=button('처리 완료',()=>mutate('comment-state',{comment_id:comment.id,state:'resolved',resolution:input.value}));b.disabled=!editable;card.append(input,b);
+      const input=make('input');input.placeholder=note?'메모 (선택)':'어떻게 처리했는지 작성해주세요.';input.maxLength=8000;input.setAttribute('aria-label',(note?'참고 끝내기':'코멘트 처리')+' 메모');input.disabled=!editable;
+      const b=button(note?'참고 끝냄':'처리 완료',()=>mutate('comment-state',{comment_id:comment.id,state:'resolved',resolution:input.value}));b.disabled=!editable;
+      const kind=button(note?'수정 요청으로 바꾸기':'참고로 바꾸기',()=>mutate('comment-kind',{comment_id:comment.id,kind:note?'change':'note'},{message:note?'수정 요청으로 바꿨습니다.':'참고로 바꿨습니다. 확정을 막지 않고 인계 문서에 참고로 들어갑니다.'}),'ghost sm');kind.disabled=!editable;
+      card.append(input,b,kind);
     } else {const b=button('다시 검토',()=>mutate('comment-state',{comment_id:comment.id,state:'open'}));b.disabled=!editable;card.append(b);}
     return card;
   }
@@ -323,7 +471,10 @@
     item.requirement_ids.forEach(id=>{const req=state.data.spec.payload.requirements.find(r=>r.id===id);box.append(make('p',id+' · '+req.title,'hint'));});
     for(const id of item.reference_ids||[]){const reference=state.data.mock.payload.design_references?.find(row=>row.id===id);if(reference)box.append(make("p",reference.provider+" 참고 출처 · "+reference.source_digest.slice(0,12)+" (원본과 동일하다는 확인은 아님)","hint"));}
     const body=make('textarea');body.placeholder='예: 저장 버튼을 하단에 고정해주세요.';body.maxLength=8000;body.setAttribute('aria-label',item.label+'에 남길 코멘트');body.disabled=!writable();
-    const add=button('코멘트 남기기',()=>mutate('comment',{screen:state.screen,element:item.id,body:body.value}),'');add.id='element-comment-add';add.setAttribute('aria-keyshortcuts','Control+Enter Meta+Enter');body.dataset.submit=add.id;add.disabled=!writable();box.append(body,add);
+    const kinds=make('fieldset',undefined,'comment-kind');kinds.append(make('legend','의견 종류'));
+    for(const [value,label,hint] of [['change','수정 요청','처리해야 화면을 확정할 수 있음'],['note','참고','확정을 막지 않고 인계 문서에 참고로 들어감']]){const option=make('label'),radio=make('input');radio.type='radio';radio.name='comment-kind';radio.id='comment-kind-'+value;radio.value=value;radio.checked=state.commentKind===value;radio.disabled=!writable();radio.addEventListener('change',()=>{state.commentKind=value;});option.append(radio,' '+label,make('small',' '+hint,'hint'));kinds.append(option);}
+    box.append(kinds);
+    const add=button('코멘트 남기기',()=>mutate('comment',{screen:state.screen,element:item.id,body:body.value,kind:state.commentKind}),'');add.id='element-comment-add';add.setAttribute('aria-keyshortcuts','Control+Enter Meta+Enter');body.dataset.submit=add.id;add.disabled=!writable();box.append(body,add);
     const edits=make('details');edits.append(make('summary','요소 문구 직접 수정'));
     const title=field('요소 이름',item.label,()=>{}), content=field('표시 내용',item.text || '',()=>{},true);
     const save=button('문구 수정해 새 버전 만들기',()=>{const payload=structuredClone(state.data.mock.payload);const change=collect(payload.screens.find(s=>s.id===state.screen).elements)[item.id];change.label=title.querySelector('input').value;change.text=content.querySelector('textarea').value;mutate('mock-save',{payload});});save.disabled=!current() || !!live() || state.pending;
@@ -339,11 +490,26 @@
   function renderHandoff() {
     const box=$('handoff-status');box.replaceChildren();
     const spec=state.data?.spec, mock=state.data?.mock;
-    box.append(make('div',(spec?.approved?'✓ ':'○ ')+'명세서 확정','check-row'+(spec?.approved?' done':'')));
-    if(mock)mock.payload.screens.forEach(s=>box.append(make('div',(approved(s.id)?'✓ ':'○ ')+s.title+' 화면 확정','check-row'+(approved(s.id)?' done':''))));
-    else box.append(make('div','○ 목업 생성 및 화면 검토','check-row'));
-    const open=state.data?.comments.filter(c=>c.state==='open').length || 0;box.append(make('div',`미해결 의견 ${open}개`,'check-row'+(!open?' done':'')));
-    const history=$('history');history.replaceChildren();const names={'project.created':'프로젝트 생성','brief.updated':'기획서 변경','spec.edited':'명세서 수정','spec.approved':'명세서 확정','mock.revised':'목업 새 버전','comment.created':'요소 의견 추가','comment.processed':'의견 처리','screen.approved':'화면 확정','job.queued':'AI 생성 시작','job.completed':'AI 생성 완료','job.failed':'AI 생성 실패','job.cancelled':'AI 생성 중단','job.interrupted':'세션 중단'};
+    // T-24 K15: the server's source conditions as they are (the final ZIP and the registration
+    // use the same rule), then what the registration checks on top.
+    const conditions=state.data?.handoff_readiness||[];
+    conditions.forEach(c=>{const row=make('div',(c.ok?'✓ ':'○ ')+c.label+(c.ok?'':' · '+c.detail),'check-row'+(c.ok?' done':''));row.dataset.condition=c.key;box.append(row);});
+    if(mock&&!state.history)mock.payload.screens.forEach(s=>box.append(make('div',(approved(s.id)?'✓ ':'○ ')+s.title+' 화면 확정','check-row'+(approved(s.id)?' done':''))));
+    box.append(make('p','ZIP의 확정 디자인은 이 작업 공간의 프로젝트 설정을 기준으로 확인합니다. 개발 계획 등록 때는 대상 개발 프로젝트의 설정·작업 매핑과 확정 디자인을 한 번 더 확인합니다.','hint'));
+    const ready=conditions.length&&conditions.every(c=>c.ok);
+    const targets=state.handoffTargets?.project===state.data?.project.id?state.handoffTargets.list:[];
+    const steps=$('handoff-steps');steps.replaceChildren();
+    for(const [title,where,status] of [
+      ['Studio 확정','이 Studio 프로젝트(기획 작업 공간)',ready?'준비됨':'위 조건을 충족해야 합니다'],
+      ['인계 초안 등록','대상 개발 프로젝트 작업 공간의 인계 기록',targets.length?'등록됨: '+targets.map(t=>t.project_id).join(', '):'오른쪽 ‘개발 계획 준비’ → 미리보기 → 초안 설계·계획 등록'],
+      ['개발 설계 승인','대상 개발 프로젝트의 설계 문서','대상 프로젝트 홈의 다음 할 일에서 승인'],
+      ['계획 승인','대상 개발 프로젝트의 실행 계획·작업','설계 승인 뒤 같은 곳에서 승인'],
+      ['실행','대상 개발 프로젝트의 작업실','작업실에서 작업을 실행'],
+    ]){const item=make('li',undefined,'handoff-step');item.append(make('strong',title),make('span',where,'handoff-step-where'),make('span',status,'handoff-step-status'));steps.append(item);}
+    // Approvals happen in the development project: link to its home, no state claimed here.
+    for(const t of targets){const li=make('li',undefined,'handoff-step handoff-target'),a=make('a',`대상 프로젝트 ${t.project_id} 홈에서 승인 진행 보기`);a.href='/home?'+new URLSearchParams({project_id:t.project_id});li.append(a);steps.append(li);}
+    const notes=state.data?.comments.filter(c=>c.state==='open' && c.kind==='note').length || 0;if(notes)box.append(make('div',`참고 의견 ${notes}개 · 인계 문서에 참고 사항으로 들어갑니다`,'check-row info'));
+    const history=$('history');history.replaceChildren();const names={'project.created':'프로젝트 생성','brief.updated':'기획서 변경','spec.edited':'명세서 수정','spec.approved':'명세서 확정','mock.revised':'목업 새 버전','comment.created':'요소 의견 추가','comment.processed':'의견 처리','screen.approved':'화면 확정','job.queued':'AI 생성 시작','job.completed':'AI 생성 완료','job.failed':'AI 생성 실패','job.cancelled':'AI 생성 중단','job.interrupted':'세션 중단','wording.edited':'문구 수정','mock.carried':'이전 목업 이어 쓰기','mock.styled':'목업 스타일 변경'};
     (state.data?.events || []).forEach(e=>{const row=make('div',new Date(e.created*1000).toLocaleString('ko-KR')+' · '+(names[e.kind] || e.kind),'history-row');let payload=e.payload;if(typeof payload==='string'){try{payload=JSON.parse(payload);}catch{payload={};}}const selected=payload?.selection;if(selected)row.append(make('p',`${state.providers?.[selected.provider]?.label||selected.provider} · ${selected.model||'도구 기본 모델'} · ${selected.effort||'도구 기본 강도'} · ${selected.reason}`));history.append(row);});
   }
   // The Journey and Studio boundaries deliberately retain separate CSRF tokens.
@@ -399,6 +565,11 @@
       container.append(box);
     });
     const add=make('button','작업 추가','secondary');add.type='button';add.addEventListener('click',()=>{const edited=gatherJourney(),first=edited.tasks[0],used=new Set(edited.tasks.map(t=>t.id));let n=edited.tasks.length+1,id=first.id.replace(/-\d+$/,'')+'-'+String(n).padStart(2,'0');while(used.has(id))id=first.id.replace(/-\d+$/,'')+'-'+String(++n).padStart(2,'0');edited.tasks.push({...first,id,title:'새 작업',requirement_ids:[],verification_mapping:[]});renderJourney({...prepared,selection:edited});invalidateJourney();journeyStatus('작업을 추가했습니다. 연결할 요구사항을 고르고 새 미리보기를 받아주세요.');});container.append(add);
+    if(prepared.designs?.length){
+      // T-28 3/4: approved designs of the target project linked to these screens go along.
+      const changed=prepared.designs.filter(d=>d.revision_changed).length;
+      container.append(make('p',`확정 디자인 ${prepared.designs.length}개가 함께 전달됩니다(화면 ${[...new Set(prepared.designs.flatMap(d=>d.screens))].join(', ')}). 개발 역할은 이 디자인을 화면 명세로 따릅니다.`+(changed?` 그중 ${changed}개는 이전 명세 버전에서 연결한 것이니 화면이 같은지 확인해주세요.`:''),'hint'));
+    }
     if(prepared.runs_per_task)container.append(make('p',`예상 AI 실행: 작업 ${journeySelection.tasks.length}개 × 작업당 최대 ${prepared.runs_per_task}회 = 최대 ${journeySelection.tasks.length*prepared.runs_per_task}회. 작업이 많을수록 구독 사용량이 늘어납니다.`,'hint'));
     $('handoff-json').textContent=JSON.stringify(journeySelection,null,2);$('handoff-register').disabled=false;
   }
@@ -434,23 +605,26 @@
     $('handoff-register').disabled=true;
     try {
       const result=await journeyApi('/api/handoff/commit',payload);if(!currentJourney(context))return;
-      invalidateJourney();journeyStatus('초안 설계·계획이 등록되었습니다. 설계 승인 후 계획을 직접 승인해주세요.');const box=$('journey-result');box.replaceChildren();
+      invalidateJourney();journeyStatus('초안 설계·계획이 등록되었습니다. 설계 승인 후 계획을 직접 승인해주세요.');
+      if(state.data&&!(state.handoffTargets?.project===state.data.project.id&&state.handoffTargets.list.some(t=>t.import_id===result.import_id)))state.handoffTargets={project:state.data.project.id,list:[{project_id:payload.project_id,import_id:result.import_id},...((state.handoffTargets?.project===state.data.project.id?state.handoffTargets.list:[]).filter(t=>t.project_id!==payload.project_id))]};if(state.step==='handoff')renderHandoff();const box=$('journey-result');box.replaceChildren();
       for(const [label,href] of [['1. 설계 명시적 승인','/agent?operation=design.approve&design_id='+encodeURIComponent(result.design_id)+'&version=1'],['2. 계획 명시적 승인','/agent?operation=plan.approve&plan_id='+encodeURIComponent(result.plan_id)],['요구사항 근거 확인','/traceability?project_id='+encodeURIComponent(payload.project_id)+'&import_id='+encodeURIComponent(result.import_id)]]){const p=make('p'),a=make('a',label);a.href=href;p.append(a);box.append(p);}box.append(make('p','승인 후 devroster task run TASK-ID, 완료 후 devroster task verify TASK-ID로 실행·검증합니다.'));
     }catch(error){if(currentJourney(context)){journeyStatus(error.message+' 입력은 유지됩니다. 변경 내용을 확인하고 미리보기를 갱신해주세요.',true);$('handoff-register').disabled=false;}}
   });
   async function mutate(action, payload={}, options={}) {
     if(state.pending)return false;state.pending=true;syncButtons();notice('');
     try {
+      const gen=studioLoadGeneration,pid=state.data?.project.id;
       const data=await api(action,{...((action==='create')?{}:base()),...payload});
-      state.pending=false;apply(data,options);notice(options.message || '저장했습니다.');
-      await refreshProjects(data.project.id);return true;
+      if(gen!==studioLoadGeneration||state.data?.project.id!==pid){state.pending=false;syncButtons();notice('요청이 끝났지만 그 사이 다른 프로젝트로 이동해 화면에 반영하지 않았습니다.');return false;}
+      state.pending=false;if(action==='create'){const was=urlReady;urlReady=false;try{apply(data,options);}finally{urlReady=was;}}else apply(data,options);notice(options.message || '저장했습니다.');if(options.result)options.result(data);
+      await refreshProjects(state.data?.project.id||data.project.id);if(action==='create')syncUrl('push');return true;
     } catch(error) {state.pending=false;notice(error.message,true);syncButtons();return false;}
   }
   async function refreshProjects(selected) {
-    const bootstrap=await api('bootstrap');state.preparationMode=!!bootstrap.preparation_mode;state.token=bootstrap.token;state.documents=bootstrap.documents;state.documentGroups=bootstrap.document_groups||null;renderOptionalGroups();state.template=bootstrap.template;
+    const bootstrap=await api('bootstrap');state.preparationMode=!!bootstrap.preparation_mode;state.designDirection=bootstrap.design_direction||"";syncStyle();state.token=bootstrap.token;state.documents=bootstrap.documents;state.documentGroups=bootstrap.document_groups||null;renderOptionalGroups();state.template=bootstrap.template;
     if(!state.aiInitialized&&bootstrap.ai){state.providers=bootstrap.providers;$('provider').replaceChildren();Object.entries(state.providers).forEach(([p,info])=>{const note=bootstrap.ai_notes?.notes?.[p]??(bootstrap.ai.runners[p].enabled?'':'설정 필요'),option=make('option',info.label+(note?' · '+note:''));option.value=p;$('provider').append(option);});$('provider').value=bootstrap.ai.provider;state.ai=bootstrap.ai;state.aiShared=!!bootstrap.ai_notes?.shared;state.aiInitialized=true;syncRouting();}
     const select=$('projects');select.replaceChildren(make('option','새 프로젝트'));select.firstChild.value='';
-    bootstrap.projects.forEach(p=>{const o=make('option',p.title);o.value=p.id;select.append(o);});select.value=selected || '';syncButtons();
+    bootstrap.projects.forEach(p=>{const o=make('option',p.title);o.value=p.id;select.append(o);});select.value=state.data?.project.id || selected || '';syncButtons();
     return bootstrap.projects;
   }
   // Reopen the project the user last worked on; browser storage is a convenience only.
@@ -460,21 +634,35 @@
   function poll() {
     clearTimeout(state.timer);const job=live();if(!job)return;
     state.timer=setTimeout(async()=>{
-      try {const data=await api('project?id='+encodeURIComponent(state.data.project.id));const completed=data.jobs.find(j=>j.id===job.id);apply(data);
+      const pid=state.data?.project.id,gen=studioLoadGeneration;
+      try {const data=await api('project?id='+encodeURIComponent(pid));if(gen!==studioLoadGeneration||state.data?.project.id!==pid)return;const completed=data.jobs.find(j=>j.id===job.id);apply(data);
         if(completed && !['queued','running'].includes(completed.state)) {notice(completed.message,completed.state==='failed');if(completed.state==='done')setStep(job.kind==='specs'?'spec':'mock');}
-      } catch(error) {notice(error.message+' 잠시 후 다시 확인합니다.',true);poll();}
+      } catch(error) {if(gen!==studioLoadGeneration||state.data?.project.id!==pid)return;notice(error.message+' 잠시 후 다시 확인합니다.',true);poll();}
     },1800);
   }
-  function unsaved() {return state.briefDirty || state.specDirty;}
+  function unsaved() {return state.briefDirty || state.specDirty || wordingTyped();}
+  function wordingTyped() {return wording.pairs.some(p=>(p.old||'').trim()||(p.new||'').trim());}
   async function confirmDiscard() {
     if(!unsaved())return true;
-    const what=[state.briefDirty&&'기획서',state.specDirty&&'명세서'].filter(Boolean).join('와 ');
+    const what=[state.briefDirty&&'기획서',state.specDirty&&'명세서',wordingTyped()&&'문구 수정 입력'].filter(Boolean).join('와 ');
     return !!(await ask('저장하지 않은 변경이 있습니다',what+' 수정 내용이 아직 저장되지 않았습니다. 이동하면 변경 내용이 사라집니다.','변경 버리고 이동','계속 편집'));
   }
   // Shared confirmation dialog; falls back to the browser dialog if the shared module is missing.
   function ask(title, body, confirm, cancel='취소') {return UI?UI.confirmAction(title,body,confirm,{cancel}):Promise.resolve(window.confirm(title+'\n'+body));}
-  function reset() {studioLoadGeneration++;invalidateJourney();$('journey-editor').hidden=true;$('journey-result').replaceChildren();journeySelection=null;clearTimeout(state.timer);state.data=null;state.specDraft=null;state.specDirty=false;state.briefDirty=false;state.history=false;state.screen='';state.element='';$('title').value='';$('brief').value='';$('projects').value='';notice('');setStep('brief');}
+  function reset() {dropWording();studioLoadGeneration++;invalidateJourney();$('journey-editor').hidden=true;$('journey-result').replaceChildren();journeySelection=null;clearTimeout(state.timer);state.data=null;state.specDraft=null;state.specDirty=false;state.briefDirty=false;state.history=false;state.screen='';state.element='';$('title').value='';$('brief').value='';$('projects').value='';notice('');setStep('brief');}
+  // T-22 2/2: after a wording edit of a handed-off project, point at the development side.
+  function showWordingFollowup(data) {
+    const box=$('wording-followup'),targets=data.wording_followup||[];box.hidden=!targets.length;if(!targets.length)return;
+    box.dataset.project=data.project.id;
+    const links=$('wording-followup-links');links.replaceChildren();
+    targets.forEach((target,index)=>{const a=make('a',targets.length>1?`요구사항 변경 열기 (${target.project_id})`:'요구사항 변경 열기');a.href=target.href;if(index)links.append(' · ');links.append(a);});
+  }
+  // Typed wording pairs belong to one project: leaving it clears them (the confirmation already asked).
+  function dropWording(){wording.pairs=[{old:'',new:''}];wording.preview=null;if(wording.open)closeWording();}
   async function load(id, revision, specRevision) {
+    if(state.handoffTargets?.project!==id)state.handoffTargets=null;
+    if(state.data?.project.id!==id)dropWording();
+    if($('wording-followup').dataset.project!==id)$('wording-followup').hidden=true;
     const generation=++studioLoadGeneration;invalidateJourney();$('journey-editor').hidden=true;$('journey-result').replaceChildren();journeySelection=null;
     try {state.specDirty=false;state.briefDirty=false;const data=await api('project?id='+encodeURIComponent(id)+(revision?'&revision='+revision:'')+(specRevision?'&spec_revision='+specRevision:''));if(generation!==studioLoadGeneration)return;apply(data,{brief:true});rememberProject(id);}
     catch(e){if(generation===studioLoadGeneration)notice(e.message,true);}
@@ -484,9 +672,9 @@
     catch(e){notice(e.message,true);}
   }
   function saveFile(blob,name){const url=URL.createObjectURL(blob), a=make('a');a.href=url;a.download=name;document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),1000);}
-  $('steps').addEventListener('click',e=>{const b=e.target.closest('button[data-step]');if(b)setStep(b.dataset.step);});
-  $('new-project').addEventListener('click',async()=>{if(await confirmDiscard()){reset();$('title').focus();}});
-  $('projects').addEventListener('change',async()=>{const id=$('projects').value;if(!(await confirmDiscard())){$('projects').value=state.data?.project.id || '';return;}if(id)await load(id);else reset();});
+  $('steps').addEventListener('click',e=>{const b=e.target.closest('button[data-step]');if(b)setStep(b.dataset.step,'push');});
+  $('new-project').addEventListener('click',async()=>{if(await confirmDiscard()){await navigate(async()=>reset());$('title').focus();}});
+  $('projects').addEventListener('change',async()=>{const id=$('projects').value;if(!(await confirmDiscard())){$('projects').value=state.data?.project.id || '';return;}await navigate(async()=>{if(id)await load(id);else reset();});});
   ['title','brief'].forEach(id=>$(id).addEventListener('input',()=>{state.briefDirty=true;syncButtons();}));
   $('template').addEventListener('click',()=>saveFile(new Blob([state.template],{type:'text/markdown;charset=utf-8'}),'프로젝트_기획서_템플릿.md'));
   $('use-template').addEventListener('click',async()=>{if($('brief').value.trim() && !(await ask('작성 중인 내용을 템플릿으로 바꿀까요?','현재 기획서 내용이 템플릿으로 대체됩니다. 저장하기 전까지는 마지막 저장본이 그대로 남아 있습니다.','템플릿으로 바꾸기')))return;$('brief').value=state.template;state.briefDirty=true;syncButtons();});
@@ -519,7 +707,20 @@
   $('generate-mock').addEventListener('click',()=>generate('mock'));
   $('regenerate-mock').addEventListener('click',()=>generate('mock'));
   $('carry-mock').addEventListener('click',()=>mutate('mock-carry',{}, {message:'이전 목업을 현재 명세서에 이어 붙였습니다. 화면을 확인하고 확정해주세요.'}));
-  $('new-review').addEventListener('click',()=>mutate('mock-save',{}, {message:'새 검토 버전을 만들었습니다. 미해결 의견을 이어서 검토해주세요.'}));
+  $('mock-style').addEventListener('change',()=>{const value=$('mock-style').value;state.stylePreview=value===(state.data?.mock?.payload.style||'')?undefined:value;drawCanvas();renderStyle();});
+  $('mock-style-cancel').addEventListener('click',()=>{cancelStylePreview();$('mock-style').focus();});
+  $('mock-style-bar').addEventListener('keydown',e=>{if(e.key==='Escape'&&!e.isComposing){e.preventDefault();cancelStylePreview();$('mock-style').focus();}});
+  $('mock-style').addEventListener('keydown',e=>{if(e.key==='Escape'&&state.stylePreview!==undefined){e.preventDefault();cancelStylePreview();}});
+  $('mock-style-apply').addEventListener('click',async()=>{
+    const style=state.stylePreview;if(style===undefined || !state.data?.mock)return;
+    const confirmed=state.data.mock.payload.screens.filter(s=>approved(s.id)).length;
+    const again=confirmed?` 확정된 화면 ${confirmed}개 중 미해결 수정 요청이 없는 화면은 다시 확정됩니다.`:'';
+    const yes=await (UI?UI.confirmAction('목업 스타일을 바꿀까요?',`${styleName(style)}(으)로 새 목업 버전을 만듭니다. 의견은 모두 옮깁니다.${again} 인계한 프로젝트는 바꿀 수 없습니다.`,'새 버전 만들기',{danger:false}):Promise.resolve(window.confirm('목업 스타일을 바꿀까요?')));
+    if(!yes)return;
+    const done=await mutate('mock-style',{revision:state.data.mock.revision,style},{message:`목업 스타일을 ${styleName(style)}(으)로 바꾼 새 버전을 만들었습니다.`});
+    if(done){state.stylePreview=undefined;renderStyle();$('mock-style').focus();}
+  });
+  $('new-review').addEventListener('click',()=>mutate('mock-save',{}, {message:'새 검토 버전을 만들었습니다. 열린 의견을 이어서 검토해주세요.'}));
   $('document-body').addEventListener('input',()=>{state.specDraft.documents[state.document]=$('document-body').value;markSpec();});
   $('document-filter')?.addEventListener('input',renderDocList);
   $('document-toggle').addEventListener('click',()=>{state.preview=!state.preview;renderDocument();});
@@ -530,6 +731,139 @@
   $('spec-revisions').addEventListener('change',async()=>{if(await confirmDiscard())load(state.data.project.id,null,$('spec-revisions').value);else $('spec-revisions').value=state.data.spec.revision;});
   $('revisions').addEventListener('change',async()=>{if(await confirmDiscard())load(state.data.project.id,$('revisions').value);else $('revisions').value=state.data.mock.revision;});
   $('approve-screen').addEventListener('click',()=>mutate('screen-approve',{screen:state.screen,note:$('approval-note').value},{message:'이 화면을 확정했습니다. 모든 화면이 확정되면 개발 인계를 받을 수 있습니다.'}));
+  // Wording edit ------------------------------------------------------------------------
+  function wordingAvailable() {
+    const spec=state.data?.spec;
+    return !!spec?.approved && !state.history && !state.specDirty && !live() && !state.pending && spec.revision===state.data.project.spec_revision && (!state.data.mock || current());
+  }
+  function wordingContext() {return JSON.stringify([state.data?.project.id,state.data?.project.version,state.data?.spec?.revision,state.data?.mock?.revision,state.history,state.specDirty,wording.pairs]);}
+  function wordingError(message) {const box=$('wording-error');box.textContent=message||'';box.hidden=!message;}
+  function invalidateWording() {
+    wording.generation++;wording.pending=false;wording.preview=null;wording.previewContext='';
+    $('wording-confirm').checked=false;$('wording-result').replaceChildren();
+  }
+  function syncWording() {
+    const available=wordingAvailable();
+    const reason=!state.data?.spec?.approved?'명세서를 확정한 뒤 문구를 고칠 수 있습니다.':state.history?'최신 버전에서 고칠 수 있습니다.':state.specDirty?'명세서 수정 내용을 먼저 저장해주세요.':'';
+    ['wording-open-spec','wording-open-mock'].forEach(id=>{$(id).disabled=!available;$(id).title=available?'':reason;});
+    if(wording.preview && wording.previewContext!==wordingContext())invalidateWording();
+    const shown=wording.open && ['spec','mock'].includes(state.step);
+    $('wording-panel').hidden=!shown;
+    if(shown && !available && !state.pending && !live()){wording.open=false;$('wording-panel').hidden=true;}
+    const busy=wording.pending || state.pending || !available;
+    $('wording-preview').disabled=busy;$('wording-add').disabled=busy || wording.pairs.length>=20;
+    $('wording-pairs').querySelectorAll('input,button').forEach(e=>{e.disabled=wording.pending || state.pending;});
+    $('wording-confirm').disabled=busy || !wording.preview;
+    $('wording-apply').disabled=busy || !wording.preview || !$('wording-confirm').checked;
+  }
+  function renderWordingPairs() {
+    const box=$('wording-pairs');box.replaceChildren();
+    wording.pairs.forEach((pair,index)=>{
+      const row=make('div',undefined,'wording-pair');
+      [['old','찾을 문구'],['new','바꿀 문구']].forEach(([key,label])=>{
+        const field=make('div',undefined,'field'),name=make('label',label+' '+(index+1)),input=make('input');
+        input.id=`wording-${key}-${index}`;name.htmlFor=input.id;input.maxLength=200;input.value=pair[key];input.autocomplete='off';
+        input.addEventListener('input',()=>{pair[key]=input.value;invalidateWording();wordingError('');syncWording();});
+        input.addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.isComposing){e.preventDefault();previewWording();}});
+        field.append(name,input);row.append(field);
+      });
+      const remove=make('button','삭제','ghost sm');remove.type='button';remove.setAttribute('aria-label',`문구 ${index+1} 삭제`);remove.hidden=wording.pairs.length<2;
+      remove.addEventListener('click',()=>{wording.pairs.splice(index,1);invalidateWording();renderWordingPairs();syncWording();$('wording-old-'+Math.min(index,wording.pairs.length-1)).focus();});
+      row.append(remove);box.append(row);
+    });
+  }
+  const WHERE={requirement:'요구사항',screen:'화면',mock_screen:'목업 화면',element:'화면 요소',question:'확인 질문',document:'문서'};
+  const FIELD={title:'이름',description:'설명',acceptance:'수용 기준',purpose:'목적',label:'요소 이름',text:'표시 글',placeholder:'입력 안내',options:'선택지',columns:'표 열',rows:'샘플 값',source_quote:'기획서 근거',question:'질문',answer:'답변'};
+  function place(item) {return [WHERE[item.where]||item.where,item.screen,item.id,FIELD[item.field]||item.field].filter(Boolean).join(' · ');}
+  function beforeAfter(before,after) {
+    const box=make('div',undefined,'wording-diff');box.append(make('span',before,'wording-before'),make('span','→','wording-arrow'),make('span',after,'wording-after'));return box;
+  }
+  function section(title,items,render) {
+    if(!items.length)return null;
+    const box=make('section',undefined,'wording-section'),list=make('ul');box.append(make('h3',title));
+    items.forEach(item=>{const li=make('li');render(li,item);list.append(li);});box.append(list);return box;
+  }
+  function renderWordingResult() {
+    const p=wording.preview,box=$('wording-result');box.replaceChildren();if(!p)return;
+    if(p.handed_off)box.append(make('p','이미 개발로 인계한 프로젝트입니다. 적용한 뒤 요구사항 변경 화면에서 ‘Studio 문구 수정 불러오기’로 개발 쪽에 반영합니다.','wording-handed'));
+    box.append(make('p',`바뀌는 곳 ${p.replaced}곳 · 명세서 ${p.spec_changed?'새 버전':'그대로'} · 목업 ${state.data?.mock?'새 버전':'없음'}`,'wording-summary'));
+    [
+      section('바뀌는 칸',p.changes,(li,c)=>{li.append(make('strong',place(c)),beforeAfter(c.before,c.after));}),
+      section('바뀌는 문서',p.documents,(li,d)=>{
+        li.append(make('strong',`${d.name} · ${d.count}곳`));
+        const spot=x=>beforeAfter('…'+x.before+'…','…'+x.after+'…');
+        d.samples.slice(0,5).forEach(x=>li.append(spot(x)));
+        if(d.samples.length>5){const more=make('details'),summary=make('summary',`나머지 ${d.samples.length-5}곳 보기`);more.append(summary);d.samples.slice(5).forEach(x=>more.append(spot(x)));li.append(more);}
+      }),
+      section('찾았지만 바꾸지 않는 곳',p.excluded,(li,x)=>{li.textContent=`${place(x)} · ${x.count}곳 · ${x.reason}`;}),
+      section('다시 확정되는 화면',p.screens.filter(s=>s.restamp),(li,s)=>{li.textContent=s.title;}),
+      section('다시 확정해야 하는 화면',p.screens.filter(s=>!s.restamp),(li,s)=>{li.textContent=`${s.title} · ${s.reason}`;}),
+      section('인계 전에 처리할 독립 검토 지적',p.handoff_findings,(li,f)=>{li.textContent=f.title;}),
+    ].forEach(part=>{if(part)box.append(part);});
+  }
+  async function previewWording() {
+    if(!wordingAvailable() || wording.pending)return;
+    const pairs=wording.pairs.filter(p=>p.old!==''||p.new!=='');
+    if(!pairs.length){wordingError('찾을 문구를 적어주세요.');$('wording-old-0').focus();return;}
+    invalidateWording();wordingError('');
+    const generation=wording.generation,context=wordingContext();
+    wording.pending=true;syncWording();
+    try {
+      const value=await api('wording-preview',{id:state.data.project.id,version:state.data.project.version,pairs});
+      if(generation!==wording.generation || context!==wordingContext())return;
+      wording.preview=value.preview;wording.previewContext=context;renderWordingResult();
+    } catch(error) {if(generation===wording.generation)wordingError(error.message);}
+    finally {if(generation===wording.generation){wording.pending=false;syncWording();}}
+  }
+  function openWording(opener) {
+    if(!wordingAvailable())return;
+    wording.open=true;wording.opener=opener;renderWordingPairs();syncWording();$('wording-old-0').focus();
+  }
+  function closeWording() {
+    wording.open=false;invalidateWording();wordingError('');syncWording();
+    if(wording.opener && !wording.opener.disabled)wording.opener.focus();
+  }
+  document.querySelectorAll('[data-wording-open]').forEach(b=>b.addEventListener('click',()=>openWording(b)));
+  $('wording-close').addEventListener('click',closeWording);
+  $('wording-panel').addEventListener('keydown',e=>{if(e.key==='Escape'&&!e.isComposing){e.preventDefault();closeWording();}});
+  $('wording-add').addEventListener('click',()=>{if(wording.pairs.length>=20)return;wording.pairs.push({old:'',new:''});invalidateWording();renderWordingPairs();syncWording();$('wording-old-'+(wording.pairs.length-1)).focus();});
+  $('wording-preview').addEventListener('click',previewWording);
+  $('wording-confirm').addEventListener('change',syncWording);
+  $('wording-apply').addEventListener('click',async()=>{
+    const p=wording.preview;if(!p || !$('wording-confirm').checked || wording.previewContext!==wordingContext())return;
+    const pairs=p.pairs,before=state.data?.project.version;
+    const done=await mutate('wording-apply',{pairs,preview:p.digest,confirmed:true},{message:`문구를 고친 새 버전을 확정했습니다. 다시 확정한 화면 ${p.screens.filter(s=>s.restamp).length}개.`,result:showWordingFollowup});
+    // Applied even when only the project list refresh afterwards failed (the version moved on).
+    if(done || state.data?.project.version!==before){wording.pairs=[{old:'',new:''}];closeWording();}
+    else {invalidateWording();wordingError('적용하지 못했습니다. 위 안내를 확인하고 다시 미리보기 해주세요.');syncWording();}
+  });
   window.addEventListener('beforeunload',e=>{if(unsaved()){e.preventDefault();e.returnValue='';}});
-  refreshProjects().then(async projects=>{const id=new URLSearchParams(location.search).get('project_id')||lastProject(projects||[]);if(id)await load(id);syncButtons();}).catch(e=>notice('Studio를 불러오지 못했습니다. '+e.message,true));
+  // Back/forward: the same project only changes the step (drafts and past-version views stay); another
+  // project asks before unsaved input is dropped, and a cancel steps the history back where it was.
+  let loadingPid=null;  // a project being opened by back/forward
+  function moveTo(index){const here=history.state?.i??0;if(here===index)return;expected=index;history.go(index-here);}
+  window.addEventListener('popstate',async e=>{
+    const here=e.state?.i??0;
+    if(expected!==null){const done=here===expected;expected=null;if(done)return;}
+    if(popBusy)return;  // a confirmation is open: it settles the history when answered
+    const q=new URLSearchParams(location.search),pid=q.get('project_id')||'';
+    if(pid!==(state.data?.project.id||'')){
+      popBusy=true;
+      let ok=false;
+      try{ok=await confirmDiscard();}finally{popBusy=false;}
+      if(!ok){moveTo(navIndex);return;}
+      // Answered: open whatever entry the history is on now (more moves may have happened).
+      const now=new URLSearchParams(location.search),nowPid=now.get('project_id')||'';
+      navIndex=history.state?.i??0;urlReady=false;
+      const gen=studioLoadGeneration+1;loadingPid=nowPid||null;
+      try{if(nowPid){$('projects').value=nowPid;await load(nowPid);}else reset();}finally{urlReady=true;if(loadingPid===(nowPid||null))loadingPid=null;}
+      if(studioLoadGeneration!==gen)return;  // another move took over while it loaded
+      applyAddress(now);
+      return;
+    }
+    // Same project as on screen: a load of another project still on its way is dropped.
+    if(loadingPid){loadingPid=null;studioLoadGeneration++;$('projects').value=state.data?.project.id||'';poll();}
+    navIndex=here;applyAddress(q);
+  });
+  refreshProjects().then(async projects=>{const q=new URLSearchParams(location.search),id=q.get('project_id')||lastProject(projects||[]);if(id)await load(id);syncButtons();navIndex=history.state?.i??0;urlReady=true;applyAddress(q);}).catch(e=>notice('Studio를 불러오지 못했습니다. '+e.message,true));
 })();

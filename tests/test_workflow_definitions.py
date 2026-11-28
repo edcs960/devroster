@@ -103,3 +103,16 @@ def test_v1_database_migrates_preserving_existing_projects(tmp_path):
         ]
         == "old"
     )
+
+
+def test_definitions_for_a_folder_build_their_own_runtime(tmp_path):
+    """What WorkflowDefinitions(root) did before the runtime stopped being built inside it."""
+    from agent_dev.adapters.workflow_services import definitions
+
+    WorkflowRuntime(tmp_path).store.register_project("P", "Project", {"repositories": {"app": {"path": "."}}})
+    service = definitions(tmp_path)
+    assert isinstance(service.runtime, WorkflowRuntime)
+    assert len(service.presets()) == len(PRESET_ROLES)
+    assert service.list("P") == []
+    with pytest.raises(TypeError):
+        WorkflowDefinitions(tmp_path)  # type: ignore[misc]  # a folder alone is no longer accepted

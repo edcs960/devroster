@@ -747,16 +747,35 @@ def dispatch(args):
             write_json(path, config)
             return flags
     if namespace == "project":
+        # read once: the checked profile is the stored one
+        profile = read_json(args.profile) if action in {"register", "profile"} else {}
+        if action in {"register", "profile"}:
+            # Repository paths are resolved against the source folder at run time, as here (T-30).
+            from agent_dev.adapters.project_roots import protected_root_problem
+            from agent_dev.adapters.workspace_locator import workspace_locations
+
+            source = workspace_locations(root).source_root
+            repositories = profile.get("repositories") if isinstance(profile, dict) else None
+            folders = [source]
+            if isinstance(repositories, dict):
+                folders += [
+                    source / str(b.get("path", "")) for b in repositories.values() if isinstance(b, dict)
+                ]
+            for folder in folders:
+                problem = protected_root_problem(folder)
+                if problem:
+                    raise DomainError(ErrorCode.INVALID_INPUT, problem)
+            from agent_dev.adapters.repository_trust import check_profile
+
+            check_profile(profile)  # D-32: absent or {"untrusted": true}
         if action == "register":
-            store.register_project(args.project_id, args.project_id, read_json(args.profile))
+            store.register_project(args.project_id, args.project_id, profile)
             return {"project_id": args.project_id}
         if action == "profile":
             row = store.db.rows("SELECT version FROM projects WHERE id=?", (args.project_id,))
             if not row:
                 raise DomainError(ErrorCode.INVALID_INPUT, "Unknown project; register it first.")
-            version = store.revise_profile(
-                args.project_id, read_json(args.profile), row[0]["version"]
-            )
+            version = store.revise_profile(args.project_id, profile, row[0]["version"])
             return {
                 "project_id": args.project_id,
                 "profile_version": version,
@@ -798,13 +817,16 @@ def dispatch(args):
         ids = [
             r["id"] for r in store.db.rows("SELECT id FROM tasks WHERE plan_id=?", (args.plan_id,))
         ]
-        return {
-            "plan_id": args.plan_id,
-            "snapshots": {
-                task_id: store.create_snapshot(task_id, runtime.resolve_snapshot(task_id))
-                for task_id in ids
-            },
+        snapshots = {
+            task_id: store.create_snapshot(task_id, runtime.resolve_snapshot(task_id))
+            for task_id in ids
         }
+        # D-03: approval goes ahead; an API model without a price is only reported.
+        from agent_dev.adapters import approval_prices, repository_trust
+
+        return repository_trust.annotate(approval_prices.annotate(
+            {"plan_id": args.plan_id, "snapshots": snapshots}, approval_prices.approved(store, ids)
+        ), repository_trust.approved_warning(store, ids))  # fmt: skip
     if namespace == "task":
         if action == "show":
             return asdict(store.task(args.task_id))
@@ -818,7 +840,17 @@ def dispatch(args):
             from agent_dev.adapters.preparation import require_ai
 
             require_ai(root)  # Refuse before anything is created when AI runs are not allowed.
+            from agent_dev.adapters.secrets import require_readable
+
+            require_readable(root)  # D-20: refuse before the task (and its masked text) is created
             created = quick_fix.create(runtime, args.module, args.title, description, args.actor, args.project)
+            from agent_dev.adapters import approval_prices
+
+            # D-03: reported, never blocking.
+            created = approval_prices.annotate(created, approval_prices.approved(store, [created["task_id"]]))
+            from agent_dev.adapters import repository_trust
+
+            created = repository_trust.annotate(created, repository_trust.approved_warning(store, [created["task_id"]]))
             request_id = args.request_id or uuid.uuid4().hex
             run = runtime.execute(
                 created["task_id"],
@@ -923,8 +955,12 @@ def dispatch(args):
                     "SELECT COUNT(*) AS n FROM notification_outbox WHERE state='pending'"
                 )[0]["n"],
             }
+        from agent_dev.adapters import workspace_trust
         from agent_dev.adapters.notifications import DiscordOutboxSender
         from agent_dev.adapters.tool_gateway import ToolGateway
+
+        # The folder's DB picks the channel and the variable sent as the token (T-94, D3).
+        workspace_trust.require(root, "알림 발송")
 
         connection = ToolGateway(store).connection(policy.get("connection_id", ""))
         channel = policy.get("channel_id", "")
@@ -939,7 +975,11 @@ def dispatch(args):
             raise DomainError(
                 ErrorCode.POLICY_VIOLATION, "Notification connection and channel grant required."
             )
-        sender = DiscordOutboxSender(channel, connection.credential_ref)
+        from agent_dev.adapters.secrets import require_readable
+
+        # D-20: events recorded while a value was unreadable were masked with a short list;
+        # mask again with the complete one, or send nothing.
+        sender = DiscordOutboxSender(channel, connection.credential_ref, masks=require_readable(root))
 
         def scoped_sender(key, payload):
             belongs = payload.get("project_id") == args.project_id
@@ -983,7 +1023,7 @@ def dispatch(args):
         if action == "query":
             return rc.query(cdb, {"project_id": args.project_id, "state": args.state, "limit": args.limit, "offset": args.offset})
         if action == "detail":
-            return rc.detail(cdb, args.change_id, args.project_id or None)
+            return rc.detail(cdb, args.change_id, args.project_id or None, root)
         if action in {"preview", "propose"}:
             selection = read_json(args.selection) if args.selection else {}
             selection.update(project_id=args.project_id, source_import_id=args.source_import_id, reason=args.reason, actor=args.actor)

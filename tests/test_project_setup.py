@@ -517,7 +517,7 @@ def test_interactive_wizard_uses_shared_service(tmp_path, monkeypatch):
     monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
     monkeypatch.setattr("builtins.input", lambda prompt: "")
     monkeypatch.setattr(
-        "agent_dev.adapters.project_setup.auth_probe", lambda provider, command: True
+        "agent_dev.adapters.cli_auth.auth_probe", lambda provider, command: True
     )
     result = wizard(tmp_path)
     assert result["settings"]["revision"] == 1
@@ -665,7 +665,7 @@ def test_first_project_makes_its_ai_tools_the_shared_ones(tmp_path, monkeypatch)
     from agent_dev.adapters.global_ai import GlobalAi
 
     monkeypatch.setattr(
-        "agent_dev.adapters.project_setup.auth_probe", lambda *_: {"state": "unknown"}
+        "agent_dev.adapters.cli_auth.auth_probe", lambda *_: {"state": "unknown"}
     )
     first = tmp_path / "first"
     first.mkdir()

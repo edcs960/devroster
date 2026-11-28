@@ -80,7 +80,7 @@ def test_drift_check_compares_requirements_with_the_diff(workspace, monkeypatch)
             ]
         }
 
-    monkeypatch.setattr(drift_check, "reviewer", lambda config_root, developer: ("claude_cli", "m", {}))
+    monkeypatch.setattr(drift_check, "reviewer", lambda config_root, developer, trust=None: ("claude_cli", "m", {}))
     result = drift_check.start(root, repo.db, task_id, generator=reviewer, wait=True)
     assert seen["kind"] == "drift" and seen["data"]["requirements"][0]["id"] == "REQ-001"
     assert seen["data"]["requirements"][0]["acceptance"][0]["id"] == "REQ-001:AC-01"
@@ -94,6 +94,29 @@ def test_drift_check_compares_requirements_with_the_diff(workspace, monkeypatch)
     assert after["latest"]["open_high"] == 0
     usage = [json.loads(r["payload_json"]) for r in repo.db.rows("SELECT payload_json FROM events WHERE kind='RunnerUsage' AND aggregate_id=?", (task_id,))]
     assert any(u["phase_id"] == "drift" and u["usage"] == {"input_tokens": 500, "output_tokens": 50} for u in usage)
+
+
+def test_drift_calls_keep_their_own_time_and_count_toward_budget_alerts(workspace, monkeypatch):
+    import time
+
+    from agent_dev.adapters.state.sqlite.store import WorkflowRepository
+
+    root, repo, task_id = handed_off_task(workspace)
+    alerts, called = [], {}
+
+    def reviewer(kind, data, provider, model, workdir, grant):
+        grant["usage_sink"](provider, model, {"input_tokens": 5}, failed=True)
+        called["at"] = time.time()
+        time.sleep(0.05)  # the check goes on after the call
+        raise RuntimeError("reviewer stopped")
+
+    monkeypatch.setattr(drift_check, "reviewer", lambda config_root, developer, trust=None: ("claude_cli", "m", {}))
+    monkeypatch.setattr(WorkflowRepository, "record_usage_thresholds", lambda self, task, policy: alerts.append(task))
+    drift_check.start(root, repo.db, task_id, generator=reviewer, wait=True)
+    (record,) = [json.loads(r["payload_json"]) for r in repo.db.rows(
+        "SELECT payload_json FROM events WHERE kind='AICallUsage' AND aggregate_id=?", (task_id,))]  # fmt: skip
+    assert record["failed"] is True and record["purpose"] == "drift" and record["recorded_at"] <= called["at"]
+    assert alerts == [task_id]
 
 
 def test_criteria_carry_their_named_test_and_unnamed_ones_are_counted():
@@ -128,7 +151,7 @@ def test_the_reviewer_and_the_screen_see_which_test_checks_each_criterion(worksp
             ]
         }
 
-    monkeypatch.setattr(drift_check, "reviewer", lambda config_root, developer: ("claude_cli", "m", {}))
+    monkeypatch.setattr(drift_check, "reviewer", lambda config_root, developer, trust=None: ("claude_cli", "m", {}))
     result = drift_check.start(root, repo.db, task_id, generator=reviewer, wait=True)
     assert seen["data"]["requirements"][0]["acceptance"][0]["test"] == "tests/test_acceptance.py::test_acceptance"
     assert result["criteria"]["named"] == 1 and "REQ-001:AC-01" not in result["criteria"]["unnamed"]
@@ -142,7 +165,7 @@ def test_a_failed_reviewer_is_reported_without_provider_output(workspace, monkey
     def broken(*_args):
         raise RuntimeError("raw provider output with secrets")
 
-    monkeypatch.setattr(drift_check, "reviewer", lambda config_root, developer: ("codex_cli", "m", {}))
+    monkeypatch.setattr(drift_check, "reviewer", lambda config_root, developer, trust=None: ("codex_cli", "m", {}))
     result = drift_check.start(root, repo.db, task_id, generator=broken, wait=True)
     assert result["failure"] and "secrets" not in result["failure"] and result["latest"] is None
 
@@ -213,7 +236,7 @@ def gated(runtime, monkeypatch, mode, findings):
 
     requirement = {"id": "REQ-001", "title": "t", "description": "d", "acceptance": [{"id": "REQ-001:AC-01", "text": "a"}]}
     monkeypatch.setattr(drift_check, "requirements", lambda db, task_id: [requirement])
-    monkeypatch.setattr(drift_check, "reviewer", lambda config_root, developer: ("claude_cli", "m", {}))
+    monkeypatch.setattr(drift_check, "reviewer", lambda config_root, developer, trust=None: ("claude_cli", "m", {}))
     monkeypatch.setattr(generation, "cli_generate", reviewer)
     return calls
 

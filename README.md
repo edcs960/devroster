@@ -2,7 +2,7 @@
 
 **기획서 한 장에서 검증된 코드까지 — 내 컴퓨터에서, 이미 쓰고 있는 AI 도구로.**
 
-> **English summary** — DevRoster is a local development workbench. You write a plan document; it drafts specifications and clickable mockups, and after you approve them it runs a roster of AI roles (planner, architect, developer, QA, reviewer, …) through the AI CLIs you already use — Codex, Claude Code, Gemini — in isolated Git worktrees. Every task runs from an approved snapshot, must pass your own test and build commands, and finishes with a local fast-forward merge or a GitHub pull request. Everything stays on your machine. The UI and docs are in Korean.
+> **English summary** — DevRoster is a local development workbench. You write a plan document; it drafts specifications and clickable mockups, and after you approve them it runs a roster of AI roles (planner, architect, developer, QA, reviewer, …) through the AI CLIs you already use — Codex, Claude Code, Gemini — in isolated Git worktrees. Every task runs from an approved snapshot, must pass your own test and build commands, and finishes with a local fast-forward merge or a GitHub pull request. Everything stays on your machine. The UI and docs are in Korean. Use it only on repositories you trust: verification commands are not sandboxed yet, and in trusted repositories Codex CLI file reads are not restricted.
 
 | 한눈에 | 내용 |
 |---|---|
@@ -10,6 +10,8 @@
 | 어디서 | 내 컴퓨터에서만 실행 (서버·계정 불필요) |
 | 무엇으로 | 이미 쓰는 AI CLI(Codex·Claude Code·Gemini) 또는 API 키 |
 | 저장 위치 | 프로젝트의 `.agent-dev/`, 작업 산출물은 `output/` |
+
+> **⚠️ 신뢰하는 저장소에서만 쓰세요.** 검증 명령(테스트·빌드)은 아직 격리 없이 내 계정으로 실행되고, 기본 설정에서 Codex CLI는 작업 폴더 밖 파일도 읽을 수 있습니다. 자세한 내용은 [남은 위험](#남은-위험).
 
 **목차**
 
@@ -58,12 +60,12 @@
 |---|---|
 | **기획** | 기획서 템플릿 · SI 표준 명세 문서 자동 생성(필수 13종 + 선택 9종) · 목업 생성 · 요소별 코멘트·화면 확정 · **명세 독립 검토(무맥락 AI 리뷰어·지적 관리·확정 관문·검토 AI 성적표)** · 개발 인계 |
 | **실행** | 승인 snapshot · 역할 기반 Workflow(편집 가능한 DAG) · 세션 묶음 실행 · 작업 전용 worktree · 다중 저장소(프론트·백엔드) 분할 |
-| **검증** | 모듈별 검증 명령 · 실패 시 자동 재진입 · 변경 검토 화면(코드·화면 캡처) · **요구사항 드리프트 검사(코드 diff 대조, 검증 관문 연결)** · 요구사항↔테스트 추적 · 요구사항 변경 영향 분석 |
-| **AI 도구** | Codex·Claude·Gemini CLI(앱 전용 로그인) · OpenAI·Claude·Gemini·Grok·K-EXAONE API · OpenAI 호환·로컬 모델(Ollama) · 작업 난이도별 모델·추론 강도 자동 선택 |
+| **검증** | 모듈별 검증 명령 · 실패 시 자동 재진입 · 변경 검토 화면(코드·화면 캡처) · **요구사항 드리프트 검사(코드 diff 대조, 검증 관문 연결)** · 요구사항↔테스트 추적 · 요구사항 변경 영향 분석 · **납품 문서(시험 실행·수용 기준 근거 결과서, AI 초안 4종 확정, 인계 기준 ZIP)** |
+| **AI 도구** | Codex·Claude·Gemini CLI(앱 전용 로그인, Gemini는 API 키·Google Cloud) · OpenAI·Claude·Gemini·Grok·K-EXAONE API · OpenAI 호환·로컬 모델(Ollama) · 작업 난이도별 모델·추론 강도 자동 선택 |
 | **지식·연동** | 승인 기반 프로젝트 위키 · 역할별 스킬 묶음 · MCP 도구 연결 카탈로그(stdio 실행 승인) · Stitch·Figma 디자인 참고 · 슬랙 연동(봇 명령 격리) |
 | **프로젝트 AI 규칙** | `.ai/`의 규칙·스킬·훅을 모든 AI 도구(CLI·API)와 Studio에 같게 적용 · CLAUDE.md·AGENTS.md·GEMINI.md 자동 동기화 · 승인한 훅만 실행 |
-| **보안·격리** | **저장소 설정 신뢰(외부 설정 자동 실행 차단)** · **프로세스 실행 격리(환경변수 화이트리스트)** · **로컬 세션 쿠키 보호** · **Linux 설정 DB 교체 감지(생성 시각 대조)** · **공통 인증 값 OS 저장소 보관(macOS 키체인)** |
-| **운영** | 사용량·진행 현황 대시보드(`/usage`, 토큰·예상 비용·완료율 자동 갱신) · 공개 가격표 기반 API 비용 추정·프로젝트 환율 · 작업 폴더 정리 화면 · 백업·복원 · 저장 위치 이전 · 데스크톱 앱 빌드 |
+| **보안·격리** | **저장소 설정 신뢰(외부 설정 자동 실행 차단)** · **프로세스 실행 격리(환경변수 화이트리스트)** · **로컬 세션 쿠키 보호** · **Linux 설정 DB 교체 감지(생성 시각 대조)** · **공통 인증 값·프로젝트 환경변수 OS 저장소 보관(macOS 키체인)** · **AI CLI 민감 경로 차단(Claude·Gemini)** · **Git 무시 파일 변경 감시** · **신뢰하지 않는 저장소(Codex 제외)** |
+| **운영** | 사용량·진행 현황 대시보드(`/usage`, 토큰·예상 비용·완료율 자동 갱신) · 공개 가격표 기반 토큰별(입력·출력·캐시 읽기·캐시 생성) 비용 추정·구독형·종량제 구분(구분 이후 승인한 작업의 예산은 종량제만)·프로젝트 환율 · 작업 폴더 정리 화면 · 백업·복원 · 저장 위치 이전 · 데스크톱 앱 빌드 |
 
 ## 요구 사항
 
@@ -71,7 +73,7 @@
 |---|---|
 | **실행 환경** | Python 3.11 이상, Git |
 | **AI 도구** | 아래 [지원 AI 도구](#지원-ai-도구) 중 하나 이상 |
-| **운영체제** | macOS, Linux, Windows |
+| **운영체제** | macOS(전체 테스트), Linux·Windows(자동 테스트만, 실제 사용 미확인) |
 | **개발 대상** | Git 저장소이고 첫 커밋이 있어야 하는 프로젝트 |
 
 - **AI 도구 하나 이상**: [Codex CLI](https://github.com/openai/codex), [Claude Code](https://docs.anthropic.com/en/docs/claude-code), [Gemini CLI](https://github.com/google-gemini/gemini-cli) 중 하나(파일 수정이 가능한 개발 역할에 필요), 또는 API 키(명세·목업 생성과 텍스트 단계에 사용)
@@ -142,6 +144,8 @@ ln -s "$PWD/.venv/bin/devroster" ~/.local/bin/devroster   # 예시
 devroster app --root /path/to/my-project
 ```
 
+`--root`에는 프로젝트 저장소 폴더를 지정합니다. 홈 폴더, DevRoster 관리 폴더, 로그인 폴더(`.ssh`·`.aws` 등)는 프로젝트로 쓸 수 없습니다([설정 가이드 1단계](docs/setup-user-guide.md#1단계--프로젝트)).
+
 브라우저가 열리면 순서대로 진행합니다.
 
 | # | 화면 | 할 일 |
@@ -158,19 +162,21 @@ devroster app --root /path/to/my-project
 
 ## 화면
 
-`devroster app` 하나로 모든 화면을 씁니다. 왼쪽 **☰ 전체 메뉴**에서 이동합니다.
+`devroster app` 하나로 모든 화면을 씁니다. 왼쪽 **☰ 전체 메뉴**에서 이동합니다. 메뉴는 화면이 영향을 주는 범위로 묶여 있습니다.
 
-| 화면 | 하는 일 |
-|---|---|
-| 프로젝트 홈 `/home` | 다음 할 일과 준비 상태 |
-| Studio `/studio` | 기획서 → 명세서 → 목업 → 화면 확정 → 개발 인계 |
-| 개발 흐름 `/workflows` | 역할 순서·단계 편집, 프리셋, 버전 비교 |
-| 작업실 `/agent` | 작업 상태·검증 결과 확인, 실행·재개·검증·게시·완료, 실행 기록 (이전 개발 현황 `/dashboard` 주소는 이 화면으로 이동) |
-| 사용량·진행 현황 `/usage` | 작업 진행 상태와 완료율, 기간별 AI 호출·토큰·예상 비용(도구·모델·역할·작업·일별), Studio 기획 생성과 그 기획으로 만든 작업을 합친 기획별 사용량 |
-| 변경 검토 `/review` | 파일별 변경, 화면 캡처, 코드·화면 검토 결정 |
-| 요구사항 근거·변경 `/traceability` `/changes` | 요구사항과 테스트 연결, 변경 영향과 후속 작업 |
-| 소스 탐색 `/source` | 코드 검색, 관계 그래프(Graphify 선택) |
-| 설정 `/setup` `/ai` `/integrations` `/references` `/wiki` `/messengers` | 프로젝트, AI 도구, MCP 연결, 디자인 참고, 위키 승인, 슬랙 연동 |
+| 묶음 | 화면 | 하는 일 |
+|---|---|---|
+| 홈 | 프로젝트 홈 `/home` | 다음 할 일과 준비 상태 |
+| 기획 | Studio `/studio` | 기획서 → 명세서 → 목업 → 화면 확정 → 개발 인계 |
+| 개발 | 작업실 `/agent` | 작업 상태·검증 결과 확인, 실행·재개·검증·게시·완료, 개발 흐름 단계 승인, 실행 기록 (이전 개발 현황 `/dashboard` 주소는 이 화면으로 이동). `?task=작업ID`로 작업을 바로 엽니다 |
+| 개발 | 변경 검토 `/review` | 파일별 변경, 화면 캡처, 코드·화면 검토 결정 |
+| 개발 | 요구사항 `/traceability` `/changes` | 화면 위 **근거 / 변경** 탭: 요구사항과 테스트 연결, 변경 영향과 후속 작업 |
+| 개발 | 납품 문서 `/deliverables` | 데이터 전환·총괄시험 계획·사용자·운영자 지침서 초안 만들기·확정, 시험 결과서와 함께 ZIP으로 내려받기 |
+| 개발 | 위키 승인 `/wiki` | 재발 방지·테스트 지식 검토 |
+| 개발 | 소스 탐색 `/source` | 코드 검색, 관계 그래프(Graphify 선택) |
+| 개발 | 사용량·진행 `/usage` | 작업 진행 상태와 완료율, 기간별 AI 호출·토큰·예상 비용(도구·모델·역할·작업·일별), Studio 기획 생성과 그 기획으로 만든 작업을 합친 기획별 사용량 |
+| 이 프로젝트 설정 | 프로젝트 설정 `/setup`, 개발 흐름 정의 `/workflows`, 외부 도구 연결 `/integrations`, 화면 참고 자료 `/references` | 폴더·사용할 AI·AI 지침(스킬·규칙)·개발 환경을 단계별 저장, 역할 순서·단계 편집과 프리셋(정의 탭)·작업별 실행 상태(실행 탭), MCP 연결과 공통 연결 사용(버전·자료 범위·도구·인증 선택), Stitch·Figma 참고(Studio 기획 버전·개발 흐름에 따로 적용)와 확정 디자인 |
+| 모든 프로젝트 공통 | AI 도구 `/ai`, 공통 설정 `/settings`, 메신저 연결 `/messengers` | AI 도구 로그인·모델·추론 강도·작업별 자동 선택·API 키, 공통 기본값·API 가격 목록 자동 갱신·프로젝트 반영(미리보기 후 확인)·공통 연결 정의·새 버전·비활성화와 유지관리(저장 위치 이전·작업 폴더 정리) 탭, 슬랙 연동(봇 토큰은 공통, 채널·명령·리스너는 프로젝트별) |
 
 **어디서 시작할까**
 
@@ -210,7 +216,7 @@ devroster app --root /path/to/my-project
 
 | 도구 | 준비할 것 | 쓰이는 곳 |
 |---|---|---|
-| **Codex / Claude / Gemini CLI** | 설치, 앱 전용 로그인 | 개발 역할(파일 읽기·수정), Studio 생성 |
+| **Codex / Claude / Gemini CLI** | 설치, 앱 전용 로그인(Gemini는 API 키·Google Cloud) | 개발 역할(파일 읽기·수정), Studio 생성 |
 | **OpenAI / Claude / Gemini / Grok API** | 모델 이름, API 키 | Studio 생성, 텍스트 단계 |
 | **K-EXAONE API (LG)** | `EXAONE_API_KEY` (모델 `k-exaone_v2.5` 기본 입력) | Studio 생성, 텍스트 단계 |
 | **OpenAI 호환 API · Ollama** | 주소, 모델 이름 | Studio 생성, 텍스트 단계 |
@@ -225,12 +231,25 @@ devroster app --root /path/to/my-project
 |---|---|
 | **저장 위치** | 모든 데이터는 내 컴퓨터에 저장됩니다. 설정·DB는 프로젝트의 `.agent-dev/`(또는 관리 폴더), 작업 산출물은 `output/`에 저장됩니다. 서버나 계정이 필요 없습니다. |
 | **접속 범위 & 세션 보호** | 웹 화면은 127.0.0.1에서만 열리고, DevRoster가 연 브라우저 세션(HttpOnly, SameSite=Strict 쿠키)에만 응답합니다. 세션 쿠키가 없는 로컬 프로세스나 외부 스크립트의 API 호출을 차단합니다. 같은 컴퓨터에서 실행되는 악성 프로그램까지 완전히 격리하지는 않습니다. |
-| **저장소 설정 신뢰** | 외부에서 클론한 프로젝트의 `.agent-dev/` 설정은 사용자가 검토하고 직접 신뢰하기 전까지 AI 실행·검증·로그인이 차단됩니다(`workspace_trust`). Linux에서 파일시스템이 생성 시각(`btime`)을 주면 이를 함께 비교해, inode 번호가 다시 쓰여도 바뀐 DB 파일을 알아챕니다. |
-| **실행 환경변수 격리** | 검증 명령과 AI 코드 점검 프로세스는 시스템 기본값과 프로젝트가 승인한 환경변수(`environment_keys`)만 받습니다. 사용자 셸의 클라우드 키나 민감 정보가 AI 작성 코드에 넘어가지 않습니다. |
+| **저장소 설정 신뢰** | 외부에서 클론한 프로젝트의 `.agent-dev/` 설정은 사용자가 검토하고 직접 신뢰하기 전까지 AI 실행·검증·로그인이 차단됩니다(`workspace_trust`). Linux에서 파일시스템이 생성 시각(`btime`)을 주면 이를 함께 비교해, inode 번호가 다시 쓰여도 바뀐 DB 파일을 알아챕니다. 신뢰는 사용자가 본 목록과 폴더에 함께 오는 메신저·환경변수 파일 내용에 고정되어, 그 파일이 DevRoster 밖에서 바뀌면 다시 확인을 받습니다. 슬랙 리스너와 공통 AI 도구 전환도 신뢰한 설정에서만 동작합니다. |
+| **실행 환경변수 격리** | 검증 명령과 AI 코드 점검 프로세스는 시스템 기본값과 프로젝트가 승인한 환경변수(`environment_keys`)만 받습니다. 사용자 셸의 클라우드 키 같은 **환경변수**는 넘어가지 않지만, 검증 명령은 아직 격리 없이 실행되어 홈 폴더의 파일과 네트워크에는 접근할 수 있습니다([남은 위험](#남은-위험)). |
 | **stdio MCP 실행 승인** | stdio MCP 서버는 실행 파일 경로와 인수의 digest를 검증하여 사용자가 승인한 명령만 시작합니다. |
 | **AI CLI 격리** | AI CLI는 격리된 설정으로 실행됩니다. 개인 `~/.claude`·`~/.codex`·`~/.gemini`의 로그인·플러그인·MCP를 쓰지 않고, 개발 대상 저장소의 `CLAUDE.md`·`AGENTS.md`를 지시로 읽지 않습니다. |
-| **비밀값 관리** | 공통 API 키·토큰은 macOS에서 새로 저장할 때 로그인 키체인에 보관하고(실패하거나 `DEVROSTER_VAULT=file`이면 권한 0600 파일), 그 밖의 OS(Windows는 `DEVROSTER_VAULT=os`일 때 계정 보호 DPAPI)와 프로젝트 환경변수·OAuth 자료는 권한 0600 파일에 저장합니다. 비밀값은 화면·DB·설정 내보내기·승인 snapshot에 들어가지 않습니다. 공통 API 키·토큰은 `env:KEY` 형식으로 환경변수를 참조할 수 있습니다. |
+| **신뢰하지 않는 저장소** | 외부 코드·처음 받은 오픈소스 프로젝트는 설정의 개발·검증 단계에서 **신뢰하지 않는 저장소**로 표시할 수 있습니다. 켜면 DevRoster가 실행하는 방식으로는 작업 폴더 밖 파일 읽기가 제한되지 않는 Codex CLI를 그 프로젝트의 작업·검토·Studio·납품 문서 초안에서 쓰지 않습니다([AI 도구 가이드](docs/multi-ai-user-guide.md#신뢰하지-않는-저장소codex-제외)). 끄면(기본값) Codex CLI의 작업 폴더 밖 읽기는 제한되지 않습니다. |
+| **비밀값 관리** | 공통 API 키·토큰은 macOS에서 새로 저장할 때 로그인 키체인에 보관하고(실패하거나 `DEVROSTER_VAULT=file`이면 권한 0600 파일), 프로젝트 환경변수 값과 OAuth 액세스 토큰도 같습니다. 그 밖의 OS(Windows는 `DEVROSTER_VAULT=os`일 때 계정 보호 DPAPI)는 권한 0600 파일에 저장합니다. 비밀값은 화면·DB·설정 내보내기·승인 snapshot에 들어가지 않습니다. 공통 API 키·토큰은 `env:KEY` 형식으로 환경변수를 참조할 수 있습니다. |
 | **AI 제공자로 가는 내용** | 기획서, 명세, 역할 지시, 작업에 필요한 코드가 선택한 AI 도구로 전송됩니다. 각 제공자의 데이터 정책을 확인하세요. |
+
+### 남은 위험
+
+DevRoster는 아래를 아직 막지 못합니다. **내가 신뢰하는 저장소에서만 쓰세요.**
+
+| 위험 | 내용 |
+|---|---|
+| **검증 명령은 격리 없이 실행** | 테스트·빌드 명령과 그것이 실행하는 AI 작성 코드는 내 사용자 계정으로 돕니다. 환경변수는 승인한 것만 넘기지만, 홈 폴더의 파일과 네트워크에는 접근할 수 있습니다. 격리 실행은 다음 버전에서 다룹니다. |
+| **Codex CLI 파일 읽기** | 신뢰하는 저장소(기본값)에서는 DevRoster가 Codex CLI를 실행하는 방식으로 작업 폴더 밖 읽기를 막지 못합니다. 외부·처음 받은 코드는 **신뢰하지 않는 저장소**로 표시하세요(Codex를 쓰지 않음). Claude·Gemini의 민감 경로 차단도 각 도구의 규칙이지 OS 수준 격리는 아닙니다. |
+| **저장소 안의 지시문** | 저장소의 문서·설정·코드 주석이 AI를 속이려 할 수 있습니다. 출처를 모르는 저장소에서는 쓰지 마세요. |
+| **플랫폼** | macOS에서 전체 테스트(브라우저 포함)를 통과했고, Linux·Windows는 자동 테스트(이식 테스트 묶음)만 통과했습니다. Linux·Windows에서 실제 앱 사용은 확인하지 못했습니다. |
+| **같은 컴퓨터의 악성 프로그램** | 같은 사용자 계정으로 도는 악성 프로그램까지 막지는 않습니다. |
 
 ## 문서
 
@@ -264,7 +283,7 @@ devroster app --root /path/to/my-project
 - **코드 구조**: `agent_dev/domain`(순수 규칙) · `application`(흐름 조정) · `ports`(계약) · `adapters`(파일·DB·프로세스·외부 연동) · `ui`(웹 서버와 화면). 자세한 내용은 [아키텍처](docs/architecture.md)를 참고하세요.
 - **실제 AI 호출 확인**: `scripts/smoke_live.py --run --provider codex_cli`(또는 `claude_cli`)로 임시 저장소에서 따로 실행합니다.
 - **더 읽을 것**: 개발 환경, 코드 구조, 처음 읽을 파일, PR 규칙은 [기여 안내](CONTRIBUTING.md)에 있습니다.
-- **버그 제보와 제안**: GitHub Issues로 부탁드립니다.
+- **버그 제보와 제안**: GitHub Issues로 부탁드립니다. 보안 문제는 공개 이슈에 재현 방법을 적지 말아 주세요.
 
 ## 설치 파일 만들기
 

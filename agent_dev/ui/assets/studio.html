@@ -23,6 +23,15 @@
   <div id="job-status" role="status" class="job-status" hidden></div>
 </div>
 <main id="workspace">
+<section id="wording-panel" class="panel wording-panel" aria-labelledby="wording-title" hidden>
+  <div class="panel-heading"><div><h2 id="wording-title" tabindex="-1">문구 빠르게 고치기</h2><p>확정한 명세서와 목업에서 오타·버튼 이름 같은 문구만 한 번에 바꿉니다. ID·연결·선택지·입력값, API·DB 문서, 문서 안의 코드·다이어그램·인용·링크는 바꾸지 않습니다. 적용하면 새 버전이 만들어지고, 확정돼 있던 화면은 다시 확정됩니다.</p></div><div class="actions"><button id="wording-close" class="ghost" type="button">닫기</button></div></div>
+  <div id="wording-pairs" class="wording-pairs"></div>
+  <div class="actions wording-actions"><button id="wording-add" class="ghost sm" type="button">문구 추가</button><button id="wording-preview" type="button">미리보기</button></div>
+  <p id="wording-error" class="field-error" role="alert" hidden></p>
+  <div id="wording-result" class="wording-result" aria-live="polite"></div>
+  <div class="wording-confirm"><label class="check"><input id="wording-confirm" type="checkbox" disabled> 뜻은 그대로이고 표현만 고쳤습니다</label><button id="wording-apply" class="primary" type="button" disabled>적용</button></div>
+</section>
+<p id="wording-followup" class="wording-followup" role="status" hidden>문구를 고친 새 버전을 개발 쪽에도 반영해주세요. <span id="wording-followup-links"></span></p>
 <section id="brief-panel" class="panel" aria-labelledby="studio-step-title">
   <div class="brief-layout">
     <div class="brief-main">
@@ -50,7 +59,7 @@
   <div class="brief-actions"><p id="brief-save-state" class="hint" role="status" aria-live="polite"></p><div class="actions"><span id="brief-gate" class="gate-reason" hidden></span><button id="save-brief" type="button" aria-keyshortcuts="Control+Enter Meta+Enter">기획서 저장</button><button id="generate-spec" class="primary" type="button">명세서 생성 →</button></div></div>
 </section>
 <section id="spec-panel" class="panel" aria-labelledby="studio-step-title" hidden>
-  <div class="panel-heading"><div><p id="spec-summary">기획서에서 명세서를 생성하면 이곳에서 검토할 수 있습니다.</p></div><div class="actions"><label class="revision-label">명세 버전 <select id="spec-revisions"></select></label><button id="carry-mock" class="ghost" type="button" title="명세서를 새 버전으로 고친 뒤 마지막 목업을 AI 없이 이어서 씁니다.">이전 목업 이어서 쓰기</button><span id="spec-gate" class="gate-reason" hidden></span><button id="save-spec" type="button">수정 저장</button><button id="approve-spec" type="button">명세서 확정</button><button id="generate-mock" class="primary" type="button">목업 생성 →</button></div></div>
+  <div class="panel-heading"><div><p id="spec-summary">기획서에서 명세서를 생성하면 이곳에서 검토할 수 있습니다.</p></div><div class="actions"><label class="revision-label">명세 버전 <select id="spec-revisions"></select></label><button id="wording-open-spec" class="ghost" type="button" data-wording-open aria-controls="wording-panel">문구 빠르게 고치기</button><button id="carry-mock" class="ghost" type="button" title="명세서를 새 버전으로 고친 뒤 마지막 목업을 AI 없이 이어서 씁니다.">이전 목업 이어서 쓰기</button><span id="spec-gate" class="gate-reason" hidden></span><button id="save-spec" type="button">수정 저장</button><button id="approve-spec" type="button">명세서 확정</button><button id="generate-mock" class="primary" type="button">목업 생성 →</button></div></div>
   <div id="spec-empty" class="empty">아직 명세서가 없습니다. 1단계에서 기획서를 저장하고 ‘명세서 생성’을 누르면 명세 문서(필수 13종, 선택 9종)와 확인 질문이 이곳에 나타납니다.</div>
   <div id="spec-content" hidden><div class="spec-layout"><div class="doc-column"><label class="sr-only" for="document-filter">문서 찾기</label><input id="document-filter" type="search" placeholder="문서 찾기" autocomplete="off"><nav id="documents" aria-label="명세서 문서"></nav></div><div class="document-editor"><div class="editor-label"><h3 id="document-title"></h3><div class="actions"><button id="document-toggle" class="sm" type="button">미리보기</button><button id="download-spec" class="ghost sm" type="button"><svg class="i sm" viewBox="0 0 24 24" aria-hidden="true"><use href="/brand-mark.svg#nav-download"/></svg>22종 ZIP</button></div></div><p id="document-failed" class="warning" role="status" hidden></p><p id="document-skipped" class="hint" role="status" hidden></p><textarea id="document-body" spellcheck="false" aria-label="명세서 내용 편집"></textarea><article id="document-preview" class="markdown" hidden></article><div class="document-regenerate"><label for="document-note">이 문서만 다시 생성 (고칠 점, 선택)</label><div class="document-regenerate-row"><input id="document-note" data-submit="regenerate-document" maxlength="2000" placeholder="예: 캐시 전략과 장애 대응을 추가"><button id="regenerate-document" type="button" class="secondary" aria-keyshortcuts="Control+Enter Meta+Enter">이 문서 다시 생성</button></div><p class="hint">요구사항·화면 목록과 다른 문서는 그대로 두고, 이 문서만 새 버전으로 씁니다.</p></div></div><aside class="spec-inspector" aria-label="확인 질문과 요구사항 근거"><h3>확인 질문 · 근거</h3><div id="questions" class="questions"></div><details class="requirements" open><summary>추출한 요구사항과 기획서 근거</summary><div id="requirements"></div></details></aside></div></div>
 </section>
@@ -63,27 +72,29 @@
   <ol id="review-findings" class="review-findings" aria-label="검토 지적"></ol>
 </section>
 <section id="mock-panel" class="panel" aria-labelledby="studio-step-title" hidden>
-  <div class="panel-heading"><div><p>의견 모드에서 요소를 선택하고 의견을 남기세요. 미해결 의견을 처리한 화면부터 확정할 수 있습니다.</p></div><div class="actions"><button id="new-review" class="ghost" type="button">새 검토 버전</button><button id="regenerate-mock" type="button">의견 반영해 재생성</button></div></div>
+  <div class="panel-heading"><div><p>의견 모드에서 요소를 선택하고 수정 요청이나 참고 의견을 남기세요. 미해결 수정 요청을 처리한 화면부터 확정할 수 있고, 참고 의견은 확정을 막지 않고 인계 문서에 참고로 들어갑니다.</p></div><div class="actions"><button id="wording-open-mock" class="ghost" type="button" data-wording-open aria-controls="wording-panel">문구 빠르게 고치기</button><button id="new-review" class="ghost" type="button">새 검토 버전</button><button id="regenerate-mock" type="button">의견 반영해 재생성</button></div></div>
   <div id="mock-empty" class="empty">명세서를 확정한 뒤 목업을 생성해주세요.</div>
   <div id="mock-content" hidden>
     <div class="review-layout">
       <nav id="screens" class="screen-list" aria-label="목업 화면"></nav>
       <div class="canvas-column">
-        <div class="canvas-toolbar"><div class="segmented" role="group" aria-label="캔버스 모드"><button id="comment-mode" type="button" aria-pressed="true">요소에 의견 남기기</button><button id="preview-mode" type="button" aria-pressed="false">화면 조작하기</button></div><span class="toolbar-grow"></span><label>화면 크기 <select id="viewport"><option value="desktop">데스크톱</option><option value="mobile">모바일</option></select></label><label>버전 <select id="revisions"></select></label><span id="mock-badge" class="badge"></span></div>
+        <div class="canvas-toolbar"><div class="segmented" role="group" aria-label="캔버스 모드"><button id="comment-mode" type="button" aria-pressed="true">요소에 의견 남기기</button><button id="preview-mode" type="button" aria-pressed="false">화면 조작하기</button></div><span class="toolbar-grow"></span><label>화면 크기 <select id="viewport"><option value="desktop">데스크톱</option><option value="mobile">모바일</option></select></label><label>버전 <select id="revisions"></select></label><label>목업 스타일 <select id="mock-style"></select></label><span id="mock-badge" class="badge"></span></div>
+        <div id="mock-style-bar" class="mock-style-bar" hidden><span id="mock-style-preview" role="status"></span><button id="mock-style-apply" class="primary sm" type="button">이 스타일로 새 버전 만들기</button><button id="mock-style-cancel" class="ghost sm" type="button">취소</button></div>
+        <p id="mock-style-hint" class="hint" hidden></p>
         <div class="canvas-area"><p class="sample-note">검토용 목업 · 표시된 데이터와 동작은 샘플입니다.</p><div id="canvas" class="mock-canvas"></div></div>
-        <div class="screen-decision"><div><strong id="screen-status"></strong><p id="screen-help" class="hint"></p></div><label for="approval-note" class="sr-only">화면 확정 메모</label><input id="approval-note" placeholder="확정 메모 (선택)" maxlength="8000"><button id="approve-screen" class="primary" type="button">이 화면 확정</button></div>
+        <div class="screen-decision"><div><strong id="screen-status"></strong><p id="screen-help" class="hint"></p></div><label for="approval-note" class="sr-only">화면 확정 메모</label><input id="approval-note" placeholder="확정 메모 (선택)" maxlength="8000"><button id="approve-screen" class="primary" type="button">이 화면 확정</button></div><section id="screen-design" class="screen-design" aria-label="확정 디자인" hidden></section>
       </div>
       <aside id="inspector" class="inspector" aria-label="선택 요소와 의견"></aside>
     </div>
     <section class="screen-comments" aria-labelledby="screen-comments-h"><h3 id="screen-comments-h">이 화면의 의견</h3><div id="screen-comments-list"></div></section>
-    <details class="orphan-comments"><summary>삭제된 요소에 남은 미해결 의견</summary><div id="orphan-comments"></div></details>
+    <details class="orphan-comments"><summary>삭제된 요소에 남은 열린 의견</summary><div id="orphan-comments"></div></details>
   </div>
 </section>
 <section id="handoff-panel" class="panel" aria-labelledby="studio-step-title" hidden>
   <div class="handoff-workbench">
     <section class="handoff-overview card" aria-labelledby="handoff-ready-h">
       <div class="card-head"><div><h2 id="handoff-ready-h">인계 준비 상태</h2><p class="sub">모든 조건을 충족하면 인계 패키지를 받을 수 있습니다.</p></div><button id="download-handoff" class="primary" type="button"><svg class="i sm" viewBox="0 0 24 24" aria-hidden="true"><use href="/brand-mark.svg#nav-download"/></svg>인계 ZIP 다운로드</button></div>
-      <div class="card-body"><div id="handoff-status"></div>
+      <div class="card-body"><div id="handoff-status"></div><h3 class="handoff-sub">인계 단계</h3><ol id="handoff-steps" class="handoff-steps" aria-label="인계 단계"></ol>
         <h3 class="handoff-sub">인계 패키지 구성</h3>
         <div class="handoff-cards"><article><h3>명세서 22종</h3><p>요구사항·화면·API·데이터·권한·테스트·추적성 문서(Markdown)</p></article><article><h3>확정 목업과 검토 근거</h3><p>브라우저로 여는 HTML 목업, 버전·해시, 의견 처리와 화면 확정 이력</p></article><article><h3>개발 실행 연결</h3><p>development-handoff.md와 tasks.json — 설계·계획 승인 흐름으로 가져오기</p></article></div>
         <p class="hint">패키지를 받으면 README.md의 순서대로 개발 계획을 등록하세요. 실제 개발 실행은 별도 승인 단계에서 진행합니다.</p>

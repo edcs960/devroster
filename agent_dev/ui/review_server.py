@@ -18,9 +18,12 @@ class ReviewWeb(LocalWeb):
         "/api/review/diff",
         "/api/review/evidence",
         "/api/review/drift",
+        "/api/review/test-signals",
         "/api/review/preview",
         "/api/review/preview-detail",
         "/api/review/preview-screenshot",
+        "/api/review/designs",
+        "/api/review/design-image",
     }
     post_routes: ClassVar = {
         "/api/review/comment",
@@ -88,6 +91,16 @@ class ReviewWeb(LocalWeb):
         super().handle(handler)
 
     def get(self, action, query):
+        if action in {"designs", "design-image"}:
+            # Approved designs frozen in this task, beside its captures (T-28 4/4).
+            from agent_dev.adapters import review_designs
+            from agent_dev.adapters.workspace_locator import workspace_locations
+
+            context = self._preview(query.get("task", ""))
+            cache = workspace_locations(self._config).cache_root
+            if action == "designs":
+                return {"designs": review_designs.designs(context, cache)}
+            return review_designs.image(context, cache, query.get("approval", ""), query.get("name", ""))
         if action.startswith("preview"):
             context = self._preview(query.get("task", ""))
             if action == "preview":
@@ -110,6 +123,8 @@ class ReviewWeb(LocalWeb):
             )
         if action == "evidence":
             return review.evidence(context)
+        if action == "test-signals":
+            return review.weakening_signals(context)
         raise DomainError(ErrorCode.INVALID_INPUT, "조회 기능을 찾을 수 없습니다.")
 
     def post(self, action, payload):

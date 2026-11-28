@@ -28,7 +28,7 @@ from typing import NoReturn
 
 from agent_dev.adapters import os_vault
 from agent_dev.adapters.environment import read_environment, validate_key
-from agent_dev.adapters.project_setup import atomic_json, private_directory
+from agent_dev.core.io import atomic_json, private_directory
 from agent_dev.core.storage_locations import WorkspaceLocations, management_root
 from agent_dev.domain.errors import DomainError, ErrorCode
 
@@ -52,17 +52,17 @@ def shared_directory():
     return management_root() / "credentials" / "shared"
 
 
-def _shared_path(connection_id):
+def _shared_path(connection_id, directory=None):
     if not isinstance(connection_id, str) or not IDENTIFIER.fullmatch(connection_id):
         denied("공통 연결 ID를 확인해주세요.", ErrorCode.INVALID_INPUT)
-    directory = shared_directory()
+    directory = directory or shared_directory()
     if directory.is_symlink() or directory.parent.is_symlink():
         denied("인증 저장 위치에 심볼릭 링크를 사용할 수 없습니다.", ErrorCode.POLICY_VIOLATION)
     return directory / (connection_id + ".json")
 
 
-def _read_shared(connection_id):
-    path = _shared_path(connection_id)
+def _read_shared(connection_id, directory=None):
+    path = _shared_path(connection_id, directory)
     if not path.exists():
         return None
     if path.is_symlink() or path.stat().st_size > LIMIT:
@@ -86,26 +86,22 @@ def _read_shared(connection_id):
 
 def _protect(connection_id, key, value):
     """Where the OS store keeps ``value`` now, or None when it stays in the file."""
-    store = os_vault.vault()
-    if store is None:
-        return None
-    try:
-        return {"kind": store.kind, "token": store.protect(f"DevRoster/{connection_id}/{key}", value)}
-    except os_vault.VaultError:
-        return None
+    return os_vault.protect_value(f"DevRoster/{connection_id}/{key}", value)
+
+
+def _status_changed():
+    """A stored value changed: the screens' "cannot read" warning is recomputed (D-20)."""
+    from agent_dev.adapters.secret_status import forget_status
+
+    forget_status()
 
 
 def _reveal(entry):
-    store = os_vault.reader(entry["kind"])
-    if store is None:
-        raise os_vault.VaultError("unavailable")
-    return store.reveal(entry["token"])
+    return os_vault.reveal_value(entry)
 
 
 def _forget(entry):
-    store = os_vault.reader(entry["kind"]) if entry else None
-    if store is not None:
-        store.forget(entry["token"])
+    os_vault.forget_value(entry)
 
 
 def env_reference(value):
@@ -147,6 +143,10 @@ def _resolved(row):
     return values
 
 
+# The connection holding the API keys saved on the AI tools screen (global_ai, gemini_login).
+SHARED_AI_CONNECTION = "ai-providers"
+
+
 class CredentialStore:
     def __init__(self, locations: WorkspaceLocations):
         self.locations = locations
@@ -183,6 +183,7 @@ class CredentialStore:
             _forget(entry)  # Nothing points at the new item.
             raise
         _forget(current["vault"].get(key))
+        _status_changed()
 
     @staticmethod
     def revoke_shared(connection_id):
@@ -247,6 +248,12 @@ class CredentialStore:
         return result
 
     @staticmethod
+    def shared_key_saved(connection_id, key) -> bool:
+        """Whether a shared connection has ``key`` on this device (name only, nothing revealed)."""
+        row = _read_shared(connection_id) or {}
+        return any(key in row.get(part, {}) for part in ("values", "env", "vault"))
+
+    @staticmethod
     def remove_shared_key(connection_id, key):
         """Delete one private value of a shared connection; the others stay."""
         validate_key(key)
@@ -259,6 +266,7 @@ class CredentialStore:
         kept = {k: v for k, v in current["vault"].items() if k != key}
         atomic_json(path, dict(current, values=values, env=env, vault=kept))
         _forget(current["vault"].get(key))
+        _status_changed()
 
     @staticmethod
     def shared_values():
@@ -272,6 +280,26 @@ class CredentialStore:
             values.extend(v for v in _resolved(row or {}).values() if v)
         return tuple(values)
 
+    @staticmethod
+    def shared_state(directory=None):
+        """(values, missing) of every shared private value on this device, read once.
+
+        ``missing`` names (``shared:<connection>:<key>``) OS-store values that cannot be
+        returned now and are not covered by a referenced environment variable set right now.
+        ``directory`` is resolved by the caller when this runs on another thread."""
+        directory = directory or shared_directory()
+        if not directory.is_dir() or directory.is_symlink():
+            return (), []
+        values, missing = [], []
+        for path in sorted(directory.glob("*.json")):
+            if not IDENTIFIER.fullmatch(path.stem):
+                continue
+            row = _read_shared(path.stem, directory) or {}
+            readable = _resolved(row)
+            values.extend(v for v in readable.values() if v)
+            missing.extend(f"shared:{path.stem}:{key}" for key in row.get("vault", {}) if not readable.get(key))
+        return tuple(values), missing
+
     def resolve(self, reference: str, workspace_id: str, resource: str) -> dict[str, str]:
         """Private values for one reference; only inside this workspace's execution."""
         if workspace_id != self.locations.workspace_id:
@@ -279,7 +307,7 @@ class CredentialStore:
         parts = reference.split(":") if isinstance(reference, str) else []
         if len(parts) == 2 and parts[0] == "project":
             validate_key(parts[1])
-            values = read_environment(self.locations.config_root)
+            values = read_environment(self.locations.config_root, keys=[parts[1]])
             if not values.get(parts[1]):
                 denied("프로젝트 환경변수에 인증 값을 등록해주세요: " + parts[1])
             return {parts[1]: values[parts[1]]}

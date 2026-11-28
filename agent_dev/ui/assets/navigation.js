@@ -17,14 +17,17 @@
     const use = document.createElementNS('http://www.w3.org/2000/svg', 'use');
     use.setAttribute('href', '/brand-mark.svg#nav-' + name); svg.append(use); return svg;
   };
-  const iconNames = { '/home': 'home', '/studio': 'file-text', '/workflows': 'git-branch', '/agent': 'terminal', '/usage': 'bar-chart-2', '/review': 'check-square', '/source': 'search', '/traceability': 'list', '/changes': 'edit-3', '/setup': 'settings', '/ai': 'sliders', '/integrations': 'link', '/references': 'image', '/wiki': 'archive', '/messengers': 'message-square' };
+  const iconNames = { '/home': 'home', '/studio': 'file-text', '/workflows': 'git-branch', '/agent': 'terminal', '/usage': 'bar-chart-2', '/review': 'check-square', '/source': 'search', '/traceability': 'list', '/deliverables': 'download', '/changes': 'edit-3', '/setup': 'settings', '/ai': 'sliders', '/integrations': 'link', '/references': 'image', '/wiki': 'archive', '/messengers': 'message-square', '/settings': 'settings' };
+  // T-24 (D-28): groups by scope — this project's work, this project's settings, all projects.
   const sections = [
     ['홈', ['/home', '프로젝트 홈', '준비 상태와 다음 할 일']],
-    ['기획·설계', ['/studio', 'Studio', '기획서·명세서·화면 검토'], ['/workflows', '개발 흐름', '프리셋과 단계 편집']],
-    ['개발·검토', ['/agent', '작업실', '작업 현황 확인과 실행'], ['/usage', '사용량·진행 현황', '토큰·예상 비용·작업 진행'], ['/review', '변경 검토', '코드·화면 검토와 결정'], ['/source', '소스 탐색', '읽기 전용 원문과 관계'], ['/traceability', '요구사항 근거', '연결과 실제 검증 근거'], ['/changes', '요구사항 변경', '변경·영향·후속 추적']],
-    ['설정·자료', ['/ai', 'AI 도구', '로그인·모델·API 키'], ['/setup', '프로젝트 설정', '폴더·사용할 AI·개발 환경'], ['/integrations', '외부 도구 연결', 'MCP·인증·연결 검사'], ['/references', '화면 참고 자료', 'Stitch·Figma 원본 읽기'], ['/wiki', '위키 승인', '재발 방지·테스트 지식 검토'], ['/messengers', '메신저 연결', '슬랙 요청·승인 연결']]
+    ['기획', ['/studio', 'Studio', '기획서·명세서·화면 검토']],
+    ['개발', ['/agent', '작업실', '작업 현황 확인과 실행'], ['/review', '변경 검토', '코드·화면 검토와 결정'], ['/traceability', '요구사항', '근거 연결과 요구사항 변경'], ['/deliverables', '납품 문서', '산출물 초안·결과서 내려받기'], ['/wiki', '위키 승인', '재발 방지·테스트 지식 검토'], ['/source', '소스 탐색', '읽기 전용 원문과 관계'], ['/usage', '사용량·진행', '토큰·예상 비용·작업 진행']],
+    ['이 프로젝트 설정', ['/setup', '프로젝트 설정', '폴더·사용할 AI·개발 환경'], ['/workflows', '개발 흐름 정의', '프리셋과 단계 편집'], ['/integrations', '외부 도구 연결', 'MCP·인증·연결 검사'], ['/references', '화면 참고 자료', 'Stitch·Figma 원본과 확정 디자인']],
+    ['모든 프로젝트 공통', ['/ai', 'AI 도구', '로그인·모델·API 키'], ['/settings', '공통 설정', '공통 기본값·연결·저장 위치'], ['/messengers', '메신저', '슬랙 요청·승인 연결']]
   ];
-  const aliases = { '/dashboard': '/agent', '/settings': '/setup' };
+  // Pages without their own item: the standalone dashboard (작업실) and requirement changes (요구사항 탭).
+  const aliases = { '/dashboard': '/agent', '/changes': '/traceability' };
   const rawPath = (globalThis.location?.pathname || '').replace(/\/$/, '');
   const currentPath = aliases[rawPath] || rawPath;
   const toggle = make('button', undefined, 'app-menu-toggle'); toggle.id = 'app-menu-toggle'; toggle.type = 'button';
@@ -132,6 +135,15 @@
     });
     panel.append(quit);
   };
-  if (typeof fetch === 'function') { fetch('/api/app/status').then(r => r.ok ? r.json() : null).then(status => { if (status?.can_quit) addQuit(); if (status && status.workspace_trusted === false && !document.getElementById('app-trust-notice') && currentPath !== '/setup') { const notice = make('div', undefined, 'app-restart-notice'); notice.id = 'app-trust-notice'; notice.setAttribute('role', 'status'); const link = make('a', '설정 확인 후 신뢰'); link.href = '/setup#trust'; notice.append('이 프로젝트의 DevRoster 설정은 저장소와 함께 받은 것이라, 신뢰하기 전에는 설정의 명령을 실행하지 않습니다. ', link); document.body.insertBefore(notice, document.body.firstChild); } if (!status?.restart_required || document.getElementById('app-restart-notice')) return; const notice = make('div', 'DevRoster 코드가 바뀌었습니다. 앱을 종료하고 다시 실행해야 새 코드가 적용됩니다.', 'app-restart-notice'); notice.id = 'app-restart-notice'; notice.setAttribute('role', 'status'); document.body.insertBefore(notice, document.body.firstChild); }).catch(() => {}); }
+  // D-20: the server learns about unreadable values in the background after a screen request,
+  // so look again a little later instead of only once per page.
+  function secretsNotice(status) { if (!status?.secrets_incomplete || document.getElementById('app-secrets-notice')) return; const notice = make('div', undefined, 'app-restart-notice'); notice.id = 'app-secrets-notice'; notice.setAttribute('role', 'status'); const link = make('a', 'AI·환경 설정에서 다시 입력'); link.href = '/setup'; notice.append('OS 보안 저장소에서 읽지 못한 값이 있어 화면에서 비밀값이 가려지지 않을 수 있습니다. AI 실행·게시·백업 등은 다시 입력할 때까지 멈춥니다(devroster doctor에서 이름 확인). ', link); document.body.insertBefore(notice, document.body.firstChild); }
+  // T-27: values never classified whose name does not look secret are not masked when sent to AI
+  // tools, commits and PRs; point to the setup step that classifies them.
+  function classifyNotice(status) { if (!status?.environment_unclassified || currentPath === '/setup' || document.getElementById('app-classify-notice')) return; const notice = make('div', undefined, 'app-restart-notice'); notice.id = 'app-classify-notice'; notice.setAttribute('role', 'status'); const link = make('a', '환경변수 분류하기'); link.href = '/setup'; notice.append('환경변수가 아직 비밀값/일반 설정으로 분류되지 않아, 이름만으로 비밀값인지 알 수 없는 값은 AI·커밋·PR로 보낼 때 가려지지 않습니다. ', link); document.body.insertBefore(notice, document.body.firstChild); }
+  // Ask again after 3 s and 12 s, and every 5 s while the server says a check is still running
+  // (a locked keychain can take tens of seconds), for at most 2 minutes; a failed request retries.
+  function recheckSecrets(delays, started = Date.now()) { if (document.getElementById('app-secrets-notice') || Date.now() - started > 120000) return; const [next, ...rest] = delays.length ? delays : [5000]; setTimeout(() => fetch('/api/app/status').then(r => r.ok ? r.json() : null).then(status => { secretsNotice(status); if (rest.length || !status || status.secrets_checking) recheckSecrets(rest, started); }).catch(() => recheckSecrets(rest, started)), next); }
+  if (typeof fetch === 'function') { fetch('/api/app/status').then(r => r.ok ? r.json() : null).then(status => { if (status?.can_quit) addQuit(); if (status && status.workspace_trusted === false && !document.getElementById('app-trust-notice') && currentPath !== '/setup') { const notice = make('div', undefined, 'app-restart-notice'); notice.id = 'app-trust-notice'; notice.setAttribute('role', 'status'); const link = make('a', '설정 확인 후 신뢰'); link.href = '/setup#trust'; notice.append('이 프로젝트의 DevRoster 설정은 저장소와 함께 받은 것이라, 신뢰하기 전에는 설정의 명령을 실행하지 않습니다. ', link); document.body.insertBefore(notice, document.body.firstChild); } secretsNotice(status); classifyNotice(status); recheckSecrets([3000, 12000]); if (!status?.restart_required || document.getElementById('app-restart-notice')) return; const notice = make('div', 'DevRoster 코드가 바뀌었습니다. 앱을 종료하고 다시 실행해야 새 코드가 적용됩니다.', 'app-restart-notice'); notice.id = 'app-restart-notice'; notice.setAttribute('role', 'status'); document.body.insertBefore(notice, document.body.firstChild); }).catch(() => recheckSecrets([3000, 12000])); }
   sync();
 })();

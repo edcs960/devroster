@@ -11,6 +11,7 @@ from agent_dev.domain.errors import DomainError, ErrorCode
 from agent_dev.domain.execution_limits import limits, safe_usage
 from agent_dev.domain.status import TaskStatus
 from agent_dev.domain.transitions import TransitionContext
+from agent_dev.domain.usage_record import valid as valid_detail
 from agent_dev.ports.workflow import ArtifactPort, PhaseCatalogPort, RunnerPort, WorkflowStore
 
 
@@ -177,7 +178,7 @@ class WorkflowCoordinator:
                     save_baseline(task_id, phase_id, attempt["id"], before)
                 result = self.runners.execute(request)
                 self.artifacts.write(task_id, phase_id, attempt["id"], result.output)
-                from .workflow_dag import parse_with_repair
+                from .workflow_dag import parse_with_repair, repair_saver
 
                 result, decision = parse_with_repair(
                     self.parser,
@@ -190,6 +191,7 @@ class WorkflowCoordinator:
                     record=lambda a=attempt["id"], p=phase_id: self.store.event(
                         task_id, "ControlRepairRequested", {"attempt_id": a, "phase_id": p}
                     ),
+                    save_repair=repair_saver(self.catalog, task_id, phase_id, attempt["id"]),
                 )
                 apply_result = getattr(self.catalog, "apply_role_result", None)
                 if apply_result:
@@ -271,8 +273,10 @@ class WorkflowCoordinator:
                         "runner_seconds": round(time.monotonic() - started, 6),
                         "provider": result.provider if result else "",
                         "usage": safe_usage(result.usage) if result else {},
+                        **({"usage_detail": detail} if result and (detail := valid_detail(getattr(result, "usage_detail", {}))) else {}),
                         "selection": result.selection if result else {},
                         "context_chars": context_profile(request.context) if request else None,
+                        **getattr(self.runners, "usage_fields", lambda _attempt: {})(attempt["id"]),
                     },
                 )
                 record_thresholds = getattr(self.store, "record_usage_thresholds", None)

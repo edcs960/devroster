@@ -667,12 +667,13 @@ def test_planning_cli_has_no_ambient_tools_and_uses_private_lease(monkeypatch, t
         "holder": "JOB-example",
         "resource": "studio:JOB-example",
         "token": 1,
+        "trust_scope": None,  # no repository behind this call (D-32)
     }
     module.cli_generate("specs", {"brief": BRIEF}, provider, "", tmp_path, grant)
     assert not captured["agent"].code_allowed
     assert captured["sandbox"] == "read-only"
     assert captured["config"]["stdin_prompt"]
-    assert captured["lease"] == grant
+    assert captured["lease"] == {k: v for k, v in grant.items() if k != "trust_scope"}  # the scope stays here
     if provider == "claude_cli":
         assert captured["arguments"][-1] == ""
     else:

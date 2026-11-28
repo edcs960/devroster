@@ -20,6 +20,7 @@ from agent_dev.domain.studio import DOCUMENTS, OPTIONAL_GROUPS, REQUIRED_DOCUMEN
 from agent_dev.ui.local_server import LocalHTTPServer
 from agent_dev.ui.page_navigation import local_page_navigation
 from agent_dev.ui.responses import send
+from agent_dev.ui.session import OPEN_GETS
 from agent_dev.ui.shared_assets import shared_asset_name
 
 ASSETS = {
@@ -101,8 +102,72 @@ class StudioWeb:
 
     send = staticmethod(send)
 
+    def _linked_designs(self, project_id, *, strict=False):
+        """(links, basis, current spec, cache root) for a Studio project (T-28 3/4)."""
+        from pathlib import Path
+
+        from agent_dev.adapters.design_links import linked_designs
+        from agent_dev.adapters.project_setup import ProjectSetup
+        from agent_dev.adapters.workspace import configuration_root
+        from agent_dev.adapters.workspace_locator import workspace_locations
+
+        project, version, profile = ProjectSetup(self.root).current_profile()
+        cache = workspace_locations(configuration_root(Path(self.root))).cache_root
+        spec = self.studio.store.detail(project_id).get("spec")
+        empty = {"designs": [], "conflicts": [], "ambiguous": [], "broken": []}
+        result = (
+            linked_designs(
+                cache,
+                profile or {},
+                project_id,
+                spec["payload"].get("screens", []),
+                spec["revision"],
+                strict=strict,
+            )
+            if spec
+            else empty
+        )
+        basis = {"project_id": project, "profile_version": version}
+        return result, basis, spec, cache
+
+    def _zip_designs(self, project_id):
+        """What the handoff ZIP carries: fixed fields and asset bytes, tied to one spec."""
+        from agent_dev.adapters import design_assets
+        from agent_dev.adapters.design_links import RECOVERY, evidence
+
+        try:
+            result, basis, spec, cache = self._linked_designs(project_id, strict=True)
+        except DomainError as error:
+            # Keep the recovery text (release one design, tidy the links, approve again).
+            raise StudioError(str(error), 409) from None
+        if not spec:
+            return None
+        files = {}
+        try:
+            for item in result["designs"]:
+                for asset in item["assets"]:
+                    files[asset["name"]] = design_assets.read(cache, asset["name"])[0]
+        except DomainError:
+            raise StudioError(RECOVERY, 409) from None  # changed or removed since it was checked
+        return {
+            "studio_id": project_id,
+            "spec_revision": spec["revision"],
+            "spec_digest": spec["digest"],
+            "basis": basis,
+            "items": evidence(result["designs"]),
+            "files": files,
+        }
+
     def handle(self, handler):
-        if self.setup.matches(urlparse(handler.path).path):
+        path = urlparse(handler.path).path
+        if path.startswith("/api/") and path not in OPEN_GETS:
+            from agent_dev.adapters.secrets import unreadable_status
+
+            # D-20: only a request that passed the session check (every screen's API, including
+            # those served by the setup and agent screens) may start the background keychain read
+            # for the "cannot read" warning; /api/app/status only reads the cache.
+            unreadable_status(self.root)
+        if self.setup.matches(path):
             self.setup.handle(handler)
             return
         try:
@@ -145,6 +210,11 @@ class StudioWeb:
                     return
                 if parsed.path == "/api/app/status":
                     from agent_dev.adapters import workspace_trust
+                    from agent_dev.adapters.secrets import (
+                        environment_unclassified,
+                        status_checking,
+                        unreadable_status,
+                    )
                     from agent_dev.ui.code_stamp import code_stamp
 
                     try:
@@ -157,6 +227,12 @@ class StudioWeb:
                             "restart_required": code_stamp() != self.code_stamp,
                             "can_quit": self.quit is not None,
                             "workspace_trusted": bool(trust is None or trust["trusted"]),
+                            # D-20: a registered value the OS store cannot return is not masked
+                            # on screens. Only a flag here (this answer needs no session).
+                            "secrets_incomplete": bool(unreadable_status(self.root, refresh=False)),
+                            # A slow keychain may take tens of seconds: the page asks again while true.
+                            "secrets_checking": status_checking(self.root),
+                            "environment_unclassified": environment_unclassified(self.root),
                         },
                     )
                     return
@@ -171,6 +247,7 @@ class StudioWeb:
                 if parsed.path == "/api/studio/bootstrap":
                     from agent_dev.adapters.preparation import is_preparation
                     from agent_dev.adapters.project_setup import ai_defaults, ai_tool_notes
+                    from agent_dev.adapters.studio_generation import design_direction
 
                     template = (
                         files("agent_dev.templates")
@@ -194,25 +271,53 @@ class StudioWeb:
                             "ai": ai_defaults(self.root),
                             "ai_notes": ai_tool_notes(self.root),
                             "preparation_mode": is_preparation(self.root),
+                            # T-23 2/2: what a new or carried mock is drawn in.
+                            "design_direction": design_direction(self.root),
                             "providers": provider_metadata(),
                         },
                     )
                 elif parsed.path == "/api/studio/project":
                     revision = query.get("revision", [None])[0]
                     spec_revision = query.get("spec_revision", [None])[0]
-                    self.send(
-                        handler,
-                        self.studio.store.detail(
-                            project_id,
-                            int(revision) if revision else None,
-                            int(spec_revision) if spec_revision else None,
-                        ),
+                    from agent_dev.adapters.studio_handoff import handoff_targets
+
+                    detail = self.studio.store.detail(
+                        project_id,
+                        int(revision) if revision else None,
+                        int(spec_revision) if spec_revision else None,
                     )
+                    # T-24 K15: where this Studio project was registered (read-only, no approval states).
+                    targets = [{"project_id": p, "import_id": i} for p, i in handoff_targets(self.root, project_id)]
+                    self.send(handler, dict(detail, handoff_targets=targets))
+                elif parsed.path == "/api/studio/designs":
+                    # T-28 3/4: approved designs linked to this project's current screens,
+                    # from the workspace project's profile (named in "basis").
+                    result, basis, spec, _cache = self._linked_designs(project_id)
+                    asked = query.get("spec_revision", [""])[0]
+                    current = spec["revision"] if spec else None
+                    if asked and str(current) != asked:
+                        raise StudioError("명세가 바뀌었습니다. 화면을 새로고침해주세요.", 409)
+                    self.send(handler, dict(result, basis=basis, spec_revision=current))
+                elif parsed.path == "/api/studio/design-asset":
+                    # Only an asset of a design linked to this Studio project is served here.
+                    from agent_dev.adapters import design_assets
+
+                    name = query.get("name", [""])[0]
+                    result, _basis, _spec, cache = self._linked_designs(project_id)
+                    owned = {a["name"] for d in result["designs"] for a in d["assets"]}
+                    if name not in owned:
+                        raise StudioError("이 프로젝트 화면에 연결된 디자인 자료가 아닙니다.", 404)
+                    data, media = design_assets.read(cache, name)
+                    if media == "text/html":
+                        self.send(handler, data, "text/plain", filename="design-" + name[:12] + ".html.txt")
+                    else:
+                        self.send(handler, data, media)
                 elif parsed.path in {"/api/studio/specs.zip", "/api/studio/handoff.zip"}:
                     final = parsed.path.endswith("handoff.zip")
+                    designs = self._zip_designs(project_id) if final else None
                     self.send(
                         handler,
-                        self.studio.bundle(project_id, final),
+                        self.studio.bundle(project_id, final, designs=designs),
                         "application/zip",
                         filename="development-handoff.zip" if final else "specifications.zip",
                     )
@@ -272,7 +377,17 @@ class StudioWeb:
         if type(version) is not int:
             raise StudioError("저장 버전이 필요합니다.")
         if action == "mock-carry":
-            return service.carry_mock(project, version)
+            from agent_dev.adapters.studio_generation import design_direction
+
+            # D-25 ②: a carried mock takes the project's design direction as it is now.
+            return service.carry_mock(project, version, design_direction(self.root))
+        if action == "mock-style":
+            from agent_dev.adapters.studio_handoff import handed_off
+
+            style = p.get("style") or None
+            return service.mock_style(
+                project, version, p["revision"], style, lambda: handed_off(self.root, project)
+            )
         if action == "brief":
             return service.save_brief(project, version, p["brief"], p["title"])
         if action == "spec-save":
@@ -301,17 +416,55 @@ class StudioWeb:
             return self.jobs.start_review(project, version, p.get("lenses"), p.get("reviewers"), p.get("depth"))
         if action == "finding":
             return service.process_finding(project, version, p["finding_id"], p["state"], p.get("note", ""))
+        if action in {"wording-preview", "wording-apply"}:
+            from agent_dev.adapters.studio_handoff import handed_off
+
+            def done():
+                return handed_off(self.root, project)
+
+            if action == "wording-preview":
+                return {"preview": service.wording_preview(project, version, p["pairs"], done)}
+            result = service.wording_apply(
+                project, version, p["pairs"], p["preview"], p.get("confirmed"), done
+            )
+            from urllib.parse import urlencode
+
+            from agent_dev.adapters.studio_handoff import handoff_targets
+
+            targets = handoff_targets(self.root, project)
+            if targets:
+                # T-22 2/2: each development project takes the edit as a wording requirement change.
+                result = dict(
+                    result,
+                    wording_followup=[
+                        {
+                            "project_id": target,
+                            "href": "/changes?" + urlencode({"project_id": target, "wording": project}),
+                        }
+                        for target, _import in targets
+                    ],
+                )
+            from agent_dev.adapters.ai_hooks import studio_event
+
+            studio_event(self.root, {"what": "wording_edited", "studio_project": project})
+            return result
         revision = p["revision"]
         if action == "mock-save":
             return service.save_mock(project, version, revision, p.get("payload"))
         if action == "comment":
             return service.add_comment(
-                project, version, revision, p["screen"], p["element"], p["body"]
+                project, version, revision, p["screen"], p["element"], p["body"], p.get("kind", "change")
             )
         if action == "comment-state":
             return service.process_comment(
                 project, version, revision, p["comment_id"], p["state"], p.get("resolution", "")
             )
+        if action == "comment-batch":
+            return service.process_comments(
+                project, version, revision, p["comment_ids"], p["state"], p.get("resolution", "")
+            )
+        if action == "comment-kind":
+            return service.set_comment_kind(project, version, revision, p["comment_id"], p["kind"])
         if action == "screen-approve":
             result = service.approve_screen(
                 project, version, revision, p["screen"], p.get("note", "")

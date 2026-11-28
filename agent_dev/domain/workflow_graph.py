@@ -58,6 +58,10 @@ class WorkflowValidationError(DomainError):
         }
 
 
+# Fields a condition node may test. design_reference_available ("yes"/"no") is computed by the
+# server from the project profile (approved designs or design references), never task input.
+CONDITION_FIELDS = frozenset({"workstream", "risk", "task_type", "design_reference_available"})
+
 def invalid(message, *, node=None, field=None, edge=None) -> NoReturn:
     raise WorkflowValidationError(message, node=node, field=field, edge=edge)
 
@@ -172,7 +176,7 @@ def _normalize(document, *, modules=None, gates=None, roles=ROLES):
                     type(node["timeout_seconds"]) is not int or not 1 <= node["timeout_seconds"] <= 7200
                 ):
                     invalid("Invalid node timeout.", field="timeout_seconds")
-                if node.get("design_reference", "none") not in {"none", "stitch", "figma", "both"}:
+                if node.get("design_reference", "auto") not in {"auto", "none", "stitch", "figma", "both"}:
                     invalid("Invalid design reference.", field="design_reference")
                 if "cross_check" in node and node["cross_check"] not in {"off", "optional", "required"}:
                     invalid("Invalid cross-check policy.", field="cross_check")
@@ -182,13 +186,15 @@ def _normalize(document, *, modules=None, gates=None, roles=ROLES):
                     invalid("Invalid session identifier.", field="session")
             elif kind == "condition":
                 if (
-                    node.get("field") not in {"workstream", "risk", "task_type"}
+                    node.get("field") not in CONDITION_FIELDS
                     or not isinstance(node.get("equals"), str)
                     or not 1 <= len(node["equals"]) <= 80
+                    or node["field"] == "design_reference_available"
+                    and node["equals"] not in {"yes", "no"}
                 ):
                     invalid(
                         "Condition requires trusted field and string equals.",
-                        field="field" if node.get("field") not in {"workstream", "risk", "task_type"} else "equals",
+                        field="field" if node.get("field") not in CONDITION_FIELDS else "equals",
                     )
             elif kind == "verification":
                 strings(node.get("gate_ids"), "gate_ids")
@@ -409,13 +415,14 @@ def legacy(phases):
             invalid("Invalid legacy phase.")
         identifier(phase.get("id"))
         # Legacy IDs and instructions remain in phases; graph only supplies topology.
-        nodes.append(
-            {
-                "id": phase["id"],
-                "kind": "role",
-                "role_id": phase.get("role_id", ALIASES_LEGACY.get(phase["id"], phase["id"])),
-            }
-        )
+        node = {
+            "id": phase["id"],
+            "kind": "role",
+            "role_id": phase.get("role_id", ALIASES_LEGACY.get(phase["id"], phase["id"])),
+        }
+        if "design_reference" in phase:  # an explicit choice survives (T-28); absent stays absent
+            node["design_reference"] = phase["design_reference"]
+        nodes.append(node)
     graph = {
         "schema_version": 1,
         "id": "legacy-linear",

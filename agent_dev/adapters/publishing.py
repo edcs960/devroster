@@ -7,8 +7,8 @@ from pathlib import Path
 
 from agent_dev.adapters.external_tools import ProcessOperation
 from agent_dev.adapters.state.sqlite.store import identifier
-from agent_dev.adapters.worktrees import WorktreeManager, evidence_digest, git
-from agent_dev.domain.content import digest
+from agent_dev.adapters.worktrees import WorktreeManager, evidence_digest, foreign_commits, git
+from agent_dev.domain.content import digest, holds_value, outbound_strings
 from agent_dev.domain.errors import DomainError, ErrorCode
 from agent_dev.domain.status import TaskStatus
 from agent_dev.domain.transitions import TransitionContext
@@ -53,6 +53,73 @@ def _checkout_of(repository, branch):
     return None
 
 
+def _run_git(path, arguments, data=""):
+    """Read as bytes and decoded here: text mode would turn a CR inside a commit message into a
+    line break, and a registered value holding one would no longer be found."""
+    process = subprocess.run(
+        ["git", "-C", str(path), *arguments], input=data.encode("utf-8"), capture_output=True,
+        timeout=120, check=False,
+    )  # fmt: skip
+    return subprocess.CompletedProcess(
+        process.args, process.returncode, process.stdout.decode("utf-8", errors="replace"),
+        process.stderr.decode("utf-8", errors="replace"),
+    )  # fmt: skip
+
+
+def _lock_file(folder, stderr):
+    """The Git index lock named by a git failure in ``folder``, or None (T-54, D6).
+
+    A git killed with DevRoster leaves ``index.lock`` behind; the next git there fails until a
+    person removes it. DevRoster names the file and never deletes it (another git may own it).
+    The path is the folder's own Git folder (a worktree has its own), asked of git itself."""
+    if "index.lock" not in (stderr or ""):
+        return None
+    found = _run_git(folder, ["rev-parse", "--absolute-git-dir"])
+    if found.returncode or not found.stdout.strip():
+        return None
+    return Path(found.stdout.strip()) / "index.lock"
+
+
+def _publish_or_lock_notice(**arguments):
+    """publish_repository, with a left index lock reported in plain words (other failures as before)."""
+    try:
+        return publish_repository(**arguments)
+    except RuntimeError as exc:
+        lock = _lock_file(arguments["target"].path, str(exc))
+        if lock is None:
+            raise
+        raise DomainError(
+            ErrorCode.POLICY_VIOLATION,
+            f"작업 폴더의 Git 잠금 파일이 남아 게시하지 못했습니다({lock}). "
+            "다른 git 명령이 실행 중이 아닌지 확인한 뒤 그 파일을 지우고 다시 게시하세요.",
+        ) from None
+
+
+def _unpushed_messages(path, remote):
+    """Messages of every commit reachable from HEAD that a push target does not have.
+
+    What a target has is read from each push URL itself (``ls-remote``; a push goes to every
+    one of them), not from local tracking refs that may belong to another URL; when one cannot
+    be read, every commit counts for it. Messages are asked for in UTF-8 whatever the log
+    encoding setting says."""
+    messages = []
+    for url in git(path, "remote", "get-url", "--push", "--all", remote).splitlines():
+        listed = _run_git(path, ["ls-remote", url])
+        tips = [line.split("\t", 1)[0] for line in listed.stdout.splitlines()] if listed.returncode == 0 else []
+        known = []
+        if tips:
+            check = _run_git(path, ["cat-file", "--batch-check"], "\n".join(tips) + "\n")
+            rows = [line.split() for line in check.stdout.splitlines()]
+            known = [row[0] for row in rows if len(row) == 3 and row[1] in {"commit", "tag"}]
+        log = _run_git(
+            path, ["log", "--encoding=UTF-8", "--format=%B", "--stdin"], "\n".join(["HEAD", "--not", *known]) + "\n"
+        )
+        if log.returncode:
+            raise DomainError(ErrorCode.POLICY_VIOLATION, "Git operation failed; check repository configuration.")
+        messages.append(log.stdout)
+    return "\n".join(messages)
+
+
 class PublishAdapter:
     def __init__(self, runtime, *, external=None):
         self.runtime, self.store, self.external = runtime, runtime.store, external
@@ -64,7 +131,7 @@ class PublishAdapter:
             else ProcessOperation(["gh", *args], worktree).execute(120)
         )
 
-    def commit_message(self, task_id, repository_name):
+    def commit_message(self, task_id, repository_name, secrets=()):
         """Latest AI-written commit_message from a passed phase output, safe-checked.
 
         Prefers the node working on this repository's module; falls back to the task title.
@@ -96,19 +163,32 @@ class PublishAdapter:
                 except ValueError:
                     continue
                 if isinstance(control, dict) and control.get("handoff_status") == "pass":
-                    cleaned = clean_commit_message(control.get("commit_message"))
+                    raw = control.get("commit_message")
+                    # T-27 2/2: masked on the original, before it is normalized (CRLF to LF would
+                    # change a registered value written with CRLF); a masked message is not used.
+                    cleaned = clean_commit_message(
+                        outbound_strings(raw, tuple(secrets)) if isinstance(raw, str) else raw
+                    )
                     if cleaned:
                         found.append((modules.get(row["phase_id"]), cleaned))
         chosen = next((m for module, m in found if module == repository_name), None) or (
             found[0][1] if found else None
         )
         task = self.store.task(task_id)
-        if not chosen:
-            chosen = str(task.definition.get("title") or task_id)[:100]
+        # T-27 2/2: the text written by the AI or taken from the title is masked with the boundary
+        # list (before the title is shortened: a cut value is no longer found); the ownership
+        # trailer is added after it, unmasked (publish refuses a trailer that would hold a secret).
+        if chosen:
+            chosen = outbound_strings(chosen, tuple(secrets))
+        else:
+            chosen = outbound_strings(str(task.definition.get("title") or task_id), tuple(secrets))[:100]
         return f"{chosen}\n\nDevRoster-Task: {task_id}"
 
-    def pull_request_body(self, task_id, message):
-        """The AI's own explanation (commit body) plus the facts DevRoster verified."""
+    def pull_request_body(self, task_id, message, foreign=None):
+        """The AI's own explanation (commit body) plus the facts DevRoster verified.
+
+        Commits DevRoster did not make are listed by short sha only: their subjects are not
+        DevRoster's text and may hold unregistered secrets, so they never leave this machine."""
         from agent_dev.domain.output_language import language
 
         resolved = self.store.snapshot(task_id)["resolved"]
@@ -133,7 +213,18 @@ class PublishAdapter:
         requirements = self.store.task(task_id).definition.get("requirement_ids") or []
         if requirements:
             lines += ["", ("## 요구사항" if korean else "## Requirements"), ", ".join(requirements)]
+        if foreign and foreign.get("count"):
+            more = " 이상" if korean and foreign.get("truncated") else "+" if foreign.get("truncated") else ""
+            lines += [
+                "",
+                "## DevRoster가 만들지 않은 커밋" if korean else "## Commits not made by DevRoster",
+                (f"{foreign['count']}개{more}: " if korean else f"{foreign['count']}{more}: ")
+                + ", ".join(c["sha"] for c in foreign["commits"]),
+            ]
         return "\n".join(lines) + "\n"
+
+    def _foreign(self, binding, task_id):
+        return foreign_commits(binding, task_id, self.store.secrets)
 
     def publish(self, task_id, repository_name, request_id, *, dry_run=False):
         self.store.assert_change_allowed(task_id)
@@ -170,6 +261,11 @@ class PublishAdapter:
         drift_check.require_clear(self.store.db, task_id)
         local = completion_mode(self.store.snapshot(task_id)["resolved"]) == "local"
         if not dry_run:
+            from agent_dev.adapters.secrets import require_readable
+
+            # D-20: before the before_publish hooks run (their output is recorded) and before
+            # the commit, PR body and pushed records: mask with exactly the checked list.
+            self.store.secrets = tuple(set(self.store.secrets) | set(require_readable(self.runtime.root)))
             from agent_dev.adapters.ai_hooks import failure_text
 
             # before_publish hooks (secret scan, commit rules): a failure stops the publish.
@@ -179,8 +275,30 @@ class PublishAdapter:
             if failed:
                 raise DomainError(ErrorCode.VERIFICATION_FAILED, failed)
         binding = bindings[repository_name]
+        outbound = ()
+        if not dry_run:
+            from agent_dev.adapters.secrets import boundary
+
+            outbound = boundary(self.runtime.root, (), self.store.secrets)
+            # Identifiers sent as they are (masking would change them): the ownership trailer, and,
+            # when the result goes to GitHub, the branch, base branch, remote and module names.
+            names = [f"DevRoster-Task: {task_id}"]
+            if not local:
+                # The values actually used below (RepositoryTarget applies the same defaults).
+                names += [
+                    str(binding.get("branch", "")),
+                    str(binding.get("remote", "origin")),
+                    str(binding.get("default_branch", "main")),
+                    repository_name,
+                ]
+            if holds_value(names, outbound):
+                raise DomainError(
+                    ErrorCode.POLICY_VIOLATION,
+                    "작업 번호·브랜치·모듈 이름에 비밀값과 같은 글자가 있어 게시하지 않았습니다. "
+                    "짧은 비밀값이나 이름을 확인해주세요.",
+                )
         # The commit message the code role wrote in the project's language, else a fallback.
-        message = self.commit_message(task_id, repository_name)
+        message = self.commit_message(task_id, repository_name, outbound)
         if not WorktreeManager.validate(binding):
             raise DomainError(ErrorCode.POLICY_VIOLATION, "Publish worktree ownership mismatch.")
         target = RepositoryTarget(
@@ -196,6 +314,17 @@ class PublishAdapter:
         ).splitlines()
         if committed:
             validate_publish_paths(target.path, committed, list(target.allowed_paths))
+        if outbound and not local:
+            # T-27 2/2: every commit the push target does not have yet is pushed as it is (an
+            # earlier publish attempt whose push failed, a local completion before the base
+            # commit); their messages may hold a value registered since then.
+            messages = _unpushed_messages(target.path, target.remote)
+            if holds_value(messages, outbound):
+                raise DomainError(
+                    ErrorCode.POLICY_VIOLATION,
+                    "이미 만든 커밋 메시지에 비밀값이 들어 있어 게시하지 않았습니다. "
+                    "작업 브랜치의 커밋 메시지를 고친 뒤 다시 게시해주세요.",
+                )
         if dry_run:
             result = publish_repository(
                 target=target,
@@ -211,6 +340,8 @@ class PublishAdapter:
                 "branch": result.branch,
                 "commands": result.commands,
                 "completion": "local" if local else "github",
+                # D-19: commits DevRoster did not make go out with the publish (warning only).
+                "foreign_commits": self._foreign(binding, task_id),
             }
         self.runtime.require_flag("publish")
         key = f"publish:{task_id}:{repository_name}:{self.store.snapshot(task_id)['digest']}"
@@ -241,8 +372,8 @@ class PublishAdapter:
                 if local:
                     # Local completion: commit the verified changes on the task branch only.
                     if rows:
-                        return rows[0]
-                    publish_repository(
+                        return dict(rows[0], foreign_commits=self._foreign(binding, task_id))
+                    _publish_or_lock_notice(
                         target=target,
                         task_id=task_id,
                         commit=True,
@@ -262,11 +393,12 @@ class PublishAdapter:
                         self.store._event(
                             sql, task_id, "LocalCommitCreated", {"publish_id": publish_id, "sha": sha}
                         )
-                    return self.store.db.rows(
-                        "SELECT * FROM publish_records WHERE id=?", (publish_id,)
-                    )[0]
+                    return dict(
+                        self.store.db.rows("SELECT * FROM publish_records WHERE id=?", (publish_id,))[0],
+                        foreign_commits=self._foreign(binding, task_id),
+                    )
                 if rows and rows[0]["pr_number"]:
-                    return rows[0]
+                    return dict(rows[0], foreign_commits=self._foreign(binding, task_id))
                 # A crash after a push is recovered by querying the branch's existing PR first.
                 existing = json.loads(
                     self._gh(
@@ -284,7 +416,7 @@ class PublishAdapter:
                     )
                 )
                 if not existing:
-                    publish_repository(
+                    _publish_or_lock_notice(
                         target=target,
                         task_id=task_id,
                         commit=True,
@@ -295,7 +427,12 @@ class PublishAdapter:
                     )
                     with tempfile.TemporaryDirectory() as folder:
                         body = Path(folder) / "body.md"
-                        body.write_text(self.pull_request_body(task_id, message), encoding="utf-8")
+                        body.write_text(
+                            outbound_strings(
+                                self.pull_request_body(task_id, message, self._foreign(binding, task_id)), outbound
+                            ),
+                            encoding="utf-8",
+                        )
                         self._gh(
                             target.path,
                             [
@@ -355,9 +492,10 @@ class PublishAdapter:
                     self.store._event(
                         sql, task_id, "PullRequestCreated", {"publish_id": publish_id, "sha": sha}
                     )
-                return self.store.db.rows(
-                    "SELECT * FROM publish_records WHERE id=?", (publish_id,)
-                )[0]
+                return dict(
+                    self.store.db.rows("SELECT * FROM publish_records WHERE id=?", (publish_id,))[0],
+                    foreign_commits=self._foreign(binding, task_id),
+                )
 
         return self.runtime.safety.command(
             request_id, {"operation": "publish", "key": key}, operation
@@ -406,7 +544,19 @@ class PublishAdapter:
                         "변경을 정리한 뒤 다시 완료해주세요.",
                     )
                 else:
-                    git(checkout, "merge", "--ff-only", sha)
+                    moved = _run_git(checkout, ["merge", "--ff-only", sha])
+                    if moved.returncode:
+                        lock = _lock_file(checkout, moved.stderr)
+                        if lock is None:
+                            raise DomainError(
+                                ErrorCode.POLICY_VIOLATION,
+                                f"{checkout}에서 {default}를 작업 커밋으로 빠르게 옮기지 못했습니다. 저장소 상태를 확인해주세요.",
+                            )
+                        raise DomainError(
+                            ErrorCode.POLICY_VIOLATION,
+                            f"{checkout}의 Git 잠금 파일이 남아 기본 브랜치에 병합하지 못했습니다({lock}). "
+                            "다른 git 명령이 실행 중이 아닌지 확인한 뒤 그 파일을 지우고 다시 완료하세요.",
+                        )
 
     def _refresh(self, task_id, lease):
         resolved = self.store.snapshot(task_id)["resolved"]

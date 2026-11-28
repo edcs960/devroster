@@ -17,7 +17,9 @@ def test_tree_file_search_and_no_graph_dependency(source):
     assert source.tree('source')['entries'][0]['name']=='src'
     file=source.read('source','src/a.py')
     assert file['lines'][0]=='def a():'
-    assert source.search('source','a.py')['results'][0]['path']=='src/a.py'
+    from agent_dev.adapters.source_search import SourceSearch
+
+    assert SourceSearch(source).search('source','a.py')['results'][0]['path']=='src/a.py'
     assert source.graph('source')['state']=='not_prepared'
 
 

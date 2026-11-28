@@ -111,7 +111,7 @@ def verify(provider, root, model=""):
             raise
 
     selected.run = diagnostic_run
-    from agent_dev.adapters.workflow_definitions import WorkflowDefinitions
+    from agent_dev.adapters.workflow_services import definitions
 
     approved = []
     try:
@@ -120,7 +120,7 @@ def verify(provider, root, model=""):
         for attempt in range(3):
             if execution.get("reason") != "AWAITING_WORKFLOW_APPROVAL":
                 break
-            workflow = WorkflowDefinitions(project)
+            workflow = definitions(project)
             for node_id, row in workflow.execution_state("LIVE-001")["nodes"].items():
                 if row["state"] == "awaiting_approval":
                     workflow.approve(

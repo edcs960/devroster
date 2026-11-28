@@ -15,3 +15,7 @@ roles: [developer, qa, ux-ui]
 5. 성공은 토스트, 입력 오류는 필드 아래, 막히는 오류는 해결 행동이 있는 배너로 나오는지 본다.
 6. 관련 브라우저 테스트(`tests/*_browser.cjs`, `tests/*.js`)를 Playwright 환경변수를 지정해 실행한다.
 7. 확인한 폭·결과·스크린샷 위치를 작업 결과에 적는다. 확인하지 못한 항목은 이유와 함께 적는다.
+8. 화면을 바꾼 작업이면 캡처와 화면 감사 절차를 이 저장소의 카탈로그 원본대로 따른다(DevRoster 자체는 ui-quality를 설치하지 않는다).
+   - 변경 전·후 캡처: `agent_dev/defaults/skill_catalog/workflow-progress-screenshots/SKILL.md` (같은 폭·상태·데이터, 캡처는 저장소 밖에 저장, 외부 전송 금지)
+   - 긴 페이지: `agent_dev/defaults/skill_catalog/stitched-full-page-capture/SKILL.md`
+   - 화면 감사(보고만): `agent_dev/defaults/skill_catalog/audit-ai-design-slop/SKILL.md`

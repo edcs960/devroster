@@ -1,6 +1,7 @@
 """Live log: readable lines while an AI CLI runs, without model reasoning or secrets."""
 
 import json
+import os
 import subprocess
 import sys
 import time
@@ -11,7 +12,7 @@ from test_budget_pause import Runner, runtime_with
 from agent_dev.adapters import live_log as logs
 from agent_dev.adapters.execution_view import live_log
 from agent_dev.domain.live_log import summarize
-from agent_dev.runners.common import stream_communicate
+from agent_dev.runners.process import run_cli
 from agent_dev.runners.usage import claude_result, claude_session
 
 
@@ -96,28 +97,40 @@ def test_logs_move_out_of_a_folder_being_removed_and_expire_later(tmp_path):
     assert not kept.exists() and not kept.parent.exists()
 
 
-def test_lines_arrive_while_the_process_runs():
-    script = "import sys,time\nfor i in range(3):\n    print('line', i, flush=True)\n    time.sleep(0.2)\nprint('err', file=sys.stderr)"
-    process = subprocess.Popen(
-        [sys.executable, "-c", script], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        text=True, encoding="utf-8",
+def test_lines_arrive_while_the_process_runs(tmp_path):
+    # The child waits until our on_line saw its first line (a marker file): no wall clock.
+    marker = tmp_path / "seen"
+    script = (
+        "import sys,time,pathlib\nprint('line 0', flush=True)\nm=pathlib.Path(sys.argv[1])\n"
+        "end=time.time()+20\nwhile not m.exists() and time.time()<end: time.sleep(0.01)\n"
+        "print('line 1' if m.exists() else 'late', flush=True)\nprint('err', file=sys.stderr)"
     )
     seen = []
-    started = time.monotonic()
-    stdout, stderr = stream_communicate(process, "", 10, lambda stream, text: seen.append((stream, text.strip(), time.monotonic() - started)))
-    assert stdout.splitlines() == ["line 0", "line 1", "line 2"] and stderr.strip() == "err"
-    first = next(t for s, text, t in seen if text == "line 0")
-    assert first < 0.35  # Received before the process finished (~0.6s).
+
+    def on_line(stream, text):
+        seen.append((stream, text.strip()))
+        if text.strip() == "line 0":
+            marker.write_text("x", encoding="utf-8")
+
+    run = run_cli([sys.executable, "-c", script, str(marker)], env=None, cwd=tmp_path, input_text="", timeout=30, on_line=on_line)
+    assert run.stdout.splitlines() == ["line 0", "line 1"] and run.stderr.strip() == "err"
+    assert ("stdout", "line 0") in seen and ("stderr", "err") in seen
 
 
-def test_a_hung_process_times_out_and_is_stopped():
-    process = subprocess.Popen(
-        [sys.executable, "-c", "import time; time.sleep(30)"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE, text=True, encoding="utf-8",
-    )
+def test_a_hung_process_times_out_and_is_stopped(tmp_path):
+    record = tmp_path / "pid"
     with pytest.raises(subprocess.TimeoutExpired):
-        stream_communicate(process, "", 0.5, lambda *a: None)
-    assert process.poll() is not None
+        run_cli(
+            [sys.executable, "-c", "import os,sys,time; open(sys.argv[1],'w').write(str(os.getpid())); time.sleep(30)", str(record)],
+            env=None, cwd=tmp_path, input_text="", timeout=5, on_line=lambda *a: None, grace=0.5,
+        )  # fmt: skip
+    pid = int(record.read_text(encoding="utf-8"))
+    try:
+        os.kill(pid, 0)
+        gone = False
+    except OSError:
+        gone = True
+    assert gone  # reaped before run_cli returned
 
 
 def test_log_api_follows_the_latest_step(tmp_path):

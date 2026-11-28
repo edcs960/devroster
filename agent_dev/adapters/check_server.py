@@ -11,9 +11,12 @@ verification step. It is started by the AI CLI for one step and exits with it.
 """
 
 import json
+import signal
 import subprocess
 import sys
 from pathlib import Path
+
+from agent_dev.domain.errors import DomainError, ErrorCode
 
 SERVER = {"name": "devroster-checks", "version": "1"}
 TOOL = "run_project_check"
@@ -56,6 +59,9 @@ def run_check(check):
         process = run_bounded(
             check["command"], cwd=check["cwd"], env=env, timeout=max(1, int(check.get("timeout", 900))),
             limit=2_000_000, tail=OUTPUT_TAIL,
+            # The check ends with this server, however it dies; the runner waits for the entry in
+            # record_dir to disappear before it inspects the role's changes (T-39, D10·D22).
+            watch_parent=True, record_dir=check.get("record_dir"),
         )
         code = 125 if process.overflow else process.returncode
         output = process.output.decode("utf-8", errors="replace")
@@ -63,7 +69,14 @@ def run_check(check):
         code, output = 124, "제한 시간을 넘겨 중단했습니다."
     except OSError:
         code, output = 127, "검증 명령을 실행할 수 없습니다."
-    return f"gate: {check['name']}\nexit code: {code}\n\n{redact(output)}"
+    except DomainError as exc:
+        if exc.code != ErrorCode.CAPABILITY_UNAVAILABLE:
+            raise
+        code, output = 126, "검증 명령의 프로세스 정리를 확인할 수 없어 실행하지 않았습니다."
+    # The AI reads this output: mask the approved values the check itself received too
+    # (the run that started this server already refused if any registered value was unreadable).
+    received = tuple(value for key, value in env.items() if key in check.get("environment_keys", []) and value)
+    return f"gate: {check['name']}\nexit code: {code}\n\n{redact(output, received)}"
 
 
 def handle(message, checks, state):
@@ -119,4 +132,6 @@ def main(argv=None, stdin=None, stdout=None):
 
 
 if __name__ == "__main__":
+    # A SIGTERM ends the server through SystemExit, so a running check is cleaned up too (D10).
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     raise SystemExit(main())

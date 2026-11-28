@@ -1,5 +1,7 @@
 """External messenger page: Slack settings, bot token, connection check and the listener."""
 
+import sys
+from pathlib import Path
 from typing import ClassVar
 from urllib.parse import urlsplit
 
@@ -30,8 +32,14 @@ class MessengerWeb(LocalWeb):
 
     def autostart(self):
         """The app starts the listener when the saved settings say so."""
+        from agent_dev.adapters.workspace_trust import is_trusted
+
         settings = messenger.read_settings(self.root)
         if settings["enabled"] and messenger.token_saved():
+            if not is_trusted(self.root):  # T-58: never with settings not trusted here
+                self._listener()._error("설정 신뢰 전이라 슬랙 리스너를 시작하지 않았습니다.")
+                print("설정 신뢰 전이라 슬랙 리스너를 시작하지 않았습니다.", file=sys.stderr, flush=True)
+                return
             self._listener().start()
 
     def close(self):
@@ -49,7 +57,18 @@ class MessengerWeb(LocalWeb):
         super().handle(handler)
 
     def get(self, action, query):
-        return messenger.status(self.root, self.listener)
+        # The token is this computer's; channel, allowlists, commands and the listener belong to
+        # this project. The page names the project those settings are saved in (T-24 U10).
+        return dict(messenger.status(self.root, self.listener), project=self._project())
+
+    def _project(self):
+        from agent_dev.adapters.project_setup import ProjectSetup
+
+        try:
+            name = ProjectSetup(self.root).read()["name"]
+        except (OSError, ValueError, KeyError, DomainError):
+            name = ""
+        return {"name": name or Path(self.root).name, "root": str(self.root)}
 
     def post(self, action, payload):
         if action == "save":
@@ -61,7 +80,11 @@ class MessengerWeb(LocalWeb):
                 before[key] != saved[key] for key in ("socket_mode", "channel_id")
             ):
                 self.listener.stop()  # The Socket Mode connection is made when it starts.
-                self.listener.start()
+                try:
+                    self.listener.start()
+                except DomainError as error:
+                    if error.code != ErrorCode.APPROVAL_REQUIRED:
+                        raise  # untrusted: stays stopped, the status says trust_required
         elif action == "token":
             if payload.get("delete") is True:
                 messenger.delete_token()

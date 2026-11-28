@@ -1,6 +1,7 @@
 """Mount project tools consistently in all existing web entry points."""
 
 from agent_dev.ui.changes_server import ChangesWeb
+from agent_dev.ui.deliverables_server import DeliverablesWeb
 from agent_dev.ui.design_reference_server import DesignReferenceWeb
 from agent_dev.ui.integration_server import IntegrationWeb
 from agent_dev.ui.journey_server import JourneyWeb
@@ -23,6 +24,7 @@ class FeatureRoutes:
             DesignReferenceWeb(root),
             NavigationWeb(root),
             JourneyWeb(root),
+            DeliverablesWeb(root),
             ChangesWeb(root),
             ReviewWeb(root),
             WikiWeb(root),
@@ -51,6 +53,7 @@ class FeatureRoutes:
                 SourceWeb,
                 NavigationWeb,
                 JourneyWeb,
+                DeliverablesWeb,
                 ChangesWeb,
                 ReviewWeb,
                 WikiWeb,

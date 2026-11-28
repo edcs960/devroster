@@ -44,7 +44,13 @@ SCOPES = ("workspace", "management")
 ACTIONS = ("resume", "rollback")
 MIGRATION_ID = re.compile(r"[a-f0-9]{32}")
 CONFIG_DIRS = ("config", "starter", "data")
-CACHE_DIRS = ("design-references", "integration-artifacts", "source-graphs")
+CACHE_DIRS = (
+    "design-references",
+    "integration-artifacts",
+    "source-graphs",
+    "design-approvals",
+    "design-assets",
+)
 SKIPPED = {"process_registry.json"}
 LOCATION_KEYS = ("workspace_id", "source_root", "runtime_root")
 
@@ -222,7 +228,8 @@ def _disk_check(checks, destination, needed):
 
 
 def _active_processes(paths):
-    from agent_dev.storage.process_registry import is_process_alive
+    # A PID now held by another process is not ours (T-95); one we cannot identify still counts.
+    from agent_dev.storage.process_registry import GONE, entry_state
 
     alive = []
     for path in paths:
@@ -233,7 +240,7 @@ def _active_processes(paths):
         except (OSError, ValueError, AttributeError):
             rows = []
         alive.extend(
-            row for row in rows if isinstance(row.get("pid"), int) and is_process_alive(row["pid"])
+            row for row in rows if isinstance(row, dict) and entry_state(row) != GONE
         )
     return alive
 

@@ -86,9 +86,17 @@ REASONS = {
         "변경사항 확인이 남았습니다",
         "PR, CI와 게시 정책을 확인하세요. 검증 통과만으로 완료되지는 않습니다.",
     ),
+    "EXECUTION_STOPPED": (
+        "실행이 중간에 멈췄습니다",
+        "실행하던 프로그램이 끝나 단계가 완료되지 않았습니다. 이어서 실행하면 멈춘 단계부터 다시 합니다. 그 단계가 권한 밖 파일을 바꿨다면 먼저 확인을 요청합니다.",
+    ),
     "INTERRUPTED_CHANGES": (
         "중단된 단계가 남긴 변경을 확인하세요",
         "권한 밖 변경은 복사해 두었습니다. 이어서 실행하면 그 파일들을 되돌리고 다시 실행합니다.",
+    ),
+    "VERIFICATION_CHANGED_SOURCE": (
+        "검증이 소스나 커밋을 바꿨습니다",
+        "검증 명령이 파일을 고치거나 git commit을 실행했습니다. 변경 검토에서 DevRoster가 만들지 않은 커밋을 확인해 되돌린 뒤 이어서 실행하세요.",
     ),
     "BUDGET_PAUSE": (
         "예산에 도달해 멈췄습니다",
@@ -182,12 +190,15 @@ def task_display(data):
     ]
     # Inspection commands are always safe to suggest. Mutating CLI actions are
     # suggestions only; the workflow still enforces all approvals and limits.
+    # T-24 K3: the next step is the shared one (task_guidance); the terminal only gets the safe
+    # subset of it (run, verify, otherwise explain), as before.
     command = ""
+    step = ((data.get("guidance") or {}).get("next") or {}).get("id")
     if data.get("source") == "legacy":
         command = shlex.join(["devroster", "resume", task["task_id"]])
-    elif not reasons and state == "ready":
+    elif step == "task.run" and not reasons:
         command = shlex.join(["devroster", "task", "run", task["task_id"]])
-    elif state == "verifying" and all(row["code"] == "VERIFICATION_PENDING" for row in reasons):
+    elif step == "task.verify" and all(row["code"] == "VERIFICATION_PENDING" for row in reasons):
         command = shlex.join(["devroster", "task", "verify", task["task_id"]])
     else:
         command = shlex.join(["devroster", "task", "explain", task["task_id"]])
@@ -196,7 +207,7 @@ def task_display(data):
             "title": "기록·재개 안내 확인"
             if data.get("source") == "legacy"
             else "작업 실행"
-            if not reasons and state == "ready"
+            if " run " in command
             else "결과 검증"
             if " verify " in command
             else "터미널에서 상세 확인",

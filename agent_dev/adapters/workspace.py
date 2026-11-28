@@ -46,6 +46,11 @@ def initialize(
     from agent_dev.core.output_paths import slugify
 
     root = Path(root).expanduser().resolve()
+    from agent_dev.adapters.project_roots import protected_root_problem
+
+    problem = protected_root_problem(root)
+    if problem:
+        raise DomainError(ErrorCode.INVALID_INPUT, problem)
     managed = root / ".agent-dev"
     name = name.strip() or root.name
     project_id = project_id.strip() or slugify(name)

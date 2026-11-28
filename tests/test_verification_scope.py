@@ -96,6 +96,12 @@ def test_changed_scope_skips_untouched_repository_gates(tmp_path):
     assert rows["source_unit"][:2] == (True, 0)
     assert rows["other_unit"][:2] == (True, None)
     assert rows["other_unit"][2].startswith("Skipped: repository 'other' has no changes")
+    # A report reads the structured status, never the wording: the skip is not a passed test.
+    from agent_dev.domain.test_evidence import SKIPPED_SCOPE, gate_verdict
+
+    stored = {r["gate"]: dict(r) for r in runtime.store.db.rows("SELECT gate,passed,exit_code,evidence FROM verification_results")}
+    assert json.loads(stored["other_unit"]["evidence"])["status"] == SKIPPED_SCOPE
+    assert gate_verdict(stored["other_unit"]) == SKIPPED_SCOPE and gate_verdict(stored["source_unit"]) == "passed"
 
 
 def test_default_scope_runs_every_gate(tmp_path):

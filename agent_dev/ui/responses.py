@@ -8,7 +8,8 @@ def send(handler, data, kind="application/json", status=200, filename=None):
         data = json.dumps(data, ensure_ascii=False).encode("utf-8")
     handler.send_response(status)
     handler.send_header(
-        "Content-Type", kind + ("; charset=utf-8" if kind != "application/zip" else "")
+        "Content-Type",
+        kind + ("; charset=utf-8" if kind != "application/zip" and not kind.startswith("image/") else ""),
     )
     handler.send_header("Content-Length", str(len(data)))
     handler.send_header("Cache-Control", "no-store")

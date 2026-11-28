@@ -17,6 +17,7 @@ from pathlib import Path
 
 from agent_dev.adapters.credential_store import CredentialStore
 from agent_dev.domain.errors import DomainError, ErrorCode
+from agent_dev.domain.studio import StudioError
 
 CONNECTION = "messenger-slack"
 TOKEN_KEY = "SLACK_BOT_TOKEN"
@@ -77,6 +78,11 @@ def esc(value):
     return str(value).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
+
+UNREADABLE_NOTICE = (
+    "DevRoster: OS 보안 저장소에서 읽지 못한 값이 있어 내용을 보내지 않았습니다. "
+    "앱의 AI·환경 설정(공유 인증은 공통 설정)에서 값을 다시 입력해주세요."
+)
 class StudioService:
     """Studio and its generation jobs for one workspace, without the web layer."""
 
@@ -124,9 +130,11 @@ def state_path(root):
 
 
 def _read_json(path, default):
-    try:
-        value = json.loads(Path(path).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    from agent_dev.core.io import UnsafeFile, read_regular_file
+
+    try:  # a FIFO or device in its place reads as the default, never blocks (T-58)
+        value = json.loads(read_regular_file(Path(path), 1_000_000, follow_links=True).decode("utf-8"))
+    except (OSError, ValueError, UnsafeFile):
         return copy.deepcopy(default)
     return value if isinstance(value, dict) else copy.deepcopy(default)
 
@@ -139,7 +147,12 @@ def _write_json(path, value):
 
 
 def read_settings(root):
-    stored = _read_json(settings_path(root), {}).get("slack", {})
+    return effective(_read_json(settings_path(root), {}).get("slack", {}))
+
+
+def effective(stored):
+    """The settings the listener acts on: ``stored`` (the file's ``slack`` object) over DEFAULTS."""
+    stored = stored if isinstance(stored, dict) else {}
     value = copy.deepcopy(DEFAULTS)
     value.update(
         {k: v for k, v in stored.items() if k in DEFAULTS and k not in {"commands", "bot_commands"}}
@@ -198,8 +211,12 @@ def normalize_settings(value):
 
 
 def save_settings(root, value):
+    from agent_dev.adapters.trust_approvals import saving_outside
+
     result = normalize_settings(value)
-    _write_json(settings_path(root), {"slack": result})
+    with saving_outside(root) as wrote:  # setup lock; a trusted folder keeps its pin (T-58)
+        _write_json(settings_path(root), {"slack": result})
+        wrote(messenger={"slack": result})
     return result
 
 
@@ -336,6 +353,9 @@ def _outcome(subject, envelope):
     return f"❌ {subject} 실패: {esc(failure)}" if failure else f"✅ {subject} 완료"
 
 
+TRUST_STOPPED = "설정 신뢰 전이거나 신뢰 뒤 설정이 바뀌어 슬랙 리스너를 멈췄습니다. 설정 신뢰 후 다시 시작해주세요."
+
+
 class MessengerListener:
     def __init__(self, root, *, studio_web=None, client_factory=client, console=None, clock=time.time):
         self.root = Path(root)
@@ -380,9 +400,19 @@ class MessengerListener:
     def running(self):
         return self._thread is not None and self._thread.is_alive()
 
+    def _trusted(self):
+        """The listener reads the project's channel with this computer's token: only for a folder
+        whose settings are trusted here (T-58). Checked at start and on every poll."""
+        from agent_dev.adapters.workspace_trust import is_trusted
+
+        return is_trusted(self.root)
+
     def start(self):
         if self.running:
             return
+        from agent_dev.adapters.workspace_trust import require
+
+        require(self.root, "슬랙 리스너 시작")  # before a thread or a Socket Mode connection
         self._stop.clear()
         self._wake.clear()
         self._thread = threading.Thread(target=self.run, daemon=True, name="devroster-slack")
@@ -402,6 +432,9 @@ class MessengerListener:
         self.socket_state = "off"
 
     def run(self):
+        from agent_dev.adapters.workspace_trust import require
+
+        require(self.root, "슬랙 리스너 시작")  # `messenger listen` calls run() directly
         self._start_socket()
         woke, last_read = True, float("-inf")
         while not self._stop.is_set():
@@ -418,6 +451,11 @@ class MessengerListener:
                 self._error(f"리스너 오류: {type(error).__name__}")
             woke = self._wake.wait(read_settings(self.root)["poll_seconds"])
             self._wake.clear()
+        with self._lock:  # stopped itself (trust lost) or by stop(): release the claim
+            state = self.state()
+            if state.get("owner") == self.owner:
+                state.update(owner="", heartbeat=0, socket={"state": "off", "error": "", "at": self.clock()})
+                self._save(state)
 
     def _start_socket(self):
         settings = read_settings(self.root)
@@ -435,8 +473,10 @@ class MessengerListener:
         self._socket_thread.start()
 
     def _socket_report(self, state, error):
-        self.socket_state = state
         with self._lock:
+            if self._stop.is_set():  # stop() and the poll loop write "off": a late report never wins
+                return
+            self.socket_state = state
             current = self.state()
             current["socket"] = {"state": state, "error": error, "at": self.clock()}
             self._save(current)
@@ -449,7 +489,26 @@ class MessengerListener:
 
     # polling --------------------------------------------------------------------------
 
+    def _post(self, slack, settings, text, thread_ts):
+        """Every Slack message goes out masked with the complete list of registered values;
+        while one cannot be read (D-20) only a fixed notice is sent instead of the content."""
+        from agent_dev.adapters.secrets import strict_secrets
+        from agent_dev.domain.content import redact
+
+        try:
+            text = redact(text, strict_secrets(self.root))
+        except DomainError:
+            text = UNREADABLE_NOTICE
+        slack.post(settings["channel_id"], text, thread_ts=thread_ts)
+
     def poll_once(self, fetch=True):
+        if not self._trusted():
+            # First, before the settings decide anything (a damaged or switched-off file is read
+            # as defaults): stop, Socket Mode too (same event); no Slack call. The user restarts.
+            self._error(TRUST_STOPPED)
+            self._stop.set()
+            self._wake.set()
+            return {"skipped": "trust_required"}
         settings = read_settings(self.root)
         if not settings["enabled"]:
             return {"skipped": "disabled"}
@@ -488,7 +547,7 @@ class MessengerListener:
                 # Saved before replying: if Slack fails below, the next poll must not answer
                 # this message again (the command itself is already idempotent by request ID).
                 self._save(state)
-                slack.post(settings["channel_id"], reply, thread_ts=ts)
+                self._post(slack, settings, reply, ts)
             self._follow(slack, settings, state)
             self._notify(slack, settings, state)
             state.update(last_poll=self.clock(), last_error="", heartbeat=self.clock())
@@ -544,7 +603,7 @@ class MessengerListener:
             if kind == "run":
                 return self._run(command, request_id)
             return self._request(command)
-        except DomainError as error:
+        except (DomainError, StudioError) as error:  # Studio refusals (e.g. D-32) carry fixed text
             return f"❌ 처리하지 못했습니다: {esc(error)}", None
 
     def _cli(self, *arguments, request_id=None):
@@ -598,10 +657,13 @@ class MessengerListener:
             return _outcome(f"설계 *{esc(command['id'])}* v{command['version']} 승인", envelope)
         if target == "plan":
             envelope = self._cli("plan", "approve", command["id"], "--actor", actor, request_id=request_id)
-            return _outcome(f"계획 *{esc(command['id'])}* 승인", envelope)
-        from agent_dev.adapters.workflow_definitions import WorkflowDefinitions
+            reply = _outcome(f"계획 *{esc(command['id'])}* 승인", envelope)
+            result = (envelope.get("result") or {}) if not _failure(envelope) else {}
+            warnings = [w for w in (result.get("price_warning"), result.get("trust_warning")) if w]
+            return reply + "".join(f"\n⚠️ {esc(w)}" for w in warnings)  # D-03·D-32: reported, not blocking.
+        from agent_dev.adapters.workflow_services import definitions
 
-        nodes = WorkflowDefinitions(self.root).execution_state(command["task_id"])["nodes"]
+        nodes = definitions(self.root).execution_state(command["task_id"])["nodes"]
         node = nodes.get(command["node_id"])
         if not node or node["state"] != "awaiting_approval":
             return (
@@ -690,7 +752,7 @@ class MessengerListener:
             text = self._transition(task, known.get(task_id), new, settings)
             state["task_states"][task_id] = new
             self._save(state)
-            slack.post(settings["channel_id"], text, thread_ts=threads.get(task_id))
+            self._post(slack, settings, text, threads.get(task_id))
             if new in {"completed", "cancelled"}:
                 threads.pop(task_id, None)
             state["recent"].append(
@@ -710,7 +772,7 @@ class MessengerListener:
             hint = (
                 f"승인: `승인 단계 {esc(task_id)} {node}`"
                 if settings["commands"]["approve"]
-                else "DevRoster *개발 흐름* 화면에서 승인해주세요."
+                else "DevRoster 작업실의 *실행 상태·단계 승인*에서 승인해주세요."
             )
             return f"🙋 {head} — *승인 대기* (`{node}`)\n{hint}"
         reasons = result.get("reasons") or []
@@ -751,15 +813,18 @@ class MessengerListener:
             if text:
                 del state["pending"][ts]
                 self._save(state)  # At most one outcome message per request.
-                slack.post(settings["channel_id"], text, thread_ts=ts)
+                self._post(slack, settings, text, ts)
 
 
 def status(root, listener=None):
     """What the settings page and `devroster messenger status` show (no secrets)."""
     settings = read_settings(root)
     state = _read_json(state_path(root), {})
+    from agent_dev.adapters.workspace_trust import is_trusted
+
     return {
         "settings": settings,
+        "trust_required": not is_trusted(root),
         "token_saved": token_saved(),
         "app_token_saved": app_token_saved(),
         "token_sources": CredentialStore.shared_sources(CONNECTION),

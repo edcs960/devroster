@@ -576,16 +576,30 @@ def test_wheel_build_contains_brand_mark_svg(tmp_path):
         if importlib.util.find_spec(name) is None:
             pytest.skip(f"{name} not available — wheel build prerequisite missing")
 
+    import shutil
+
     repo_root = Path(__file__).resolve().parents[1]
+    # Build a copy: an in-place build writes build/ and *.egg-info into the repository, which
+    # parallel test workers may be walking at the same time (T-91).
+    source = tmp_path / "src"
+    source.mkdir()
+    for name in ("pyproject.toml", "README.md", "LICENSE", "MANIFEST.in"):
+        if (repo_root / name).is_file():
+            shutil.copy2(repo_root / name, source / name)
+    shutil.copytree(repo_root / "agent_dev", source / "agent_dev", ignore=shutil.ignore_patterns("__pycache__"))
+    had_build = (repo_root / "build").exists()
+    out = tmp_path / "out"
     result = subprocess.run(
         [sys.executable, "-m", "pip", "wheel", "--no-deps",
          "--no-build-isolation", "-q",
-         str(repo_root),
-         "-w", str(tmp_path)],
+         str(source),
+         "-w", str(out)],
         capture_output=True, text=True, encoding="utf-8", errors="replace", check=False, timeout=60,
         cwd=str(tmp_path),
     )
-    wheels = list(tmp_path.glob("*.whl"))
+    if not had_build:
+        assert not (repo_root / "build").exists(), "the wheel build must not write into the repository"
+    wheels = list(out.glob("*.whl"))
     assert result.returncode == 0 and wheels, (
         f"wheel build failed (rc={result.returncode}): {result.stderr[:400]}"
     )

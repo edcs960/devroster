@@ -73,7 +73,7 @@ class WindowsJob:
             process.kill()
             process.wait(timeout=1)
             raise DomainError(
-                ErrorCode.CAPABILITY_UNAVAILABLE, "MCP 프로세스 트리 소유권 확보에 실패했습니다."
+                ErrorCode.CAPABILITY_UNAVAILABLE, "프로세스 트리 소유권을 확보하지 못해 실행하지 않았습니다."
             )
 
     def close(self):

@@ -464,3 +464,50 @@ def test_a_failed_notification_does_not_repeat_earlier_ones(workspace):
     app.poll_once()
     posted = [text.split("*")[1] for _, text in slack.posts]
     assert posted == ["TASK-001", "TASK-003"]
+
+
+def test_a_plan_approval_reply_carries_the_price_warning(workspace, monkeypatch):
+    settings = messenger.read_settings(workspace)
+    settings["commands"]["approve"] = True
+    messenger.save_settings(workspace, settings)
+    envelopes = {
+        "PLAN-1": {"status": "completed", "result": {"price_warning": "비용을 추정할 수 없는 종량제 AI 모델: exaone_api · K-EXAONE."}},
+        "PLAN-2": {"status": "completed", "result": {}},
+        "PLAN-3": {"status": "rejected", "error": {"message": "없음"}, "result": {"price_warning": "x"}},
+    }
+    idle = {"status": "completed", "result": {"tasks": []}}
+    monkeypatch.setattr(
+        messenger.MessengerListener, "_cli", lambda self, *a, **k: envelopes.get(a[2], idle) if len(a) > 2 else idle
+    )
+    slack, clock = FakeSlack(), [1000.0]
+    app = listener(workspace, slack, FakeConsole(), clock)
+    app.poll_once()
+    slack.messages = [{"ts": f"100{i}.0", "user": USER, "text": f"승인 계획 PLAN-{i}"} for i in (1, 2, 3)]
+    app.poll_once()
+    replies = dict(slack.posts)
+    assert replies["1001.0"] == "✅ 계획 *PLAN-1* 승인 완료\n⚠️ 비용을 추정할 수 없는 종량제 AI 모델: exaone_api · K-EXAONE."
+    assert replies["1002.0"] == "✅ 계획 *PLAN-2* 승인 완료"
+    assert replies["1003.0"].startswith("❌") and "⚠️" not in replies["1003.0"]
+
+
+def test_a_refused_studio_request_is_answered_and_polling_goes_on(workspace):
+    from agent_dev.adapters.repository_trust import REFUSED
+    from agent_dev.domain.studio import StudioError
+
+    slack, clock, studio = FakeSlack(), [1000.0], FakeStudioWeb()
+
+    def refused(project_id, version, kind):
+        raise StudioError(REFUSED, 409)  # D-32: Codex is the only tool of an untrusted repository
+
+    studio.jobs.start = refused
+    app = messenger.MessengerListener(
+        workspace, studio_web=studio, client_factory=lambda: slack, console=FakeConsole(),
+        clock=lambda: clock[0],
+    )
+    app.poll_once()
+    slack.messages = [{"ts": "1001.0", "user": USER, "text": "요청 회원 탈퇴\n본문"}]
+    app.poll_once()
+    assert slack.posts[-1][1].startswith("❌ 처리하지 못했습니다") and "Codex CLI" in slack.posts[-1][1]
+    slack.messages = [{"ts": "1002.0", "user": USER, "text": "도움말"}]
+    app.poll_once()  # the listener still answers
+    assert slack.posts[-1][0] == "1002.0"

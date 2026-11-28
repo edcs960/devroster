@@ -14,6 +14,8 @@ from typing import NoReturn
 
 from agent_dev.adapters.environment import validate_key
 from agent_dev.adapters.global_settings import GlobalStore
+from agent_dev.adapters.shared_binding_state import binding_state  # noqa: F401 - kept importable here
+from agent_dev.adapters.shared_binding_state import definition as shared_definition
 from agent_dev.domain.content import canonical, digest
 from agent_dev.domain.errors import DomainError, ErrorCode
 
@@ -44,29 +46,6 @@ def _identifier(value, label):
     if not isinstance(value, str) or not IDENTIFIER.fullmatch(value):
         invalid(label + "는 영문으로 시작하는 이름이어야 합니다.")
     return value
-
-
-def _definition(conn, connection_id, version):
-    row = conn.execute(
-        "SELECT * FROM global_connection_versions WHERE connection_id=? AND version=?",
-        (connection_id, version),
-    ).fetchone()
-    return None if row is None else {"digest": row["digest"], **json.loads(row["content_json"])}
-
-
-def binding_state(shared):
-    """None when a binding may be used now; otherwise a stable blocking reason."""
-    with GlobalStore().reader() as conn:
-        if conn is None:
-            return "SHARED_CONNECTION_MISSING"
-        definition = _definition(conn, shared.get("connection_id"), shared.get("version"))
-        state = conn.execute(
-            "SELECT enabled FROM global_connection_state WHERE connection_id=?",
-            (shared.get("connection_id"),),
-        ).fetchone()
-    if definition is None or state is None or definition["digest"] != shared.get("digest"):
-        return "SHARED_CONNECTION_MISSING"
-    return None if state["enabled"] == 1 else "SHARED_CONNECTION_DISABLED"
 
 
 class SharedIntegrations:
@@ -160,6 +139,41 @@ class SharedIntegrations:
             for row in rows
         ]
 
+    # What a project screen may see of a shared definition when choosing one to use (T-24 U10).
+    # Endpoint, command, bound/fixed arguments and environment names stay out: they can carry
+    # values a project user should not read, and choosing a version does not need them.
+    VISIBLE_KEYS = ("provider", "name", "transport", "local", "scopes", "credential_ref")
+
+    def versions(self) -> list[dict]:
+        """Every shared connection with all its versions, reduced to ``VISIBLE_KEYS``."""
+        with self.global_store.reader() as conn:
+            if conn is None:
+                return []
+            rows = conn.execute(
+                "SELECT v.connection_id,v.version,v.digest,v.content_json,s.enabled,"
+                "s.state_revision FROM global_connection_versions v JOIN "
+                "global_connection_state s USING(connection_id) "
+                "ORDER BY v.connection_id, v.version"
+            ).fetchall()
+        result: dict[str, dict] = {}
+        for row in rows:
+            definition = json.loads(row["content_json"])
+            entry = result.setdefault(
+                row["connection_id"],
+                {
+                    "connection_id": row["connection_id"],
+                    "enabled": row["enabled"] == 1,
+                    "state_revision": row["state_revision"],
+                    "versions": [],
+                },
+            )
+            visible = {key: definition[key] for key in self.VISIBLE_KEYS if key in definition}
+            visible["operations"] = sorted(definition.get("operations", {}))
+            entry["versions"].append(dict(visible, version=row["version"], digest=row["digest"]))
+        for entry in result.values():
+            entry["latest"] = entry["versions"][-1]["version"]
+        return list(result.values())
+
     def disable(self, global_id: str, expected_revision: int) -> dict:
         """Block current use by every binding; definitions stay as tombstones."""
         with self.global_store.transaction() as conn:
@@ -210,7 +224,7 @@ class SharedIntegrations:
         _identifier(local_id, "연결 ID")
         _identifier(global_id, "공통 연결 ID")
         with self.global_store.reader() as conn:
-            definition = None if conn is None else _definition(conn, global_id, version)
+            definition = None if conn is None else shared_definition(conn, global_id, version)
             state = (
                 None
                 if conn is None
@@ -255,6 +269,8 @@ class SharedIntegrations:
             operations={name: definition["operations"][name] for name in operations},
         )
         row = Integrations.connection_row(config, self.store.project)
+        from agent_dev.adapters.environment import refuse_settings_as_credentials, setup_lock
+
         binding = {
             "connection_id": global_id,
             "version": version,
@@ -262,8 +278,10 @@ class SharedIntegrations:
             "credential": credential,
         }
         row["shared"] = binding
-        return self.store.save(
-            row,
-            expected_version,
-            binding=dict(binding, scopes=list(scopes), operations=sorted(operations)),
-        )
+        with setup_lock(self.store.config):  # checked and saved while no classification is saved
+            refuse_settings_as_credentials(self.store.config, [credential_ref, *row["environment_keys"]])
+            return self.store.save(
+                row,
+                expected_version,
+                binding=dict(binding, scopes=list(scopes), operations=sorted(operations)),
+            )

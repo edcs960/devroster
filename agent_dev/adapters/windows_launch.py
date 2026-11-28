@@ -76,7 +76,12 @@ def windows_command(command, *, cwd=None, path=None, nt=None):
     command = [str(part) for part in command]
     if not (os.name == "nt" if nt is None else nt) or not command:
         return command
-    found = find_executable(command[0], cwd=cwd, path=path)
+    if os.path.isabs(command[0]) and os.path.isfile(command[0]):
+        # Already pinned (runners.process.pin_executable): never searched again, so a child's own
+        # PATHEXT cannot turn a .cmd/.bat into a plain list that skips the cmd.exe quoting (T-39).
+        found = command[0]
+    else:
+        found = find_executable(command[0], cwd=cwd, path=path)
     if found is None:
         return command
     if Path(found).suffix.lower() in BATCH_SUFFIXES:

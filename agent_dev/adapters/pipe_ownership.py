@@ -15,6 +15,9 @@ if __name__ == '__main__':
         sys.exit(1)
     from windows_launch import windows_command  # same folder; the package is not imported yet
 
+    # KEEP_STDIN: the target reads the rest of our stdin (an AI CLI prompt, T-39); else no input.
+    if sys.argv[1:2] == ['--devroster-keep-stdin']:
+        sys.exit(subprocess.Popen(windows_command(sys.argv[2:])).wait())
     sys.exit(subprocess.Popen(windows_command(sys.argv[1:]), stdin=subprocess.DEVNULL).wait())
 
 from pathlib import Path
@@ -29,37 +32,49 @@ def unavailable() -> NoReturn:
                       '출력 pipe의 프로세스 소유권을 안전하게 확인할 수 없습니다.')
 
 
-def spawn(command, **kwargs):
+def spawn(command, keep_stdin=False, **kwargs):
+    """Start ``command``; on Windows behind a gate so nothing runs before Job assignment.
+
+    ``keep_stdin``: the caller writes the target's input through ``process.stdin`` (Windows:
+    the gate byte goes first and the pipe stays open for the target).
+    """
     if os.name != 'nt':
         return subprocess.Popen(command, **kwargs), None
-    process = subprocess.Popen([sys.executable, __file__, *command],
+    marker = ['--devroster-keep-stdin'] if keep_stdin else []
+    process = subprocess.Popen([sys.executable, __file__, *marker, *command],
                                **dict(kwargs, stdin=subprocess.PIPE))
     job = None
     try:
         job = WindowsJob(process)
         process.stdin.write(b'\n')
         process.stdin.flush()
-        process.stdin.close()
+        if not keep_stdin:
+            process.stdin.close()
         return process, job
     except BaseException:
         if job is not None:
             job.close()
         process.kill()
         process.wait()
-        process.stdin.close()
-        process.stdout.close()
+        for pipe in (process.stdin, process.stdout, process.stderr):
+            if pipe is not None:
+                pipe.close()
         raise
 
 
-def pipe_still_open(fd):
-    """Discard residual bytes after the reader stopped; no expensive scan on EOF."""
+def pipe_still_open(fd, sink=None):
+    """Read residual bytes after the reader stopped (to ``sink``, else discarded); no expensive
+    scan on EOF."""
     os.set_blocking(fd, False)
     for _ in range(16):
         try:
-            if not os.read(fd, 65536):
-                return False
+            chunk = os.read(fd, 65536)
         except BlockingIOError:
             return True
+        if not chunk:
+            return False
+        if sink is not None:
+            sink(chunk)
     return True
 
 
@@ -174,9 +189,11 @@ def _linux_cleanup(fd):
                 os.close(handle)
 
 
-def cleanup_pipe(fd):
+def cleanup_pipe(fd, sink=None):
+    """End every writer still holding the pipe; returns only after end of file was read.
+    ``sink`` receives the bytes read meanwhile (counted output, never silently dropped)."""
     deadline = time.monotonic() + 0.5
-    while pipe_still_open(fd):
+    while pipe_still_open(fd, sink):
         if sys.platform == 'darwin':
             _mac_cleanup(fd)
         elif sys.platform.startswith('linux'):
@@ -184,7 +201,7 @@ def cleanup_pipe(fd):
         else:
             unavailable()
         if time.monotonic() >= deadline:
-            if pipe_still_open(fd):
+            if pipe_still_open(fd, sink):
                 unavailable()
             return
         time.sleep(.01)

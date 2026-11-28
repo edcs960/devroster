@@ -8,7 +8,7 @@ DevRoster는 CLI 도구와 API 도구를 함께 쓸 수 있다. 이 문서는 �
 |---|---|---|
 | `codex_cli` | Codex CLI 로그인/키 | 승인된 파일 읽기·수정, Studio |
 | `claude_cli` | Claude CLI 로그인/키 | 승인된 파일 읽기·수정, Studio |
-| `gemini_cli` | Gemini CLI 로그인/키 | 승인된 파일 읽기·수정, Studio; shell·MCP·확장·hooks 미연결 |
+| `gemini_cli` | Gemini CLI API 키·Google Cloud(Enterprise) 로그인 | 승인된 파일 읽기·수정, Studio; shell·MCP·확장·hooks 미연결 |
 | `openai_api` | OpenAI Responses API | Studio, 명시적인 `text.generate` 단계 |
 | `anthropic_api` | Claude Messages API | Studio, 명시적인 `text.generate` 단계 |
 | `gemini_api` | Gemini generateContent API | Studio, 명시적인 `text.generate` 단계 |
@@ -29,13 +29,22 @@ devroster setup --web --root /path/to/my-project
 devroster setup --root /path/to/my-project
 ```
 
+### 어디서 편집하나
+
+| 프로젝트 | 도구·모델·강도·작업별 자동 선택 | 이 프로젝트가 쓸 도구 |
+|---|---|---|
+| **공통 AI 도구를 쓰는 프로젝트** | 메뉴 **모든 프로젝트 공통 → AI 도구**(`/ai`). 모든 공통 AI 프로젝트에 같이 적용 | 프로젝트 설정 2단계 **사용할 AI**에서 체크·순서만. 도구별 현재 값과 출처(AI 도구 설정 revision)는 읽기 전용 |
+| **전환 전(legacy) 프로젝트** | 프로젝트 설정 2단계(**전환 전 설정** 표시)에서 지금처럼 편집 | 같은 단계 |
+
+이 컴퓨터의 첫 프로젝트를 저장하면 그 AI 설정이 공통 AI 도구가 된다. 기존 프로젝트는 2단계의 **공통 AI 도구로 전환**으로 옮긴다([설정 가이드 §9](setup-user-guide.md#9-ai-도구-공통)). 저장소와 함께 받은 설정은 [설정 신뢰](setup-user-guide.md#1-1-저장소-설정-신뢰-workspace-trust) 뒤에만 공통 AI 도구가 되고(첫 저장 자동 전환도 신뢰 전이면 건너뜀), 프로젝트 폴더 안의 CLI 실행파일은 공통 설정에 옮기지 않고 기본 이름으로 바꾼다.
+
 ### 설정 순서
 
-1. **AI 도구**에서 기본 생성 도구를 선택하고 **이 도구 사용**을 켠다.
-2. **CLI**: 실행파일 이름/절대 경로와 선택 모델을 입력한다. 로그인은 터미널에서 `codex login`, `claude auth login`, 또는 `gemini`로 진행한다.
-3. **API**: API 주소·모델·인증 환경변수 이름·출력 토큰 상한을 입력한다. 모델은 실제 계정이 지원하는 이름을 사용한다.
-4. **인증 키 입력란 추가**를 누르고 **환경변수·연동**의 숨겨진 값에 API 키를 입력한다. 인증 없는 로컬 서버는 환경변수 이름을 비운다.
-5. **설정 저장** → **환경 진단** 후 Studio를 새로고침한다. **프로젝트의 선택 정책 적용**을 켜면 저장된 고정/자동 정책을 따른다.
+1. **AI 도구**(`/ai`, 전환 전 프로젝트는 프로젝트 설정 2단계)에서 도구의 **이 도구 사용**을 켠다.
+2. **CLI**: 실행파일 이름/절대 경로와 선택 모델을 입력한다. 로그인은 `/ai`의 **DevRoster 전용 로그인**으로 진행한다. 개인 터미널의 로그인과 별개라 터미널에서 로그인했어도 여기서 한 번 더 해야 한다(`/ai` 머리에 로그인이 필요한 CLI 목록이 보인다). Gemini CLI는 `/ai`의 **API 키**에 `GEMINI_API_KEY`를 저장한다(아래 [Gemini CLI 로그인 종류](#gemini-cli-로그인-종류2026-06-18-변경)).
+3. **API**: API 주소·모델·인증 환경변수 이름·출력 토큰 상한을 입력한다. 모델은 실제 계정이 지원하는 이름을 사용한다. 공통 AI 도구의 API 키는 `/ai`의 **API 키**에(그 키를 쓰는 도구에만 전달: API 도구는 자기 인증 키, Gemini CLI는 `GEMINI_API_KEY`, Codex·Claude CLI에는 넘기지 않음), 전환 전 프로젝트는 **인증 키 입력란 추가**를 누른 뒤 **환경변수·연동**의 숨겨진 값에 입력한다. 인증 없는 로컬 서버는 환경변수 이름을 비운다.
+4. 작업 크기에 따라 모델·강도를 바꾸려면 도구 카드의 **작업별 자동 선택**을 설정한다(아래 "자동 선택 규칙").
+5. `/ai`에서 **저장**(전환 전 프로젝트는 2단계의 **이 단계 저장**, 처음 등록이면 **설정 저장**)한 뒤 프로젝트 설정 2단계에서 쓸 도구·순서를 고르고, **환경 진단** 후 Studio를 새로고침한다. **프로젝트의 선택 정책 적용**을 켜면 저장된 고정/자동 정책을 따른다.
 
 ### 기본 주소
 
@@ -65,14 +74,96 @@ devroster setup --root /path/to/my-project
 ### 진단의 한계
 
 - API 진단은 설정·키 존재를 확인한다. 유료 생성 없이 실제 인증·모델 접근·서버 상태를 보장할 수는 없다.
-- Gemini CLI 로그인 점검 역시 로컬 OAuth 준비 상태/키 존재 확인이며 실제 생성 검증은 아니다.
+- Gemini CLI 로그인 점검은 앱 전용 Gemini 홈의 설정·`.env`·로그인 기록 존재와 실행 환경만 보고 종류별로 통과·경고·실패를 낸다. 실제 생성 검증은 아니다. 작업 폴더(와 상위 폴더)의 `.env`는 DevRoster가 실행 때 막으므로 판정과 실행이 같은 파일을 본다([아래](#작업-폴더의-env는-쓰지-않는다)). 작업 폴더의 `.gemini/settings.json`은 Gemini CLI가 여전히 읽으므로(DevRoster가 정하는 키는 실행별 시스템 설정이 이긴다), 그런 파일이 있으면 실제 실행 결과가 판정과 다를 수 있다.
 - Gemini CLI는 `--admin-policy` 지원 버전을 요구하며 중앙 정책이 있으면 작업별 도구 제한을 보장할 수 없어 실행을 거부한다.
+- Codex CLI는 "신뢰한 프로젝트"에서만 저장소의 `.codex/config.toml`을 적용한다. DevRoster는 앱 전용 Codex 설정에 그런 항목을 쓰지 않으며, 누군가 넣어 두었으면 환경 진단이 `codex_project_trust` 경고로 개수를 알려 준다. 직접 넣은 것이 아니면 앱 전용 Codex 홈의 `config.toml`에서 `[projects.…]` 항목을 지운다.
+
+## 비밀 파일 차단
+
+- **비밀 파일 목록**(소스 탐색·변경 검토·AI 규칙이 같은 목록, 대소문자 무시): `.env`로 시작하는 파일, `*.pem`·`*.key`·`*.p12`·`*.pfx`, `id_rsa`·`id_ed25519` 등 SSH 개인 키, `credentials.json`·`service-account.json`, `.netrc`·`.npmrc`·`.pypirc`·`.git-credentials`·`.pgpass`·`.dockercfg`, 어느 깊이든 `.ssh`·`.aws`·`.gnupg`·`credentials`·`secrets` 폴더.
+- **Claude CLI**는 작업 폴더(와 추가 폴더) 안의 위 파일, 홈의 로그인 폴더(`~/.ssh`·`~/.aws`·`~/.config/gh`, 개인 `~/.claude`·`~/.codex`·`~/.gemini` 등), 앱의 CLI 로그인·`credentials` 폴더, 이 프로젝트의 환경변수 파일·OAuth 토큰·DB를 읽거나 고치지 못한다. 작업 폴더 밖 읽기·쓰기도 막고(Claude Code 2.1.314 이상, 낮으면 `--check-auth` 진단이 경고), 권한 우회 모드는 쓸 수 없다.
+- **모든 AI 도구의 코드 역할**은 수정 허용 경로 안이라도 위 파일·폴더를 바꾸면 단계가 멈추고, 이어서 실행하면 되돌린다. Git이 무시하는 새 파일은 이 검사에 보이지 않는다.
+- **Gemini CLI**는 읽기와 편집 모두 작업 폴더(와 추가 폴더) 아래 **절대 경로**일 때만 되고, 위 이름의 파일과 작업 폴더 아래 비밀 폴더는 거부한다. 파일 내용 검색·여러 파일 한꺼번에 읽기 도구는 쓸 수 없어서, Gemini는 폴더 목록·파일 찾기로 위치를 찾은 뒤 파일을 하나씩 읽는다. 무시 규칙을 끄는 목록 옵션도 거부한다. Gemini CLI 0.71.1에서 확인했다.
+- Gemini의 한계: 작업 폴더 안에 다른 이름으로 비밀 폴더를 가리키는 링크가 있으면 그 링크를 거친 읽기·편집은 정책이 막지 못한다. 편집은 코드 역할 사후 검사가 단계를 멈추지만 되돌리는 것은 Git이 추적하는 파일뿐이다. 목록에는 비밀 파일 이름이 보일 수 있다(내용은 읽지 못한다). 모델이 상대 경로로 읽거나 편집하면 거부된 뒤 절대 경로로 다시 시도하므로 도구 호출·재시도가 늘 수 있다. 작업 폴더(나 추가 폴더) 경로가 400자를 넘으면(Windows는 폴더가 아주 많이 겹친 경로도) 차단 규칙이 빠질 수 있어 Gemini를 실행하지 않는다. 더 짧은 경로로 옮겨 실행한다.
+- 홈 폴더(또는 그 상위), DevRoster 관리 폴더, 홈의 로그인 폴더(`~/.ssh`·`~/.aws`·`~/.claude` 등, 그 안·위 포함)는 프로젝트나 모듈 폴더로 등록할 수 없다. 이미 등록된 경우 열기는 `INVALID_INPUT`, 소스 탐색·승인·실행·검증은 `POLICY_VIOLATION`으로 거부하고 git·검증 명령·AI 도구를 시작하지 않는다([설정 가이드 1단계](setup-user-guide.md#1단계--프로젝트)).
+- DevRoster가 Codex CLI를 실행하는 방식으로는 작업 폴더 밖 파일 읽기를 제한하지 않으므로, 외부 코드를 다룰 때는 프로젝트를 **신뢰하지 않는 저장소**로 표시해 Codex를 빼는 것이 안전하다(아래). 저장소에 커밋된 비밀 파일은 Claude의 검색 차단이 최선 노력이라 커밋하지 않는 것이 안전하다.
+
+### 신뢰하지 않는 저장소(Codex 제외)
+
+외부 코드·처음 받은 오픈소스처럼 믿기 어려운 저장소는 프로젝트 설정 5단계(개발·검증)의 **신뢰하지 않는 저장소** 체크박스를 켠다([설정 가이드 5단계](setup-user-guide.md#5단계--검증과-작업-언어)). 켜면 그 프로젝트의 작업용 Codex CLI 호출을 모두 뺀다.
+
+- **빠지는 호출**: Workflow 역할 단계, 재시도·다른 후보 도구로 전환·세션 재시작, 교차 검토, 드리프트 검사, Studio 생성(기본 도구가 Codex면 다음으로 켜진 도구를 쓰고, Codex를 직접 고르면 거부), Studio 독립 검토(검토단에서 Codex 제외, 대기 중에 켜졌으면 "Codex 검토자는 신뢰하지 않는 저장소라 건너뛰었습니다." 메모를 남기거나 남은 검토자가 없으면 거부 이유를 그대로 보여 줌), 납품 문서 초안. Codex 로그인·진단은 그대로 된다.
+- **판정 시점**: 호출 직전마다 승인 때 고정한 snapshot **또는** 최신 프로젝트 설정 중 하나라도 표시돼 있으면 뺀다. 그래서 켜면 이미 승인한 작업의 다음 단계에도 바로 적용되고, 표시된 상태로 승인한 작업은 나중에 꺼도 계속 빠진다. 설정을 읽지 못하면 표시된 것으로 본다.
+- **거부되는 입력**: 작업별 설정(override)으로 이 표시를 바꾸는 것, 형식이 `{"untrusted": true}`가 아닌 프로필 값.
+- **승인 때 경고**: 계획 승인·빠른 수정 미리보기(웹), 터미널·메신저 승인 결과에 경고(`trust_warning`)와 이대로 승인하면 실행할 수 없는 단계 이름이 나온다. 경고일 뿐 승인은 막지 않는다.
+- 켜 둔 AI 도구가 Codex CLI뿐이면 저장할 때 다른 도구(Claude Code CLI·Gemini CLI·API 도구)를 켜라는 경고가 나온다. Claude·Gemini에는 이 표시와 관계없이 비밀 파일 차단 규칙이 적용된다.
+- 저장소에서 받은 설정을 검토하는 **설정 신뢰**([설정 가이드 1-1](setup-user-guide.md#1-1-저장소-설정-신뢰-workspace-trust))와는 다른 설정이다.
+
+## Gemini CLI 로그인 종류(2026-06-18 변경)
+
+2026-06-18부터 Gemini CLI는 개인 Google 로그인(Google AI Pro·Ultra 구독, 무료 Code Assist) 요청을 처리하지 않는다([Google 공지](https://developers.googleblog.com/en/an-important-update-transitioning-gemini-cli-to-antigravity-cli/)). DevRoster는 앱 전용 Gemini 홈(`<앱 홈>/cli/gemini/.gemini`)의 `settings.json`·`.env`·로그인 기록 존재와 실행 환경만 보고(프로세스·네트워크 없음, 값은 결과에 넣지 않음) 어떤 로그인으로 실행될지 판정해 `/ai` Gemini 카드와 환경 진단에 보여 준다.
+
+| 로그인 종류 | 상태 |
+|---|---|
+| 유료 Gemini API 키(`GEMINI_API_KEY`) | 됨 |
+| Vertex AI(Gemini Enterprise Agent Platform): `GOOGLE_CLOUD_PROJECT`+`GOOGLE_CLOUD_LOCATION` 또는 `GOOGLE_API_KEY` | 됨 |
+| Google 로그인 + Google Cloud 프로젝트(Code Assist Standard·Enterprise, 조직 계정) | 됨 |
+| Google Cloud 기본 자격 증명, CLI 설정의 외부 인증 | 됨(DevRoster가 확인할 수 없어 진단 경고) |
+| 개인 Google 로그인(AI Pro·Ultra·무료, 프로젝트 없음) | **안 됨** — 실행 후보에는 남지만 CLI가 요청을 거부한다. `/ai` 배너·진단 경고 |
+| API 키 방식인데 키를 찾지 못함 | 준비 안 됨(진단 경고). CLI 보안 저장소에 키가 있으면 실행은 될 수 있다 |
+| 사용자 지정 주소(`GOOGLE_GEMINI_BASE_URL`) | 안 됨 — 비대화형 실행에서 지원되지 않는다 |
+| 로그인 기록 없음, Vertex AI 설정 부족, 관리 설정(`enforcedType`)과 다른 종류, 설정 파일을 읽지 못함 | 안 됨 — 실행 전에 멈추고 해결 방법을 보여 준다 |
+
+**API 키로 바꾸기**
+
+1. 유료 Gemini API 키를 발급한다.
+2. `/ai`의 **API 키**에 `GEMINI_API_KEY`를 저장한다. Gemini 카드의 **API 키 저장**이 그 입력란으로 옮겨 준다. 저장·삭제하면 바로 다시 판정한다.
+3. 앱 전용 Gemini 홈 설정이 Google 로그인으로 정해져 있으면 키를 쓰지 않는다(카드에 "CLI 설정이 Google 로그인이라 GEMINI_API_KEY를 쓰지 않습니다"). 앱 전용 홈을 지정해 Gemini CLI를 한 번 실행하고 `/auth` → "Use Gemini API Key"를 고른다. 명령은 `/ai` 배너의 접힌 안내에서 복사할 수 있다.
+
+```sh
+GEMINI_CLI_HOME="<앱 홈>/cli/gemini" gemini          # macOS·Linux
+$env:GEMINI_CLI_HOME="<앱 홈>/cli/gemini"; gemini    # Windows PowerShell
+```
+
+**Enterprise·Code Assist Standard/Enterprise**
+
+- Google 로그인을 앱 전용 홈에서 한 뒤(위 명령 → `/auth`), `GOOGLE_CLOUD_PROJECT`(또는 `GOOGLE_CLOUD_PROJECT_ID`)를 앱 실행 환경이나 `<앱 홈>/cli/gemini/.gemini/.env`에 둔다.
+- Vertex AI는 `GOOGLE_GENAI_USE_VERTEXAI=true`와 `GOOGLE_CLOUD_PROJECT`·`GOOGLE_CLOUD_LOCATION`(또는 `GOOGLE_API_KEY`)을 같은 곳에 둔다.
+- `.env` 값은 실행 환경에 같은 이름이 없을 때만 쓴다. 스위치 값은 `true`일 때만 켜진다.
+
+**대안**
+
+- 파일 수정 단계는 Codex·Claude CLI를, 텍스트 단계·Studio는 Gemini API(`gemini_api`)를 쓴다.
+- Google이 안내하는 Antigravity CLI는 아직 DevRoster 도구로 지원하지 않는다.
+
+### 작업 폴더의 `.env`는 쓰지 않는다
+
+DevRoster는 Gemini CLI를 작업 폴더를 신뢰한 상태로 실행한다. 그대로 두면 Gemini CLI가 작업 폴더에서 위로 올라가며 찾은 `.env`(저장소가 커밋한 `.gemini/.env`나 소스 폴더의 앱용 `.env` 등)를 실행 환경에 넣는다. 그래서 실행 전에 다음처럼 맞춘다.
+
+- 작업 폴더와 그 위 폴더의 `.gemini/.env`·`.env`, 앱 전용 Gemini 홈 바로 아래 `.env`(`<앱 홈>/cli/gemini/.env`), 사용자 홈의 `.env`·`.gemini/.env`에 있는 값은 Gemini 실행에 들어가지 않는다. 그 파일에 적힌 이름은 빈 값으로 넘어간다.
+- Gemini에 줄 값은 **앱 실행 환경**이나 **앱 전용 Gemini 홈의 `<앱 홈>/cli/gemini/.gemini/.env`**에 둔다. 로그인 판정이 읽는 파일과 같은 파일 하나만 실행에 반영된다. 이전에 작업 폴더나 소스 폴더의 `.env`에 `GOOGLE_CLOUD_PROJECT` 같은 Gemini 설정을 두었다면 이 파일로 옮긴다.
+- `.env` 해석은 Gemini CLI 0.71.1이 쓰는 방식(`KEY: value`, 여러 줄 따옴표 값 등)과 같다. Windows에서는 이름의 대소문자를 구분하지 않는다(`gemini_api_key`도 `GEMINI_API_KEY`로 판정·실행·로그 가림에 쓰인다).
+- 작업 폴더 위의 `.env`가 일반 파일이 아니거나(FIFO·장치 등) 너무 크거나 읽다 실패하면 실행하지 않고 그 폴더 이름을 알려 준다. `.env`라는 이름의 폴더(파이썬 가상환경 등)는 Gemini CLI도 아무것도 읽지 않으므로 건너뛴다.
+- **Cloud Shell**(`CLOUD_SHELL=true`)에서는 Gemini CLI가 고른 `.env`의 `GOOGLE_CLOUD_PROJECT`를 이미 있는 값과 상관없이 쓰므로, 고를 `.env`가 있는데 앱 전용 홈의 `.gemini/.env`가 아니면(작업 폴더와 그 위 폴더의 `.gemini/.env`·`.env`, 앱 전용 홈 바로 아래 `.env`) 실행하지 않는다. Gemini CLI가 마지막에 보는 홈은 앱 전용 홈이다(0.71.1 실측). 사용자 홈의 `.env`는 작업 폴더가 그 아래에 있으면 "위 폴더"로 골라져 실행하지 않고, 그렇지 않으면 고르지 않으므로 이름만 가린다. 필요한 값을 `<앱 홈>/cli/gemini/.gemini/.env`로 옮기고 작업 폴더 위 `.env`를 치운다.
 
 ## 모델·추론 강도
 
 ### 자동 선택 규칙
 
 균형형 자동 선택은 단순 작업 low, 일반 medium, 설계·보안·DB·명세 종합 high를 목표로 한다. 세 작업 등급의 모델과 **모델이 실제 지원하는 강도**를 등록하면 등록 목록과 상한 안에서 선택한다. 지원 목록을 비우면 제공자 기본 강도를 사용하므로 상한을 강제하지 않는다.
+
+**/ai에서 편집하기**(공통 AI 도구)
+
+| 칸 | 값 |
+|---|---|
+| 모델 선택 방식 | **고정 모델 사용** 또는 **작업 크기별 자동 선택** |
+| 추론 강도 상한 | `low`·`medium`·`high` (자동일 때만 사용) |
+| 단순·일반·복잡 작업 모델 | 자동이면 세 칸 모두 필수 |
+| 지원 추론 강도 | 쉼표로 구분, 비우면 도구 기본 강도 |
+
+- 그 도구가 받지 않는 강도(추론 옵션 **전달하지 않음**이면 비워야 함)나 같은 강도를 두 번 적으면 저장하지 않고 칸 아래에 오류를 보인다.
+- 고정으로 바꿔도 적어 둔 작업별 모델·강도는 지우지 않는다. 저장하는 동안 입력과 버튼이 잠긴다. 저장하면 다음에 승인하는 작업부터 적용된다.
+- 전환 전 프로젝트의 편집 방법과 로컬 모델 후보 채우기·미리보기는 [설정 가이드 §3](setup-user-guide.md#작업별-모델effort-자동-선택)을 따른다.
 
 ### 도구별 추론 옵션
 
@@ -96,11 +187,27 @@ devroster setup --show --root /path/to/my-project
 devroster setup --check --root /path/to/my-project
 ```
 
+## 확정 디자인 이미지 첨부
+
+작업에 확정 디자인이 고정되어 있고 그 단계가 확정 디자인을 받으면([웹 가이드 §9](web-user-guide.md#9-도구-연결디자인-참고)), API 도구도 디자인 이미지를 받는다.
+
+| 도구 | 확정 디자인 전달 |
+|---|---|
+| `anthropic_api`, `openai_api`, `gemini_api` | 프롬프트 뒤에 이미지를 첨부하고, 이미지마다 어느 디자인(승인 ID / 파일 이름)인지와 빠진 이미지를 적은 고정 안내를 붙인다 |
+| `xai_api`, `exaone_api`, `compatible_api` | 지금처럼 텍스트(구조 요약)만 받는다 |
+
+- 이미지는 단계별 복사본이 아니라 검증된 보관 위치(`cache/design-assets`)에서 다시 읽는다. 승인 뒤에 확정 기록이나 이미지가 바뀌었거나 읽을 수 없으면 호출 전에 멈추고(`POLICY_VIOLATION`), 다시 확정한 뒤 새 작업을 승인하라고 안내한다.
+- 한도: 최대 4장, 한 장과 전체 합계 모두 원본 1,200,000바이트 이하. 이미지를 넣은 요청 전체가 2,000,000바이트를 넘으면 뒤의 이미지부터 뺀다. 한 장도 들어가지 않으면 안내만 보내고, 그 디자인은 구조 요약을 따른다.
+- 확정 디자인이 없는 작업의 요청은 이전과 바이트 단위로 같다.
+- 이미지 안의 글자는 비밀값 가림을 적용할 수 없다. 사용자가 확정하고 digest로 고정한 이미지만 보낸다.
+- 이미지를 지원하지 않는 모델이면 제공자의 오류가 일반 오류 처리로 나온다. 확정 디자인을 받는 단계에는 이미지 입력을 지원하는 모델을 고른다.
+- Windows에서도 API 도구는 이미지를 첨부받는다(보관 위치를 직접 읽음). CLI 도구는 Windows에서 구조 요약만 받는다.
+
 ## 저장·실패·복구
 
 **키와 설정의 저장**
 
-- API 키 값은 프로젝트의 `.agent-dev/environment.json`에 비공개 저장한다.
+- API 키 값은 macOS에서는 로그인 키체인에, 그 밖에는 프로젝트의 `.agent-dev/environment.json`에 비공개 저장한다.
 - 프로필/snapshot/내보내기/백업에는 키 이름만 포함된다.
 - 복원·다른 프로젝트 복사 후 키 값을 다시 입력한다.
 - 이미 승인한 작업과 생성 중인 작업은 설정 변경 영향을 받지 않는다. 새 설정은 다음 승인·생성부터 적용한다.

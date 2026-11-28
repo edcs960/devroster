@@ -19,25 +19,37 @@ file there; see ``_identity``. Workspaces whose configuration DevRoster keeps ou
 project (a registered external mapping, the legacy engine folder) need no trust.
 Hook approvals live here too, keyed by the same state DB, and so do the confirmations of
 stdio MCP launch commands (one per connection, naming the exact command the user saw).
+
+Version 3 (T-58) also pins, per decision, the digest of the settings that sit next to the DB and
+travel with the folder (messenger and environment files, trust_outside): when they change
+outside DevRoster the workspace is no longer trusted. DevRoster's own saves refresh the pin
+(trust_approvals.after_write). A folder without a state DB is trusted only while neither
+file exists, and a DB DevRoster creates pins "neither file", so files that came with the folder
+are reviewed first (D9).
+
+Every write of the ledger is one transaction: the outermost ``_update`` of a thread takes the
+lock, reads, applies every change (nested ones included: creating a DB inside records it) and
+writes once; an exception writes nothing. Never call ``status()`` or take the setup lock inside
+it (lock order: setup lock, then the ledger lock).
 """
 
 from __future__ import annotations
 
-import ctypes
-import functools
 import json
-import os
-import sys
+import threading
 import time
 from pathlib import Path
 
+from agent_dev.adapters import trust_outside
+from agent_dev.adapters.trust_outside import EMPTY_OUTSIDE, OutsideUnreadable
 from agent_dev.core.io import atomic_json, locked
 from agent_dev.core.storage_locations import management_root
 from agent_dev.domain.errors import DomainError, ErrorCode
 
 TRUST_FILE = "workspace-trust.json"
 # 2: a file identity also carries the birth time where the system reports one.
-VERSION = 2
+# 3: a decision also pins the digest of the settings outside the DB ("outside").
+VERSION = 3
 SECTIONS = ("databases", "hooks", "commands")
 
 
@@ -71,6 +83,42 @@ def _read() -> dict:
     return value
 
 
+def _workspace_of(database: str):
+    """The settings folder whose state DB is ``database``, or None (the outside pin then waits
+    for the first ``status()`` of that folder)."""
+    candidates = []
+    try:
+        from agent_dev.adapters.registry_state import roots
+
+        candidates.extend(Path(root) for root in roots())
+    except (OSError, TypeError, ValueError):
+        pass
+    folder = Path(database).parent
+    candidates.extend((folder, folder.parent))
+    for root in candidates:
+        try:
+            if _key(locations_for(root).state_db) == database:
+                return root
+        except (DomainError, OSError, ValueError):
+            continue
+    return None
+
+
+def _pin_outside(value: dict) -> None:
+    """Upgrade to version 3 (D2): a decision without a pin keeps its trust and pins what is there
+    now, when its workspace can be found and read."""
+    for key, row in (value.get("databases") or {}).items():
+        if not isinstance(row, dict) or "outside" in row or not _matches(row, key):
+            continue
+        root = _workspace_of(key)
+        if root is None:
+            continue
+        try:
+            row["outside"] = trust_outside.outside_digest(root)
+        except (OutsideUnreadable, DomainError, OSError, ValueError):
+            continue
+
+
 def _load() -> dict:
     try:
         value = json.loads(_path().read_text(encoding="utf-8"))
@@ -90,40 +138,11 @@ def _key(path) -> str:
     return str(Path(path).expanduser().resolve())
 
 
-@functools.cache
-def _statx():
-    """libc's statx on Linux, or None (another system, or a libc without it)."""
-    if sys.platform != "linux":
-        return None
-    try:
-        call = ctypes.CDLL(None, use_errno=True).statx
-    except (OSError, AttributeError):
-        return None
-    call.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_uint, ctypes.c_char_p]
-    call.restype = ctypes.c_int
-    return call
-
-
 def _born(path) -> tuple[int, int] | None:
-    """(inode, birth time in ns) of a file on Linux, when the filesystem records one.
+    """(inode, birth time in ns) of a file on Linux, when the filesystem records one."""
+    from agent_dev.core.file_birth import born
 
-    Asked by path: opening the DB file here and closing it again would drop the POSIX
-    locks SQLite holds on it in this process, which is why the inode generation
-    (``FS_IOC_GETVERSION``, needs an open file) is not used.
-    """
-    call = _statx()
-    if call is None:
-        return None
-    at_fdcwd, inode_field, btime = -100, 0x100, 0x800
-    buffer = ctypes.create_string_buffer(256)  # struct statx
-    if call(at_fdcwd, os.fsencode(path), 0, inode_field | btime, buffer) != 0:
-        return None
-    raw = buffer.raw
-    if not int.from_bytes(raw[0:4], sys.byteorder) & btime:  # stx_mask
-        return None
-    inode = int.from_bytes(raw[32:40], sys.byteorder)  # stx_ino
-    seconds = int.from_bytes(raw[80:88], sys.byteorder, signed=True)  # stx_btime
-    return inode, seconds * 1_000_000_000 + int.from_bytes(raw[88:92], sys.byteorder)
+    return born(path)
 
 
 def _identity(path) -> list[int] | None:
@@ -150,6 +169,11 @@ def _entry(origin: str, database, **extra) -> dict:
     return {"origin": origin, "file": _identity(database), "at": time.time(), **extra}
 
 
+def database_identity(path) -> list[int] | None:
+    """The identity a decision records for the file at ``path`` (None when there is none)."""
+    return _identity(path)
+
+
 def _matches(entry, database) -> bool:
     return isinstance(entry, dict) and entry.get("file") is not None and entry.get("file") == _identity(database)
 
@@ -170,7 +194,7 @@ def _seeded(value: dict) -> dict:
     if "databases" in value:
         return value
     value = {"databases": {}, "hooks": {}}
-    from agent_dev.adapters.workspace_registry import roots
+    from agent_dev.adapters.registry_state import roots
 
     try:
         known = roots()
@@ -183,17 +207,37 @@ def _seeded(value: dict) -> dict:
         except (DomainError, OSError, ValueError):
             continue
         if database.is_file():
-            value["databases"][_key(database)] = dict(_entry("registered", database), at=now)
+            entry: dict = dict(_entry("registered", database), at=now)
+            try:
+                entry["outside"] = trust_outside.outside_digest(root)
+            except (OutsideUnreadable, DomainError, OSError, ValueError):
+                pass  # pinned on first status() of that folder
+            value["databases"][_key(database)] = entry
     return value
 
 
+_open = threading.local()
+
+
 def _update(change) -> dict:
+    """Apply ``change`` to the ledger in one transaction (see the module notes)."""
+    current = getattr(_open, "value", None)
+    if current is not None:
+        change(current)  # nested in this thread: same value, written once by the outer call
+        return current
     with locked(_path()):
+        outdated = _outdated(_load())
         value = _seeded(_read())
         value.setdefault("databases", {})
         value.setdefault("hooks", {})
         value.setdefault("commands", {})
-        change(value)
+        if outdated and not value.get("damaged"):
+            _pin_outside(value)
+        _open.value = value
+        try:
+            change(value)
+        finally:
+            _open.value = None
         _write(value)
         return value
 
@@ -217,12 +261,58 @@ def record_created(database) -> None:
     key = _key(database)
 
     def change(value):
-        # A new file at a known path replaces whatever was decided about the old one.
-        value["databases"][key] = _entry("created", database)
+        # A new file at a known path replaces whatever was decided about the old one. What sat
+        # next to it already came with the folder: pinned as "nothing", so it is reviewed (D9).
+        value["databases"][key] = _entry("created", database, outside=EMPTY_OUTSIDE)
         value["hooks"].pop(key, None)
         value["commands"].pop(key, None)
 
     _update(change)
+
+
+def _current_outside(root) -> str | None:
+    try:
+        return trust_outside.outside_digest(root)
+    except (OutsideUnreadable, DomainError, OSError, ValueError):
+        return None
+
+
+def _judge(root, database) -> tuple[bool, str]:
+    """(trusted, reason) from the ledger and the files as they are now."""
+    current = _current_outside(root)
+    if not database.is_file():
+        if current == EMPTY_OUTSIDE:
+            return True, ""
+        return False, "outside_unreadable" if current is None else "outside_unreviewed"
+    value = _read()
+    if "databases" not in value:
+        value = _update(lambda _value: None)  # Seed once, then decide.
+    key = _key(database)
+    entry = value.get("databases", {}).get(key)
+    if not _matches(entry, database):
+        return False, ""
+    pinned = entry.get("outside")
+    if pinned is None:
+        if value.get("damaged") or current is None:
+            return False, "outside_unreadable" if current is None else ""
+        # An upgraded decision whose folder was not found at upgrade time: pin what is there now,
+        # under the ledger lock with the identity checked again (D2 fallback).
+        pinned_now = []
+
+        def change(ledger):
+            row = ledger["databases"].get(key)
+            if _matches(row, database) and row.get("outside", current) == current:
+                row["outside"] = current
+                pinned_now.append(True)
+
+        _update(change)
+        # The DB or the decision may have changed before the lock: trusted only if pinned here.
+        return (True, "") if pinned_now else (False, "")
+    if pinned == current:
+        return True, ""
+    if current is None:
+        return False, "outside_unreadable"
+    return False, "outside_unreviewed" if pinned == EMPTY_OUTSIDE else "outside_changed"
 
 
 def status(root) -> dict:
@@ -235,14 +325,23 @@ def status(root) -> dict:
     }
     if not result["needs_trust"]:
         return result
-    database = locations.state_db
-    if not database.is_file():
-        return result  # Nothing came with the folder yet; DevRoster will create it.
-    value = _read()
-    if "databases" not in value:
-        value = _update(lambda _value: None)  # Seed once, then decide.
-    result["trusted"] = _matches(value.get("databases", {}).get(_key(database)), database)
+    trusted, reason = _judge(root, locations.state_db)
+    if not trusted and reason and not trust_outside.holding(root) and trust_outside.managed_exists(root):
+        # A DevRoster save writes the file, then the pin: wait for one in progress and decide on
+        # a consistent pair (the setup lock; a save in this thread already holds it).
+        with trust_outside.setup_lock(root):
+            trusted, reason = _judge(root, locations.state_db)
+    result["trusted"] = trusted
+    if reason:
+        result["reason"] = reason
     return result
+
+
+REASONS = {
+    "outside_changed": "프로젝트 폴더의 메신저·환경 설정이 DevRoster 밖에서 바뀌었습니다.",
+    "outside_unreviewed": "프로젝트 폴더에 아직 확인하지 않은 메신저·환경 설정이 있습니다.",
+    "outside_unreadable": "프로젝트 폴더의 메신저·환경 설정 파일을 읽지 못했습니다.",
+}
 
 
 def is_trusted(root) -> bool:
@@ -253,26 +352,76 @@ def is_trusted(root) -> bool:
 
 
 def require(root, action: str) -> None:
-    if not is_trusted(root):
+    try:
+        state = status(root)
+    except (DomainError, OSError, ValueError):
+        state = {"trusted": False}
+    if not state["trusted"]:
+        cause = REASONS.get(str(state.get("reason", "")), "이 프로젝트 폴더의 DevRoster 설정은 이 컴퓨터에서 만든 것이 아닙니다.")
         raise DomainError(
             ErrorCode.APPROVAL_REQUIRED,
-            f"이 프로젝트 폴더의 DevRoster 설정은 이 컴퓨터에서 만든 것이 아닙니다. {action} 전에 "
-            "프로젝트 설정 화면의 '설정 신뢰'에서 실행될 명령을 확인하고 신뢰해주세요.",
+            f"{cause} {action} 전에 프로젝트 설정 화면의 '설정 신뢰'에서 실행될 명령을 확인하고 신뢰해주세요.",
         )
 
 
-def trust(root, actor: str = "local-user") -> dict:
-    """The user reviewed this folder's settings and trusts them on this machine."""
+def pinned_outside(root) -> str | None:
+    """The outside digest this workspace is trusted with (EMPTY_OUTSIDE for a folder without a DB),
+    or None when there is no trusted pin (untrusted, no decision, or no trust needed)."""
     locations = locations_for(root)
-    if not needs_trust(locations) or not locations.state_db.is_file():
-        return status(root)
-    key = _key(locations.state_db)
+    if not needs_trust(locations):
+        return None
+    database = locations.state_db
+    if not database.is_file():
+        return EMPTY_OUTSIDE
+    entry = _read().get("databases", {}).get(_key(database))
+    if not _matches(entry, database):
+        return None
+    pinned = entry.get("outside")
+    return pinned if isinstance(pinned, str) else None
+
+
+def record_trust(root, actor: str, *, expected_db, outside: str, create_database) -> None:
+    """Record the user's trust of exactly what they reviewed (trust_review.approve).
+
+    One ledger transaction: the DB must still be the file reviewed (``expected_db`` is its
+    identity, None when there was no DB; then it is created here with ``create_database``) and the
+    outside settings must still give ``outside``; otherwise STALE_VERSION and nothing is written.
+    """
+    database = locations_for(root).state_db
+    key = _key(database)
+    stale = DomainError(ErrorCode.STALE_VERSION, "확인한 뒤 설정이 바뀌었습니다. 목록을 다시 확인해주세요.")
 
     def change(value):
-        value["databases"][key] = _entry("trusted", locations.state_db, actor=str(actor)[:80])
+        if _current_outside(root) != outside:
+            raise stale
+        if expected_db is None:
+            if database.exists():
+                raise stale
+            create_database(database)  # records "created" in this same transaction
+        elif _identity(database) != expected_db:
+            raise stale
+        value["databases"][key] = _entry("trusted", database, actor=str(actor)[:80], outside=outside)
 
     _update(change)
-    return status(root)
+
+
+def record_outside(root, create_database, *, expected: str) -> None:
+    """Pin ``expected`` for a trusted DB after a DevRoster save (trust_approvals.after_write),
+    only if the files give exactly that digest now; otherwise the pin stays. A DB that does not
+    exist yet is created first; an untrusted one is left as it is."""
+    database = locations_for(root).state_db
+    key = _key(database)
+
+    def change(value):
+        if _current_outside(root) != expected:
+            return  # something besides this save changed: review it
+        if not database.is_file():
+            create_database(database)
+        row = value["databases"].get(key)
+        if _matches(row, database):
+            row["outside"] = expected
+
+    _update(change)
 
 
 def forget(database) -> None:
@@ -300,12 +449,12 @@ def command_approval(config_root, name: str) -> str:
     return item.get("digest", "") if isinstance(item, dict) else ""
 
 
-def approve_command(config_root, name: str, digest_value: str, actor: str) -> None:
-    database = locations_for(config_root).state_db
-    if not database.is_file():
-        from agent_dev.adapters.state.sqlite.database import Database
+def record_command_approval(database, name: str, digest_value: str, actor: str) -> None:
+    """Store that the user confirmed this launch digest for one stdio connection of ``database``.
 
-        Database(database)
+    The DB must exist already (trust_approvals.approve_command creates it first, which records it
+    as created; recording the approval before that would be wiped by the creation record).
+    """
     key = _key(database)
 
     def change(value):
@@ -328,60 +477,11 @@ def hook_approval(config_root) -> str:
     return row.get("digest", "") if _matches(row, database) else ""
 
 
-def approve_hooks(config_root, digest_value: str, actor: str) -> None:
-    database = locations_for(config_root).state_db
-    if not database.is_file():
-        # The approval names the DB file; make sure it exists (and is recorded as ours).
-        from agent_dev.adapters.state.sqlite.database import Database
-
-        Database(database)
+def record_hook_approval(database, digest_value: str, actor: str) -> None:
+    """Store the approved hook folder digest for ``database`` (which must exist; see above)."""
     key = _key(database)
 
     def change(value):
         value["hooks"][key] = _entry("hooks", database, digest=digest_value, actor=str(actor)[:80])
 
     _update(change)
-
-
-def _argv(value) -> list[str]:
-    if isinstance(value, str):
-        return [value]
-    return [str(part) for part in value] if isinstance(value, list) else []
-
-
-def review(root) -> dict:
-    """What DevRoster would run from this folder's settings, for the user to read before trusting."""
-    result = status(root)
-    if not result["needs_trust"] or result["trusted"]:
-        return dict(result, items=[])
-    from agent_dev.adapters import ai_hooks
-    from agent_dev.adapters.project_setup import ProjectSetup
-
-    items = []
-    try:
-        settings = ProjectSetup(Path(root)).read()
-    except (DomainError, OSError, ValueError, TypeError, KeyError):
-        settings = {}
-    for provider, row in (settings.get("ai", {}).get("runners", {}) or {}).items():
-        if isinstance(row, dict) and row.get("enabled") and row.get("command"):
-            items.append({"kind": "AI 도구 실행파일", "name": provider, "command": _argv(row["command"])})
-    for row in settings.get("verification", []) or []:
-        items.append({"kind": "검증 명령", "name": str(row.get("name", "")), "command": _argv(row.get("command"))})
-    for row in settings.get("preview_services", []) or []:
-        items.append({"kind": "미리보기 서비스", "name": str(row.get("id", "")), "command": _argv(row.get("command"))})
-    try:
-        from agent_dev.adapters.integrations import Integrations
-
-        for row in Integrations(Path(root)).list():
-            if row.get("transport") == "stdio" and not row.get("shared"):
-                items.append({"kind": "MCP 서버", "name": str(row.get("name") or row.get("id")), "command": _argv(row.get("command"))})
-    except (DomainError, OSError, ValueError, TypeError, KeyError):
-        pass
-    try:
-        hooks = ai_hooks.read_hooks(Path(result["source_root"]))["events"]
-    except (DomainError, OSError, ValueError):
-        hooks = {}
-    for event, rows in hooks.items():
-        for row in rows:
-            items.append({"kind": f"훅 ({event}, 별도 승인 필요)", "name": row["name"], "command": row["run"]})
-    return dict(result, items=items)

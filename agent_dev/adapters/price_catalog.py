@@ -81,9 +81,15 @@ def _stored():
         return {}
 
 
+def _with_bundled_writes(history):
+    """A stored history from before the cache-write prices, completed from the bundled list."""
+    return price_catalog.with_write_rates(history, bundled()[0])
+
+
 def rows():
     """The price history in use: the fetched one, or the bundled list before any refresh."""
-    return _stored().get("rows") or bundled()[0]
+    stored = _stored().get("rows")
+    return _with_bundled_writes(stored) if stored else bundled()[0]
 
 
 def resolve(policy):
@@ -180,7 +186,7 @@ def refresh(fetch=None, now=None):
     today = date.fromtimestamp(now).isoformat()
     _write(
         lambda value: {
-            "rows": price_catalog.merge(value["rows"] or bundled()[0], fresh, today),
+            "rows": price_catalog.merge(_with_bundled_writes(value["rows"]) if value["rows"] else bundled()[0], fresh, today),
             "fetched_at": now,
             "attempted_at": now,
             "last_error": None,

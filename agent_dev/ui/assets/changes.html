@@ -4,9 +4,9 @@
 <body class="page-changes">
 <header class="app-header" data-page-title="요구사항 변경"></header>
 <main id="changes-root">
-<div class="page-intro"><p class="breadcrumb">개발·검토</p><h1>요구사항 변경</h1><p>확정 원본 비교 → 영향 검토 → 변경 제안 → 적용·거부 순서로 진행합니다.</p></div>
+<div class="page-intro"><p class="breadcrumb">개발</p><h1>요구사항 변경</h1><p>확정 원본 비교 → 영향 검토 → 변경 제안 → 적용·거부 순서로 진행합니다.</p></div><nav class="local-tabs" aria-label="요구사항"><a href="/traceability">근거</a><a href="/changes" aria-current="page">변경</a></nav>
 <div id="changes-loading" class="loading-state" role="status" aria-live="polite">변경 요청 데이터를 불러오는 중…</div>
-<div id="changes-error" class="error-state" hidden role="alert"></div>
+<div id="changes-error" class="error-state" hidden role="alert"></div><p id="changes-link-notice" class="notice" role="status" hidden></p>
 <button id="changes-retry" class="secondary" hidden>다시 불러오기</button>
 <p id="changes-empty" class="empty-state" hidden>등록된 프로젝트가 없습니다. <a href="/setup#project">프로젝트 등록</a> 후 변경 요청을 준비하세요.</p>
 
@@ -34,10 +34,12 @@
 </section><aside class="change-inspector"><p id="change-detail-placeholder" class="empty-state">변경 요청을 선택하면 원본 비교·영향·결정을 확인할 수 있습니다.</p><section id="changes-detail" hidden tabindex="-1">
     <h2>변경 상세</h2>
     <button id="changes-detail-close" type="button" class="secondary">닫기</button>
-    <div id="changes-detail-content"></div><label>거부 이유<input id="reject-reason" maxlength="500"></label><label>거부 작성자<input id="reject-actor" maxlength="100"></label>
+    <div id="changes-detail-content"></div><div id="change-decision" class="change-decision" hidden><h3>결정</h3><p class="changes-hint">적용하면 새 인계(요구사항 개정)와 새 설계·계획 초안이 만들어집니다. 거부하려면 이 변경 요청에 대한 이유와 작성자를 적어주세요.</p><div class="field"><label for="reject-reason">거부 이유</label><input id="reject-reason" maxlength="500"></div><div class="field"><label for="reject-actor">거부 작성자</label><input id="reject-actor" maxlength="100"></div><div class="change-decision-actions"><button id="change-apply" type="button" class="primary">변경 적용</button><button id="change-reject" type="button" class="secondary">거부 확정</button></div></div>
   </section></aside></div>  <details id="changes-preview-form" class="changes-propose-panel">
     <summary>새 요구사항 변경 요청</summary>
     <p class="changes-hint">Studio의 새 승인 버전과 기존 인계를 비교해 변경 영향을 미리 확인한 후 제안합니다. 제안은 현재 실행 중인 작업을 바꾸지 않습니다.</p>
+    <div class="wording-load"><button id="form-wording-load" type="button" class="secondary">Studio 문구 수정 불러오기</button><p class="changes-hint">Studio에서 ‘문구 빠르게 고치기’로만 고친 버전이면 영향 작업·후속 작업·이유를 채웁니다.</p></div>
+    <section id="form-wording-summary" class="wording-summary" hidden aria-label="문구 수정 요약"></section>
     <form id="changes-form" novalidate>
       <label>프로젝트
         <select id="form-project" required aria-required="true"><option value="">선택하세요</option></select>

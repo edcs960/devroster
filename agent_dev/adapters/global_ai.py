@@ -19,11 +19,10 @@ from agent_dev.adapters.ai_providers import (
     defaults,
     normalize,
 )
+from agent_dev.adapters.credential_store import SHARED_AI_CONNECTION as CREDENTIAL_CONNECTION
 from agent_dev.adapters.global_settings import GlobalStore
 from agent_dev.domain.content import canonical, digest
 from agent_dev.domain.errors import DomainError, ErrorCode
-
-CREDENTIAL_CONNECTION = "ai-providers"
 
 
 def invalid(message):
@@ -223,7 +222,8 @@ def effective_runners(profile, environment=None):
             "AI 도구 메뉴에서 공통 AI 도구를 먼저 설정해주세요.",
         )
     keys = shared_keys()
-    env = {**keys, **(environment or {})}
+    # An empty value in the given environment counts as unset, as at run time (workflow_runtime).
+    env = {**keys, **{k: v for k, v in (environment or {}).items() if v or not keys.get(k)}}
     auth = store.auth()
     unchecked = [
         p
@@ -233,10 +233,18 @@ def effective_runners(profile, environment=None):
     if unchecked:
         # A tool nobody has checked yet would otherwise be frozen as "not logged in" and
         # silently dropped from the runner candidates. Probe it once and remember the result.
-        from agent_dev.adapters.project_setup import auth_probe
+        from agent_dev.adapters import cli_auth
 
         tools = shared["values"]["tools"]
-        auth = store.record_auth({p: auth_probe(p, tools[p]["command"]) for p in unchecked})
+        auth = store.record_auth({p: cli_auth.auth_probe(p, tools[p]["command"]) for p in unchecked})
+    if "gemini_cli" in selected and shared["values"]["tools"]["gemini_cli"]["enabled"]:
+        # Judged again for every approval from local files (no process): a key saved or removed,
+        # or a login changed in the app's Gemini home, counts without pressing "check login".
+        from agent_dev.adapters.gemini_login import login_state, probe_environment
+
+        ready = login_state(probe_environment(environment))["ready"]
+        if (auth.get("gemini_cli") or {}).get("authenticated") is not ready:
+            auth = store.record_auth({"gemini_cli": ready})
     runners = compose_runners(shared, selected, auth, env)
     origin = {
         "global_ai_revision": shared["revision"],
@@ -244,48 +252,3 @@ def effective_runners(profile, environment=None):
         "selected": selected,
     }
     return runners, origin
-
-
-def legacy_runtime(runtime: dict) -> dict:
-    """Legacy runtime with the project's chosen shared AI tools; the file itself is unchanged.
-
-    Used when a legacy run starts, so a new shared revision applies from the next run.
-    Projects without ``ai_tools`` or an empty shared store keep their runtime as saved.
-    """
-    root = runtime.get("setup_configuration_root")
-    if not root:
-        return runtime
-    try:
-        from agent_dev.adapters.project_setup import ProjectSetup
-
-        profile = ProjectSetup(Path(root)).current_profile()[2]
-        selected = selected_tools(profile)
-        if selected is None:
-            return runtime
-        store = GlobalAi()
-        shared = store.read()
-    except (DomainError, OSError, ValueError):
-        return runtime
-    if not shared["revision"]:
-        return runtime
-    import copy
-
-    result = copy.deepcopy(runtime)
-    tools = shared["values"]["tools"]
-    chosen = [p for p in selected if tools[p]["enabled"]]
-    cli = [p for p in chosen if p in CLI_PROVIDERS]
-    if cli:
-        result["runner"] = cli[0]
-        result["runner_failover"] = dict(
-            result.get("runner_failover", {}), enabled=len(cli) > 1, order=cli
-        )
-    for provider in chosen:
-        config = {k: v for k, v in tools[provider].items() if k != "enabled"}
-        result[provider] = dict(result.get(provider, {}), **config)
-    result["ai_settings_origin"] = {
-        "global_ai_revision": shared["revision"],
-        "global_ai_digest": shared["digest"],
-        "selected": selected,
-    }
-    return result
-

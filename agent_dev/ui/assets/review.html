@@ -4,19 +4,20 @@
 <body class="page-review">
 <header class="app-header" data-page-title="변경 검토"><div class="app-header-actions"><a href="/agent" class="text-link">작업실</a></div></header>
 <main id="review-root">
-<div class="page-intro"><div><p class="breadcrumb">개발·검토</p><h1>변경 검토</h1><p id="review-task">작업의 등록된 저장소 변경 내용을 확인합니다.</p></div></div>
+<div class="page-intro"><div><p class="breadcrumb">개발</p><h1>변경 검토</h1><p id="review-task">작업의 등록된 저장소 변경 내용을 확인합니다.</p></div></div>
 <details class="review-task-switch" open><summary>작업 대상 변경</summary><form id="task-form" class="review-toolbar"><label for="task-input">작업 ID<input id="task-input" required maxlength="200" autocomplete="off" placeholder="예: TASK-001"></label><button type="submit" class="secondary">불러오기</button><button id="refresh" type="button" class="secondary" hidden>새로고침</button></form></details>
 <div id="review-loading" class="loading-state" role="status" aria-live="polite" hidden>변경 내용을 불러오는 중…</div>
 <div id="review-error" class="error-state" role="alert" hidden></div>
 <p id="review-empty" class="empty-state" hidden>작업 ID를 입력하거나 <a href="/agent">작업실</a>에서 검토할 작업을 고르세요.</p>
 <p id="review-notice" class="review-notice" role="status" aria-live="polite" hidden></p>
-<div class="review-tabs" role="tablist" aria-label="검토 대상"><button id="review-code-tab" type="button" role="tab" aria-selected="true">코드</button><button id="review-screen-tab" disabled type="button" role="tab" aria-selected="false">실제 화면</button></div><div id="review-layout" class="review-layout" hidden>
+<div id="review-tabs" class="review-tabs" role="tablist" aria-label="검토 대상"><button id="review-code-tab" type="button" role="tab" aria-selected="true">코드</button><button id="review-screen-tab" disabled type="button" role="tab" aria-selected="false">실제 화면</button></div><div id="review-layout" class="review-layout" hidden>
   <nav class="review-files" aria-labelledby="files-title"><h2 id="files-title">변경 파일</h2><p id="files-summary" class="review-meta"></p><div id="file-list"></div><p id="files-hidden" class="review-meta"></p></nav>
-  <section class="review-diff" aria-labelledby="diff-title"><h2 id="diff-title">파일을 선택하세요</h2><p id="diff-meta" class="review-meta"></p><div id="diff-body" class="diff-body"></div>
+  <section class="review-diff" aria-labelledby="diff-title"><h2 id="diff-title">파일을 선택하세요</h2><div id="diff-badge"></div><p id="diff-meta" class="review-meta"></p><div id="diff-body" class="diff-body"></div>
     <form id="comment-form" class="comment-form" hidden><p id="comment-anchor" class="review-meta"></p><label for="comment-body">코멘트<textarea id="comment-body" rows="3" maxlength="4000" required></textarea></label><div class="form-actions"><button type="submit" class="primary" aria-keyshortcuts="Control+Enter Meta+Enter">코멘트 남기기</button><button id="comment-cancel" type="button" class="secondary">취소</button></div></form>
   </section>
   <aside class="review-side" aria-label="검증과 결정">
-    <section><h2>검증 근거</h2><div id="verification"></div><div id="publish"></div></section>
+    <section id="test-signals" aria-labelledby="test-signals-title"><h2 id="test-signals-title">테스트 약화 경고</h2><p class="review-meta">기준 커밋부터 지금 작업 상태까지 바뀐 테스트에서 assert 삭제, 건너뛰기 추가, 테스트 파일 삭제를 찾습니다. 경고만 하고 승인을 막지 않습니다. 줄 단위로 비교하므로 리팩터링도 경고될 수 있습니다.</p><p id="test-signals-summary" class="review-meta" role="status" aria-live="polite"></p><ol id="test-signals-list" class="test-signals" aria-label="테스트 약화 신호"></ol></section>
+    <section><h2>검증 근거</h2><div id="verification"></div><div id="foreign-commits" class="foreign-commits" hidden></div><div id="publish"></div></section>
     <section aria-labelledby="drift-title"><h2 id="drift-title">드리프트 검사</h2><p class="review-meta">이 작업의 코드 변경을 연결된 요구사항·수용 기준과 비교합니다. 개발에 쓰지 않은 다른 계열의 AI가 대화 기록 없이 검사하고, 명세에 없는 동작(반대 방향 드리프트)도 찾습니다. 수용·반박한 지적과 그 이유는 이 작업의 다음 검사에 전달해 같은 지적을 되풀이하지 않게 합니다.</p><button id="drift-run" type="button" class="secondary">드리프트 검사 실행</button><p id="drift-status" class="review-meta" role="status" aria-live="polite"></p><p id="drift-criteria" class="review-meta" hidden></p><p id="drift-gate" class="drift-gate" role="status" aria-live="polite" hidden></p><ol id="drift-findings" class="drift-findings" aria-label="드리프트 지적"></ol></section>
     <section><h2>코멘트 <span id="thread-count" class="review-meta"></span></h2><div id="threads"></div></section>
     <section><h2>코드 검토 결정</h2><p class="review-meta">결정은 현재 변경 내용(digest)에만 묶입니다. 작업 승인·게시 조건을 대신하지 않습니다.</p>
@@ -34,12 +35,24 @@
   <div id="preview-session" hidden><p id="preview-session-text" class="review-meta"></p>
     <form id="preview-capture" class="review-toolbar"><label for="preview-path">화면 경로<input id="preview-path" value="/" maxlength="500"></label><label for="preview-width">너비<input id="preview-width" type="number" min="320" max="1920" value="1280"></label><label for="preview-height">높이<input id="preview-height" type="number" min="320" max="2000" value="800"></label><button type="submit" class="primary">화면 캡처</button><button id="preview-stop" type="button" class="secondary">연결 종료</button></form></div>
   <p id="preview-status" class="review-meta" role="status" aria-live="polite"></p>
+  <section id="preview-design" class="preview-design" aria-labelledby="preview-design-title" hidden>
+    <h3 id="preview-design-title">확정 디자인과 비교</h3>
+    <p class="review-meta">이 작업을 승인할 때 고정한 확정 디자인입니다. 구현 캡처와 같은 폭으로 나란히 놓고 아래 점검표로 확인한 뒤, 요소 코멘트와 화면 검토 결정으로 남깁니다.</p>
+    <div class="review-toolbar"><label for="preview-design-select">확정 디자인 이미지<select id="preview-design-select"></select></label><button id="preview-design-width" type="button" class="secondary">이 디자인 폭으로 캡처 너비 맞추기</button></div>
+    <p id="preview-design-meta" class="review-meta"></p>
+    <p id="preview-design-warning" class="form-error" role="alert" hidden></p>
+    <div class="preview-compare">
+      <figure><figcaption>구현 캡처</figcaption><img id="preview-compare-shot" alt="" hidden><p id="preview-compare-empty" class="review-meta">화면을 캡처하면 여기에 나란히 표시됩니다.</p></figure>
+      <figure><figcaption>확정 디자인</figcaption><img id="preview-design-image" alt="" hidden></figure>
+    </div>
+    <details class="preview-checklist"><summary>점검표</summary><ul><li>배치: 영역 순서와 정렬</li><li>간격·크기: 여백, 간격, 요소 크기</li><li>색·토큰: 배경, 글자, 테두리, 강조색</li><li>글자: 글꼴, 크기, 굵기, 줄 간격</li><li>모서리·그림자</li><li>구성 요소: 버튼, 입력, 카드, 아이콘</li><li>상태: 기본, hover, focus, disabled, 빈 상태, 오류</li><li>폭별 배치: 다른 폭에서도 디자인 의도를 지키는지</li></ul><p class="review-meta">항목마다 일치, 의도한 차이(접근성·요구사항 근거), 결함, 확인 못함으로 판단합니다. 결함은 요소 코멘트나 수정 요청으로 남깁니다.</p></details>
+  </section>
   <div id="preview-capture-view" class="preview-capture" hidden>
     <div class="preview-shot"><img id="preview-image" alt="캡처한 화면"><div id="preview-overlay"></div></div>
-    <div class="preview-panel"><h3>화면 요소</h3><p class="review-meta">이미지의 표시 영역이나 아래 목록에서 요소를 선택해 코멘트를 남깁니다.</p><div id="preview-elements" class="preview-elements"></div>
+    <div class="preview-panel"><details id="preview-console" class="preview-console" hidden><summary id="preview-console-summary"></summary><p class="review-meta">캡처할 때 브라우저가 남긴 오류입니다. 표시만 하며 검토 결정을 막지 않습니다.</p><ol id="preview-console-list"></ol></details><h3>화면 요소</h3><p class="review-meta">이미지의 표시 영역이나 아래 목록에서 요소를 선택해 코멘트를 남깁니다.</p><div id="preview-elements" class="preview-elements"></div>
       <form id="preview-comment" class="comment-form" hidden><p id="preview-anchor" class="review-meta"></p><label for="preview-body">요소 코멘트<textarea id="preview-body" rows="3" maxlength="4000" required></textarea></label><button type="submit" class="primary" aria-keyshortcuts="Control+Enter Meta+Enter">코멘트 남기기</button></form>
       <h3>화면 코멘트</h3><div id="preview-threads"></div>
-      <h3>화면 검토 결정</h3><form id="preview-decision"><fieldset><legend>결과</legend><label class="check-label"><input type="radio" name="screen-decision" value="approved" checked> 화면 확정</label><label class="check-label"><input type="radio" name="screen-decision" value="rejected"> 수정 요청</label></fieldset><label for="preview-note">의견<textarea id="preview-note" rows="2" maxlength="4000"></textarea></label><button type="submit" class="primary" aria-keyshortcuts="Control+Enter Meta+Enter">결정 기록</button></form><div id="preview-decisions"></div></div>
+      <h3>화면 검토 결정</h3><form id="preview-decision"><fieldset><legend>결과</legend><label class="check-label"><input type="radio" name="screen-decision" value="approved" checked> 화면 확정</label><label class="check-label"><input type="radio" name="screen-decision" value="rejected"> 수정 요청</label></fieldset><label for="preview-note">의견<textarea id="preview-note" rows="2" maxlength="4000"></textarea></label><label id="preview-decision-design-label" class="check-label" hidden><input id="preview-decision-design" type="checkbox" checked> 선택한 확정 디자인과 비교한 결과로 기록</label><button type="submit" class="primary" aria-keyshortcuts="Control+Enter Meta+Enter">결정 기록</button></form><div id="preview-decisions"></div></div>
   </div>
 </section>
 </main>

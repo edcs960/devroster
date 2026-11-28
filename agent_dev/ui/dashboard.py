@@ -60,6 +60,26 @@ def make_server(root: Path, port=8766):
             if not self.local_request():
                 return self.response(403, {"error": "Local same-origin requests only."})
             parsed = urlsplit(self.path)
+            from agent_dev.adapters.secrets import (
+                environment_unclassified,
+                status_checking,
+                unreadable_status,
+            )
+            from agent_dev.ui.session import OPEN_GETS
+
+            if parsed.path == "/api/app/status":
+                # D-20 warning only: answered without a session, so it reads the cache and never
+                # the keychain (the other fields belong to the app server).
+                return self.response(
+                    200,
+                    {
+                        "secrets_incomplete": bool(unreadable_status(root, refresh=False)),
+                        "secrets_checking": status_checking(root),
+                        "environment_unclassified": environment_unclassified(root),
+                    },
+                )
+            if parsed.path.startswith("/api/") and parsed.path not in OPEN_GETS:
+                unreadable_status(root)  # a session-checked request: refresh in the background
             if setup.matches(parsed.path):
                 return setup.handle(self)
             if parsed.path == "/favicon.ico":

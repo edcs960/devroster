@@ -13,12 +13,14 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import posixpath
 import re
 import shutil
 import subprocess
 import tempfile
 import uuid
 from pathlib import Path
+from urllib.parse import unquote
 
 from agent_dev import defaults
 from agent_dev.domain.errors import DomainError, ErrorCode
@@ -31,6 +33,17 @@ FETCH_TIMEOUT = 180
 DESCRIPTION_CHARS = 600
 _NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
 _COMMIT = re.compile(r"[0-9a-f]{40}")
+_INLINE = re.compile(r"\]\(\s*(<[^>\n]*>|[^)\s]+)")
+_REFERENCE = re.compile(r"^ {0,3}\[[^\]\n]+\]:[ \t]*(<[^>\n]*>|\S+)", re.MULTILINE)
+_ATTRIBUTE = re.compile(r"\b(?:href|src)\s*=\s*[\"']([^\"'\n]+)[\"']", re.IGNORECASE)
+_SCHEME = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*:")
+_CODE_SPAN = re.compile(r"`+[^`\n]*`+")
+ENTRY_KEYS = {"source", "bundles", "roles", "path", "tree_digest", "exclude", "needs", "note",
+              "adapted_from", "studio_brief", "studio_tone"}
+BUNDLE_KEYS = {"description", "selectable"}
+NEEDS = {"browser"}
+NOTE_CHARS = 200
+BRIEF_CHARS = 600
 
 
 def _error(code, message):
@@ -47,13 +60,57 @@ def cache_root() -> Path:
 def catalog() -> dict:
     """The bundled catalog, structurally checked."""
     data = json.loads((CATALOG_DIR / "catalog.json").read_text(encoding="utf-8"))
+    return check_catalog(data)
+
+
+def check_catalog(data: dict) -> dict:
+    """Structural check of a catalog: names, sources, bundles, roles, pins and the optional
+    descriptive keys (``needs``, ``note``, ``adapted_from``, ``studio_brief``)."""
+    from agent_dev.domain.role_policy import ROLES
+    from agent_dev.domain.studio import TONES
+
     sources, bundles = data["sources"], data["bundles"]
+    for name, bundle in bundles.items():
+        if set(bundle) - BUNDLE_KEYS or not isinstance(bundle.get("selectable", True), bool):
+            raise _error(ErrorCode.INVALID_INPUT, "Invalid catalog bundle: " + name)
+    # Skills of a bundle that is not selectable as a whole (design directions) are chosen one at a
+    # time; only they carry the Studio brief and tone.
+    choose_one = {n for n, b in bundles.items() if b.get("selectable") is False}
+    repos = {s.get("repo") for s in sources.values() if s.get("repo")}
     for name, skill in data["skills"].items():
         if not _NAME.fullmatch(name):
             raise _error(ErrorCode.INVALID_INPUT, "Invalid catalog skill name: " + name)
-        if skill["source"] not in sources or not set(skill["bundles"]) <= set(bundles):
+        if (
+            set(skill) - ENTRY_KEYS
+            or skill["source"] not in sources
+            or not skill["bundles"]
+            or not set(skill["bundles"]) <= set(bundles)
+            or not set(skill.get("roles", [])) <= ROLES
+            or not set(skill.get("needs", [])) <= NEEDS
+            or not isinstance(skill.get("note", ""), str)
+            or len(skill.get("note", "")) > NOTE_CHARS
+            or not isinstance(skill.get("studio_brief", ""), str)
+            or len(skill.get("studio_brief", "")) > BRIEF_CHARS
+            or skill.get("studio_tone", "neutral") not in TONES
+            or (
+                ("studio_brief" in skill or "studio_tone" in skill)
+                and not set(skill["bundles"]) <= choose_one
+            )
+        ):
             raise _error(ErrorCode.INVALID_INPUT, "Invalid catalog entry: " + name)
         source = sources[skill["source"]]
+        origin = skill.get("adapted_from")
+        if origin is not None and (
+            not source.get("local")
+            or not isinstance(origin, dict)
+            or set(origin) != {"repo", "commit", "path"}
+            or origin["repo"] not in repos
+            or not _COMMIT.fullmatch(str(origin["commit"]))
+            or not isinstance(origin["path"], str)
+            or origin["path"].startswith("/")
+            or ".." in origin["path"].split("/")
+        ):
+            raise _error(ErrorCode.INVALID_INPUT, "Invalid adapter origin: " + name)
         if source.get("local"):
             continue
         if not _COMMIT.fullmatch(source["commit"]) or not skill.get("tree_digest"):
@@ -78,6 +135,79 @@ def tree_digest(path: Path, exclude=()) -> str:
             continue
         lines.append(relative + "\0" + hashlib.sha256(item.read_bytes()).hexdigest())
     return hashlib.sha256("\n".join(lines).encode()).hexdigest()
+
+
+def _link_targets(text: str):
+    """Link targets of a Markdown document outside code: inline links (also ``<…>`` with
+    spaces), reference definitions and HTML ``href``/``src`` attributes."""
+    lines, fence = [], ""
+    for line in text.splitlines():
+        stripped = line.lstrip()
+        marker = stripped[:3]
+        if marker in {"```", "~~~"} and len(line) - len(stripped) < 4:
+            fence = "" if fence == marker else fence or marker
+            continue
+        if not fence:
+            lines.append(_CODE_SPAN.sub("", line))
+    prose = "\n".join(lines)
+    for pattern in (_INLINE, _REFERENCE, _ATTRIBUTE):
+        for target in pattern.findall(prose):
+            yield target[1:-1].strip() if target.startswith("<") and target.endswith(">") else target
+
+
+def check_links(folder: Path, exclude=()) -> None:
+    """Relative links stay inside the skill folder; SKILL.md's own file links resolve.
+
+    A skill is cached alone, so a link to a parent folder breaks or reaches outside the reviewed
+    tree. The one exception is a cross-reference to the Markdown of a sibling skill
+    (``../<skill-name>/<file>.md``): installed skills sit side by side, and some pinned upstream
+    skills (the Android ones) point at each other, also at upstream skills the catalog does not
+    include (those links are simply dead). Broken links inside supporting documents are
+    tolerated; any other escape (deeper, other file types, absolute, ``file:``) never is. Links
+    inside code blocks and placeholder targets that do not name a file are not file references.
+    """
+    folder = Path(folder)
+    for document in sorted(folder.rglob("*.md")):
+        relative = document.relative_to(folder)
+        if relative.parts[0] in exclude:
+            continue
+        text = document.read_text(encoding="utf-8", errors="replace")
+        for target in _link_targets(text):
+            if target.startswith("#"):
+                continue
+            if _SCHEME.match(target) and not target.lower().startswith("file:"):
+                continue  # web and mail links
+            path = unquote(target.split("#", 1)[0].split("?", 1)[0])
+            if not path:
+                continue
+            resolved = posixpath.normpath(posixpath.join(relative.parent.as_posix(), path))
+            parts = resolved.split("/")
+            if (
+                len(parts) >= 3
+                and parts[0] == ".."
+                and _NAME.fullmatch(parts[1])
+                and ".." not in parts[1:]
+                and parts[-1].endswith(".md")
+            ):
+                continue  # a sibling skill's document, installed next to this one when selected
+            if (
+                target.lower().startswith("file:")
+                or path.startswith("/")
+                or resolved == ".."
+                or resolved.startswith("../")
+            ):
+                raise _error(
+                    ErrorCode.POLICY_VIOLATION,
+                    f"Skill link leaves its folder: {relative.as_posix()} -> {target}",
+                )
+            names_a_file = "." in posixpath.basename(path) or path.endswith("/")
+            if relative.as_posix() == "SKILL.md" and names_a_file and (
+                resolved.split("/", 1)[0] in exclude or not (folder / resolved).exists()
+            ):
+                raise _error(
+                    ErrorCode.POLICY_VIOLATION,
+                    f"Skill depends on a missing file: SKILL.md -> {target}",
+                )
 
 
 def frontmatter(text: str) -> dict:
@@ -185,18 +315,23 @@ class SkillStore:
 
     def ensure(self, names) -> dict:
         """Cache each skill; {name: path} for verified ones and {name: error} otherwise."""
-        ready, failed, checkouts = {}, {}, {}
+        ready, failed, checkouts, origin, codes = {}, {}, {}, {}, {}
         try:
             for name in dict.fromkeys(names):
                 try:
+                    cached = self.cached(name) is not None
                     ready[name] = self._ensure(name, checkouts)
+                    origin[name] = "cache" if cached else "local" if self._local(name) else "fetched"
                 except DomainError as exc:
                     failed[name] = str(exc)
+                    codes[name] = exc.code.value
         finally:
             for checkout in checkouts.values():
                 if isinstance(checkout, Path):
                     shutil.rmtree(checkout, ignore_errors=True)
-        return {"ready": ready, "failed": failed}
+        # origin: cache (verified cache reused, works offline), fetched (downloaded now) or
+        # local (bundled with DevRoster); codes: the error code of each failure.
+        return {"ready": ready, "failed": failed, "origin": origin, "codes": codes}
 
     def _ensure(self, name, checkouts) -> Path:
         existing = self.cached(name)
@@ -221,6 +356,7 @@ class SkillStore:
                 ErrorCode.POLICY_VIOLATION,
                 f"Skill digest mismatch for {name}: expected {self.expected_digest(name)}, got {digest}",
             )
+        check_links(source_dir, exclude)
         target = self.cache_root / digest / name
         target.parent.mkdir(parents=True, exist_ok=True)
         staging = target.parent / f".{name}.{uuid.uuid4().hex}"
@@ -244,7 +380,14 @@ class SkillStore:
         checkout = Path(tempfile.mkdtemp(prefix=".source-", dir=self.cache_root))
         try:
             _git("init", "-q", str(checkout))
-            _git("fetch", "-q", "--depth", "1", repo, commit, cwd=checkout)
+            try:
+                _git("fetch", "-q", "--depth", "1", repo, commit, cwd=checkout)
+            except DomainError as exc:
+                # The source answered but no longer has the pinned commit: a changed pin, not a
+                # network problem (the catalog needs a new review).
+                if re.search(r"not our ref|couldn't find remote ref|unadvertised object|no such remote ref", str(exc), re.IGNORECASE):
+                    raise _error(ErrorCode.POLICY_VIOLATION, "Pinned commit not found in source: " + commit) from None
+                raise
             _git("-c", "advice.detachedHead=false", "checkout", "-q", commit, cwd=checkout)
         except DomainError:
             shutil.rmtree(checkout, ignore_errors=True)
@@ -261,7 +404,7 @@ class SkillStore:
         names = list(dict.fromkeys(names))
         cache = self.ensure(names)
         report = {"installed": [], "unchanged": [], "conflicts": [], "failed": cache["failed"],
-                  "removed": []}
+                  "removed": [], "origin": cache["origin"], "codes": cache["codes"]}
         agents = repository / ".agents" / "skills"
         claude = repository / ".claude" / "skills"
         for name, source in cache["ready"].items():

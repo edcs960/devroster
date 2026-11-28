@@ -8,13 +8,17 @@ each belongs to and the built-in roles it serves. A project profile picks bundle
 
 Repository bundles add to the project bundles. ``roles`` adds skills to a role (custom roles
 receive skills only this way); ``exclude`` removes skills everywhere.
+
+A bundle marked ``"selectable": false`` (design directions, ``ui-style``) is never picked as a
+whole: the person chooses one of its skills, which the setup screen stores as a ``roles`` extra
+of the design roles. At most one such skill may be chosen.
 """
 
 from agent_dev.domain.errors import DomainError, ErrorCode
 
 SETTINGS_KEYS = {"bundles", "repositories", "roles", "exclude"}
 # Per role node: at most this many skills and this many description characters.
-NODE_SKILLS = 10
+NODE_SKILLS = 12
 NODE_CHARS = 4000
 
 # Repository marker -> suggested bundle. Detection only proposes; the person confirms.
@@ -33,8 +37,29 @@ MARKER_BUNDLES = {
 }
 
 
+# Roles the setup screen gives the chosen design direction to.
+DIRECTION_ROLES = ("ux-ui", "designer", "developer-frontend")
+
+
 def _invalid(message):
     return DomainError(ErrorCode.INVALID_INPUT, message)
+
+
+def choose_one(catalog):
+    """Skills of bundles that are chosen one skill at a time (design directions)."""
+    bundles = {n for n, b in catalog["bundles"].items() if b.get("selectable") is False}
+    return [n for n, s in catalog["skills"].items() if set(s["bundles"]) & bundles]
+
+
+def chosen_direction(catalog, settings):
+    """The design direction chosen in ``settings`` (not excluded), or None."""
+    styles = choose_one(catalog)
+    excluded = set((settings or {}).get("exclude", []))
+    for values in (settings or {}).get("roles", {}).values():
+        for name in values:
+            if name in styles and name not in excluded:
+                return name
+    return None
 
 
 def _names(value, label):
@@ -50,12 +75,16 @@ def validate(catalog, settings, modules=()):
     if not isinstance(settings, dict) or set(settings) - SETTINGS_KEYS:
         raise _invalid("Unknown skills setting key.")
     bundles, skills = set(catalog["bundles"]), set(catalog["skills"])
+    whole = {n for n, b in catalog["bundles"].items() if b.get("selectable") is not False}
 
     def known_bundles(values, label):
         values = _names(values, label)
         unknown = sorted(set(values) - bundles)
         if unknown:
             raise _invalid("Unknown skill bundle: " + ", ".join(unknown))
+        partial = sorted(set(values) - whole)
+        if partial:
+            raise _invalid("이 묶음은 묶음째 고를 수 없습니다. 디자인 방향에서 하나를 골라주세요: " + ", ".join(partial))
         return values
 
     def known_skills(values, label):
@@ -82,9 +111,17 @@ def validate(catalog, settings, modules=()):
     if not isinstance(roles, dict):
         raise _invalid("skills.roles must be an object.")
     result["roles"] = {
-        role: known_skills(value, f"roles.{role}") for role, value in roles.items()
+        role: names
+        for role, value in roles.items()
+        if (names := known_skills(value, f"roles.{role}"))
     }
     result["exclude"] = known_skills(settings.get("exclude", []), "exclude")
+    styles = set(choose_one(catalog))
+    picked = {name for names in result["roles"].values() for name in names if name in styles}
+    if len(picked) > 1:
+        raise _invalid("디자인 방향은 하나만 고를 수 있습니다: " + ", ".join(sorted(picked)))
+    if picked & set(result["exclude"]):
+        raise _invalid("고른 디자인 방향이 제외 목록에도 있습니다.")
     return result
 
 
@@ -106,6 +143,8 @@ def sanitize(catalog, settings):
 
     repositories = settings.get("repositories", {})
     roles = settings.get("roles", {})
+    # Bundles chosen one skill at a time never count as selected bundles.
+    bundles = {n for n, b in catalog["bundles"].items() if b.get("selectable") is not False}
     result = {
         "bundles": keep(settings.get("bundles", []), bundles, "skill bundle"),
         "repositories": {
@@ -119,6 +158,15 @@ def sanitize(catalog, settings):
         },
         "exclude": keep(settings.get("exclude", []), skills, "skill"),
     }
+    # A saved profile may hold more than one design direction (hand-edited or older): keep the
+    # first in catalog order.
+    styles = choose_one(catalog)
+    picked = [n for n in styles if any(n in v for v in result["roles"].values())]
+    if len(picked) > 1:
+        warnings.append("Only one design direction is used: " + picked[0])
+        result["roles"] = {
+            role: [n for n in values if n not in picked[1:]] for role, values in result["roles"].items()
+        }
     return result, warnings
 
 

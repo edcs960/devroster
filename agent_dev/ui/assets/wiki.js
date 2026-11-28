@@ -54,7 +54,7 @@
   }
 
   function card(item) {
-    const box = node('article', undefined, 'wiki-card'); box.dataset.state = item.state; box.setAttribute('role', 'listitem');
+    const box = node('article', undefined, 'wiki-card'); box.dataset.state = item.state; box.dataset.itemId = item.item_id; box.tabIndex = -1; box.setAttribute('role', 'listitem');
     box.append(node('h2', item.item_id + ' r' + item.revision + ' · ' + item.content.title));
     const meta = node('p', undefined, 'wiki-meta');
     meta.append(node('span', STATES[item.state] || item.state, 'wiki-badge'), node('span', pages[item.page] || item.page, 'wiki-badge'));
@@ -87,15 +87,26 @@
       try { localStorage.setItem('devroster.wiki.actor', actor); } catch (_) { /* storage unavailable */ }
       const payload = {project_id: $('wiki-project').value, item_id: item.item_id, revision: item.revision, actor};
       if (reason) payload.reason = reason();
+      const restore = globalThis.DevRosterUI?.holdFocus ? globalThis.DevRosterUI.holdFocus(control) : () => {};
       control.disabled = true; $('wiki-result').textContent = text + ' 처리 중…';
       try {
         const result = await call('/api/wiki/' + action, payload);
         let message = item.item_id + ' r' + item.revision + ': ' + (STATES[result.state] || result.state) + '(으)로 바꿨습니다.';
         if (result.rendered) message += ' 열람본 ' + result.rendered.directory + ' 갱신.';
-        if (result.render_error) message += ' 열람본 갱신 실패: ' + result.render_error;
-        $('wiki-result').textContent = message;
-        await refresh();
-      } catch (error) { $('wiki-result').textContent = text + ' 실패: ' + (globalThis.DevRosterUI ? globalThis.DevRosterUI.errorMessage(error) : error.message); control.disabled = false; }
+        // A clean change is a toast (T-24 K27). A failed reading-copy refresh stays as a warning:
+        // the state changed but the rendered copy is old until it is refreshed.
+        if (result.render_error) $('wiki-result').textContent = message + ' 열람본 갱신 실패: ' + result.render_error;
+        else { $('wiki-result').textContent = ''; if (globalThis.DevRosterUI) globalThis.DevRosterUI.toast(message); else $('wiki-result').textContent = message; }
+        // The state changed; a failed list reload is a standing warning, not a failed decision
+        // (the old card's buttons stay off: that item is no longer a candidate).
+        try { await refresh(); } catch (error) {
+          // Added to (not replacing) a reading-copy warning already on this line.
+          const kept = $('wiki-result').textContent;
+          $('wiki-result').textContent = (kept ? kept + ' ' : '') + '상태는 바꿨지만 목록을 새로 불러오지 못했습니다: ' + (globalThis.DevRosterUI ? globalThis.DevRosterUI.errorMessage(error) : error.message);
+        }
+        // Focus lost with the old card goes to the same item, or the list; a field the user moved to keeps it.
+        restore(['.wiki-card[data-item-id="' + CSS.escape(item.item_id) + '"]', '#wiki-list']);
+      } catch (error) { $('wiki-result').textContent = text + ' 실패: ' + (globalThis.DevRosterUI ? globalThis.DevRosterUI.errorMessage(error) : error.message); control.disabled = false; restore(); }
     });
     return control;
   }

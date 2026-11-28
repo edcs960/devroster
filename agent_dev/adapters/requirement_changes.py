@@ -4,10 +4,14 @@ import contextlib
 import json
 import re
 import time
-from typing import Any, NoReturn
+from typing import NoReturn
 from urllib.parse import urlencode
 
 from agent_dev.adapters import studio_handoff as sh
+from agent_dev.adapters import wording_changes as wc
+from agent_dev.adapters.change_guard import execution_guard, guard_in_transaction  # noqa: F401 - kept importable here
+from agent_dev.adapters.change_guard import safe_value as _safe
+from agent_dev.adapters.change_guard import secret_values as _secret_values
 from agent_dev.adapters.state.sqlite.store import WorkflowRepository, identifier
 from agent_dev.domain.content import canonical, digest, redact
 from agent_dev.domain.errors import DomainError, ErrorCode
@@ -20,35 +24,6 @@ def fail(message, code=ErrorCode.INVALID_INPUT) -> NoReturn:
 def _id(value):
     if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,99}", value):
         fail("id: 영문·숫자·밑줄·하이픈 1~100자를 사용해주세요.")
-    return value
-
-
-def _secret_values(db):
-    from agent_dev.adapters.secrets import registered_secrets
-
-    return tuple(registered_secrets(db.path.parent))
-
-
-def _safe(value: Any, secrets: tuple[str, ...], field: str = "") -> Any:
-    """Redact descriptive content; reject secrets in operational identities and paths."""
-    text_fields = {
-        "title", "name", "brief", "description", "source_quote", "acceptance",
-        "reason", "actor", "exclusion_reason", "unchanged_followup_reason",
-        "spec_source", "notes", "note", "comment", "summary", "explanation", "error",
-    }
-    if isinstance(value, dict):
-        if any(redact(str(k), secrets) != str(k) for k in value):
-            fail("등록된 비밀 값이 데이터 필드 이름에 포함되어 있습니다.")
-        return {k: _safe(v, secrets, k) for k, v in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_safe(v, secrets, field) for v in value]
-    if isinstance(value, str):
-        if field in {"proposal_json", "definition_json", "content_json", "payload_json"}:
-            return canonical(_safe(json.loads(value), secrets))
-        safe = redact(value, secrets)
-        if safe != value and field not in text_fields:
-            fail("등록된 비밀 값이 식별자·경로·실행 설정에 포함되어 있습니다. 해당 값을 제거해주세요.")
-        return safe
     return value
 
 
@@ -108,10 +83,63 @@ def _change(conn, params):
     return dict(row)
 
 
-def _read_new_bundle(workspace_root, studio_id):
+def _read_new_bundle(workspace_root, studio_id, conn=None, imported=None, secrets=()):
+    """The current confirmed Studio bundle; with ``imported``, also the wording proof
+    (T-22 2/2) read in the same Studio snapshot."""
     with contextlib.closing(sh._open(sh._studio_db_path(workspace_root))) as studio:
         studio.execute("BEGIN")
-        return sh._read_bundle(studio, studio_id)
+        bundle = sh._read_bundle(studio, studio_id)
+        if imported is not None:
+            bundle["wording"] = wc.proof(conn, studio, imported, bundle, secrets)
+        return bundle
+
+
+def _origin(conn, import_id, requirement_id, cache):
+    from agent_dev.adapters.traceability import _requirement_origin
+
+    return _requirement_origin(conn, import_id, requirement_id, cache)
+
+
+def _kind(params):
+    """``None`` (a normal change) or ``"wording"``; the wording record is never taken from input."""
+    kind = params.get("kind")
+    if kind not in (None, wc.KIND):
+        fail("kind: 지원하지 않는 변경 종류입니다.")
+    if "wording" in params:
+        fail("wording: 문구 수정 내용은 서버가 Studio에서 다시 읽습니다.")
+    return kind
+
+
+def _wording_scope(conn, imported, bundle):
+    """Requirements a wording change must re-prove, with why, and the old tasks linked to each.
+
+    Directly affected requirements first; a linked task that is not completed will be blocked by
+    the change guard, so every requirement it carries joins (repeated until nothing is added),
+    otherwise those requirements would be left without any task that can prove them.
+    """
+    current = {r["id"] for r in bundle["requirements"]}
+    scope = {rid: reason for rid, reason in bundle["wording"]["affected"].items() if rid in current}
+    linked, cache, queue = {}, {}, list(scope)
+    while queue:
+        rid = queue.pop(0)
+        origin = _origin(conn, imported["id"], rid, cache)
+        tasks = [
+            dict(row)
+            for row in conn.execute(
+                "SELECT t.id,t.state,t.definition_json FROM tasks t WHERE t.id IN (SELECT DISTINCT task_id FROM requirement_links "
+                "WHERE import_id=? AND requirement_id=? AND task_id IS NOT NULL) ORDER BY t.id",
+                (origin, rid),
+            )
+        ]
+        linked[rid] = tasks
+        for task in tasks:
+            if task["state"] == "completed":
+                continue
+            for other in json.loads(task["definition_json"]).get("requirement_ids", []):
+                if other in current and other not in scope:
+                    scope[other] = "unfinished:" + task["id"]
+                    queue.append(other)
+    return scope, linked
 
 
 def _evidence(conn, db, import_id, req_id, task_id):
@@ -154,12 +182,10 @@ def _impacts(conn, db, imported, delta, decisions):
     impacts = []
     consumed = set()
     origin_cache = {}
-    from agent_dev.adapters.traceability import _requirement_origin
-
     for req_id, disposition in delta.items():
         if disposition not in {"changed", "removed"}:
             continue
-        origin_id = _requirement_origin(conn, imported["id"], req_id, origin_cache)
+        origin_id = _origin(conn, imported["id"], req_id, origin_cache)
         origin = _load_import(conn, origin_id, imported["project_id"])
         linked = [
             r[0]
@@ -256,6 +282,7 @@ def _impacts(conn, db, imported, delta, decisions):
 def _prepare_preview(conn, db, bundle, params) -> dict:
     secret_values = _secret_values(db)
     params = _safe(params, secret_values)
+    kind = _kind(params)
     project_id = params.get("project_id")
     imported = _load_import(conn, params.get("source_import_id"), project_id)
     if (
@@ -281,6 +308,18 @@ def _prepare_preview(conn, db, bundle, params) -> dict:
         r["id"]: digest(sh.normalized_requirement(r, secret_values)) for r in bundle["requirements"]
     }
     delta = requirement_delta(before, after)
+    record = None
+    if kind == wc.KIND:
+        record = bundle.get("wording")
+        if not record or record["source_import_id"] != imported["id"]:
+            fail(wc.NOT_WORDING, ErrorCode.POLICY_VIOLATION)
+        if any(d in {"added", "removed"} for d in delta.values()):
+            fail(wc.NOT_WORDING, ErrorCode.POLICY_VIOLATION)
+        scope, _linked = _wording_scope(conn, imported, bundle)
+        # Same text, yet re-proved: the follow-up edits what the old evidence covered.
+        for rid in scope:
+            delta[rid] = "changed"
+        record = dict(record, scope=scope)
     decisions = params.get("impact_decisions", [])
     impacts = _impacts(conn, db, imported, delta, decisions)
     handoff = dict(
@@ -290,7 +329,10 @@ def _prepare_preview(conn, db, bundle, params) -> dict:
     )
     needed = {r for r, d in delta.items() if d in {"added", "changed"}}
     if "tasks" not in handoff:
-        default = _prepare_handoff(conn, bundle, handoff, secret_values, enforce_existing_intent=False)
+        default = _prepare_handoff(
+            conn, bundle, handoff, secret_values, enforce_existing_intent=False,
+            cache_root=sh.cache_root_for(db),
+        )
         tasks = [
             t for t in default["selection"]["tasks"] if needed.intersection(t["requirement_ids"])
         ]
@@ -299,9 +341,17 @@ def _prepare_preview(conn, db, bundle, params) -> dict:
             tasks = default["selection"]["tasks"]
         handoff["tasks"] = tasks
     prepared = _prepare_handoff(
-        conn, bundle, handoff, secret_values, required_requirement_ids=needed, enforce_existing_intent=False
+        conn, bundle, handoff, secret_values, required_requirement_ids=needed, enforce_existing_intent=False,
+        cache_root=sh.cache_root_for(db),
     )
     tasks = prepared["selection"]["tasks"]
+    if record is not None:
+        # A wording change re-proves exactly its scope: every linked old task is affected and
+        # the follow-ups carry only scope requirements (the design note says only texts changed).
+        if any(i["task_id"] and i["disposition"] != "changed" for i in impacts):
+            fail("impact_decisions: 문구 수정에서는 연결된 이전 작업을 제외할 수 없습니다.", ErrorCode.POLICY_VIOLATION)
+        if any(set(t["requirement_ids"]) - set(record["scope"]) for t in tasks):
+            fail("tasks: 문구 수정의 후속 작업에는 다시 증명할 요구사항만 넣을 수 있습니다.", ErrorCode.POLICY_VIOLATION)
     extra = {r for t in tasks for r in t["requirement_ids"] if delta[r] == "unchanged"}
     justification = params.get("unchanged_followup_reason", "").strip()
     if extra and not justification and any(d != "unchanged" for d in delta.values()):
@@ -339,6 +389,7 @@ def _prepare_preview(conn, db, bundle, params) -> dict:
     if used != set(range(len(followups))):
         fail("followup_mapping: 영향 대상에 없는 매핑입니다.")
     intent = {
+        **({"kind": kind} if kind else {}),
         "project_id": project_id,
         "source_import_id": imported["id"],
         "new_studio_id": imported["source_studio_id"],
@@ -364,6 +415,8 @@ def _prepare_preview(conn, db, bundle, params) -> dict:
         "after_digests": after,
         "delta": delta,
         "impacts": impacts,
+        # Only for wording changes, so a normal proposal keeps today's digest.
+        **({"wording": record} if record is not None else {}),
     }
     proof = _safe(proof, secret_values)
     return dict(
@@ -384,9 +437,149 @@ def preview(canonical_db, workspace_root, params):
         conn.execute("BEGIN")
         imported = _load_import(conn, params.get("source_import_id"), params.get("project_id"))
         bundle = _read_new_bundle(
-            workspace_root, params.get("new_studio_id", imported["source_studio_id"])
+            workspace_root,
+            params.get("new_studio_id", imported["source_studio_id"]),
+            conn,
+            imported if _kind(params) == wc.KIND else None,
+            _secret_values(canonical_db),
         )
         return _prepare_preview(conn, canonical_db, bundle, params)
+
+
+
+def wording_draft(canonical_db, workspace_root, params):
+    """A ready-to-preview requirement change for a wording-only Studio edit (T-22 2/2, D-23).
+
+    Read-only. Every old task linked to an affected requirement is an impact (it proved criteria
+    the follow-up must prove again); one follow-up task per module carries the new wording. The
+    result is the input of ``preview`` with ``kind: "wording"``; the server re-derives the wording
+    record there, so nothing here is trusted later.
+    """
+    secret_values = _secret_values(canonical_db)
+    _safe(params, secret_values)
+    project_id = params.get("project_id")
+    with contextlib.closing(canonical_db.connect()) as conn:
+        conn.execute("BEGIN")
+        _project(conn, project_id)
+        if params.get("source_import_id"):
+            imported = _load_import(conn, params["source_import_id"], project_id)
+        else:
+            row = conn.execute(
+                "SELECT id FROM handoff_imports WHERE project_id=? AND (?='' OR source_studio_id=?) "
+                "ORDER BY created_at DESC,rowid DESC LIMIT 1",
+                (project_id, params.get("studio_id", ""), params.get("studio_id", "")),
+            ).fetchone()
+            if row is None:
+                fail("source_import_id: 이 프로젝트에 Studio 인계가 없습니다.")
+            imported = _load_import(conn, row[0], project_id)
+        latest = conn.execute(
+            "SELECT id FROM handoff_imports WHERE project_id=? AND source_studio_id=? ORDER BY created_at DESC,rowid DESC LIMIT 1",
+            (project_id, imported["source_studio_id"]),
+        ).fetchone()[0]
+        if latest != imported["id"]:
+            fail("source_import_id: 이 Studio 프로젝트의 가장 최근 인계에서 시작해주세요.", ErrorCode.STALE_VERSION)
+        plan = conn.execute("SELECT state FROM task_plans WHERE id=?", (imported["plan_id"],)).fetchone()
+        if plan is None or plan["state"] != "approved":
+            fail(
+                "이전 인계의 계획을 먼저 승인해주세요. 승인 전에는 이어서 고칠 작업이 정해지지 않았습니다.",
+                ErrorCode.APPROVAL_REQUIRED,
+            )
+        bundle = _read_new_bundle(workspace_root, imported["source_studio_id"], conn, imported, secret_values)
+        scope, linked = _wording_scope(conn, imported, bundle)
+        profile = conn.execute(
+            "SELECT version,content_json FROM project_profile_versions WHERE project_id=? ORDER BY version DESC LIMIT 1",
+            (project_id,),
+        ).fetchone()
+        if profile is None:
+            fail("profile_version: 등록된 프로파일이 필요합니다.")
+        config = json.loads(profile["content_json"])
+        repositories = config.get("repositories", {})
+        gates = [g for g in config.get("verification", {}).get("commands", [])]
+        fallback = {}
+        for _title, ids, module in sh.default_tasks(bundle, repositories):
+            for rid in ids:
+                fallback.setdefault(rid, module)
+        decisions, modules = [], {}
+        for rid in scope:
+            tasks = linked.get(rid, [])
+            if not tasks:
+                decisions.append(
+                    {
+                        "requirement_id": rid,
+                        "task_id": None,
+                        "disposition": "excluded",
+                        "exclusion_reason": "연결된 이전 작업 없음 — 후속 작업에서 구현",
+                    }
+                )
+                group = modules.setdefault(fallback.get(rid) or next(iter(repositories)), {"requirements": set(), "tasks": []})
+                group["requirements"].add(rid)
+                continue
+            for task in tasks:
+                definition = json.loads(task["definition_json"])
+                module = definition.get("module_id")
+                if module not in repositories:
+                    module = fallback.get(rid) or next(iter(repositories))
+                decisions.append({"requirement_id": rid, "task_id": task["id"], "disposition": "changed", "_module": module})
+                group = modules.setdefault(module, {"requirements": set(), "tasks": []})
+                group["requirements"].add(rid)
+                group["tasks"].append(dict(task, definition=definition))
+        pairs = bundle["wording"]["pairs"]
+        label = wc.summary(pairs)
+        base = re.sub(r"[^A-Za-z0-9_-]", "-", str(project_id))[:40] + "-S" + str(bundle["spec"]["revision"])
+        followups, used = [], set()
+        for index, (module, group) in enumerate(sorted(modules.items()), start=1):
+            candidate = sh.suggest_id(conn, "tasks", f"T-{base}-W{index:02d}")
+            while candidate in used:
+                candidate += "x"
+            used.add(candidate)
+            unfinished = any(t["state"] != "completed" for t in group["tasks"])
+            screens_only = group["tasks"] and all(
+                "frontend" not in t["definition"].get("workstreams", []) for t in group["tasks"]
+            ) and all(scope[r] == "screen" for r in group["requirements"])
+            title = (
+                f"[{module}] 새 명세로 이어서 구현(문구 수정 포함)"
+                if unfinished
+                else f"[{module}] 문구 수정 뒤 재검증"
+                if screens_only
+                else f"[{module}] 문구 수정 반영: {label}"
+            )
+            followups.append(
+                {
+                    "id": candidate,
+                    "title": title[:200],
+                    "module_id": module,
+                    "requirement_ids": sorted(group["requirements"]),
+                    "verification_gates": [g["name"] for g in gates if g.get("repository") == module],
+                }
+            )
+        by_module = {f["module_id"]: f["id"] for f in followups}
+        mapping = [
+            {"requirement_id": d["requirement_id"], "task_id": d["task_id"], "followup_task_id": by_module[d.pop("_module")]}
+            for d in decisions
+            if d["task_id"]
+        ]
+        titles = {r["id"]: r["title"] for r in bundle["requirements"]}
+        return _safe(
+            {
+                "kind": wc.KIND,
+                "project_id": project_id,
+                "source_import_id": imported["id"],
+                "new_studio_id": imported["source_studio_id"],
+                "reason": ("문구 수정: " + label)[:500],
+                "handoff": {"profile_version": profile["version"], "tasks": followups},
+                "impact_decisions": decisions,
+                "followup_mapping": mapping,
+                "summary": {
+                    "pairs": pairs,
+                    "fields": bundle["wording"]["fields"],
+                    "field_count": bundle["wording"]["field_count"],
+                    "affected": [
+                        {"id": rid, "title": titles.get(rid, ""), "reason": reason} for rid, reason in scope.items()
+                    ],
+                },
+            },
+            secret_values,
+        )
 
 
 def _retry(conn, key, payload_digest):
@@ -414,7 +607,11 @@ def propose(canonical_db, workspace_root, params):
             return cached
         imported = _load_import(conn, params.get("source_import_id"), params.get("project_id"))
         bundle = _read_new_bundle(
-            workspace_root, params.get("new_studio_id", imported["source_studio_id"])
+            workspace_root,
+            params.get("new_studio_id", imported["source_studio_id"]),
+            conn,
+            imported if _kind(params) == wc.KIND else None,
+            _secret_values(canonical_db),
         )
         current = _prepare_preview(conn, canonical_db, bundle, params)
         if current["preview_digest"] != params.get("preview_digest"):
@@ -527,6 +724,14 @@ def apply(canonical_db, workspace_root, params):
             studio = sh._open(sh._studio_db_path(workspace_root), writable=True)
             studio.execute("BEGIN IMMEDIATE")
             bundle = sh._read_bundle(studio, change["source_studio_id"])
+            if proposal["intent"].get("kind") == wc.KIND:
+                bundle["wording"] = wc.proof(
+                    conn,
+                    studio,
+                    _load_import(conn, change["source_import_id"], change["project_id"]),
+                    bundle,
+                    _secret_values(canonical_db),
+                )
             current = _prepare_preview(conn, canonical_db, bundle, proposal["intent"])
             if current["preview_digest"] != proposal["preview_digest"]:
                 fail(
@@ -548,7 +753,12 @@ def apply(canonical_db, workspace_root, params):
                     ErrorCode.STALE_VERSION,
                 )
             written = sh._write_handoff(
-                conn, canonical_db, bundle, current["handoff"], "changes:apply:" + change["id"]
+                conn,
+                canonical_db,
+                bundle,
+                current["handoff"],
+                "changes:apply:" + change["id"],
+                wording=current.get("wording"),
             )
             conn.execute(
                 "UPDATE requirement_changes SET state='applied',version=version+1,target_import_id=?,applied_at=? WHERE id=?",
@@ -632,46 +842,6 @@ def reject(canonical_db, params):
         return {"change_id": change["id"], "state": "rejected", "version": change["version"] + 1}
 
 
-def guard_in_transaction(conn, task_id, *, enforce=False):
-    rows = [
-        dict(r)
-        for r in conn.execute(
-            "SELECT i.*,c.target_import_id,h.design_id,h.plan_id FROM requirement_change_impacts i JOIN requirement_changes c ON c.id=i.change_id LEFT JOIN handoff_imports h ON h.id=c.target_import_id WHERE i.task_id=? AND c.state='applied' AND i.disposition IN ('changed','removed','unknown')",
-            (task_id,),
-        )
-    ]
-    actions = [
-        {
-            "href": "/changes?" + urlencode({"change_id": r["change_id"]}),
-            "label": "새 설계·계획 및 후속 작업 확인",
-            "followup_task_id": r["followup_task_id"],
-            "design_id": r["design_id"],
-            "plan_id": r["plan_id"],
-        }
-        for r in rows
-    ]
-    result = {
-        "blocked": bool(rows),
-        "task_id": task_id,
-        "change_impacts": rows,
-        "next_actions": actions,
-    }
-    if rows and enforce:
-        fail(
-            "적용된 요구사항 변경의 이전 작업입니다. 새 설계·계획을 승인하고 후속 작업에서 검증해주세요. "
-            + canonical(actions),
-            ErrorCode.APPROVAL_REQUIRED,
-        )
-    return result
-
-
-def execution_guard(canonical_db, task_id, *, enforce=False):
-    _safe({"task_id": task_id}, _secret_values(canonical_db))
-    with contextlib.closing(canonical_db.connect()) as conn:
-        conn.execute("BEGIN")
-        return guard_in_transaction(conn, task_id, enforce=enforce)
-
-
 def _pagination(params):
     try:
         limit, offset = int(params.get("limit", 100)), int(params.get("offset", 0))
@@ -705,7 +875,7 @@ def query(canonical_db, params):
         }, _secret_values(canonical_db))
 
 
-def detail(canonical_db, change_id, project_id=None):
+def detail(canonical_db, change_id, project_id=None, workspace_root=None):
     _safe({"change_id": change_id, "project_id": project_id}, _secret_values(canonical_db))
     with contextlib.closing(canonical_db.connect()) as conn:
         conn.execute("BEGIN")
@@ -764,11 +934,17 @@ def detail(canonical_db, change_id, project_id=None):
                     impact["completion"] = "revalidated"
                 elif impact["disposition"] == "removed" and task and task["state"] == "completed":
                     impact["completion"] = "removal_followup_completed"
+        completion = None
+        if proposal["intent"].get("kind") == wc.KIND and change["target_import_id"]:
+            completion = _wording_completion(
+                conn, canonical_db, change, (proposal.get("wording") or {}).get("scope", {}), workspace_root
+            )
         return _safe({
             "change": change,
             "impacts": impacts,
             "delta": proposal["delta"],
             "selection": proposal["intent"],
+            **({"wording": proposal.get("wording"), "completion": completion} if proposal["intent"].get("kind") == wc.KIND else {}),
         }, _secret_values(canonical_db))
 
 
@@ -841,7 +1017,8 @@ def bootstrap(canonical_db, params, workspace_root=None):
                         workspace_root or sh.studio_root_for(canonical_db), sid
                     )
                     prepared = _prepare_handoff(
-                        conn, bundle, {"project_id": project}, secret_values, enforce_existing_intent=False
+                        conn, bundle, {"project_id": project}, secret_values, enforce_existing_intent=False,
+                        cache_root=sh.cache_root_for(canonical_db),
                     )
 
                     requirements = [
@@ -878,3 +1055,91 @@ def bootstrap(canonical_db, params, workspace_root=None):
             tasks_next_offset=offset + limit if len(tasks) > limit else None,
             project_id=project,
         ), secret_values)
+
+
+DRIFT_SATISFIED = {"clear": "통과", "off": "해당 없음(검사 꺼짐)", "not_applicable": "해당 없음"}
+
+
+def _wording_completion(conn, db, change, scope, workspace_root):
+    """When a wording change is fully carried (D-23 ④), judged on the new import itself.
+
+    Every scope requirement needs all its criteria verified by test evidence of the new import;
+    drift is read for every task of the new plan; deliverables are those the earlier wording
+    imports had (the same walk the carry uses), each confirmed on the new import.
+    """
+    from agent_dev.adapters import deliverable_drafts, drift_check, traceability
+    from agent_dev.domain import deliverables
+    from agent_dev.domain.studio import StudioError
+
+    target = conn.execute("SELECT * FROM handoff_imports WHERE id=?", (change["target_import_id"],)).fetchone()
+    design = conn.execute(
+        "SELECT state FROM design_documents WHERE id=? ORDER BY version DESC LIMIT 1", (target["design_id"],)
+    ).fetchone()
+    plan = conn.execute("SELECT state FROM task_plans WHERE id=?", (target["plan_id"],)).fetchone()
+    items = [
+        {"key": "design", "label": "새 설계 승인", "done": bool(design and design["state"] == "approved"), "detail": ""},
+        {"key": "plan", "label": "새 계획 승인", "done": bool(plan and plan["state"] == "approved"), "detail": ""},
+    ]
+    missing = []
+    cache = {}
+    for rid in sorted(scope):
+        row = conn.execute(
+            "SELECT content_json FROM imported_requirements WHERE import_id=? AND requirement_id=?", (target["id"], rid)
+        ).fetchone()
+        required = set(json.loads(row[0]).get("criteria_ids", [])) if row else set()
+        verified = set()
+        for link in conn.execute(
+            "SELECT * FROM requirement_links WHERE import_id=? AND requirement_id=? AND kind='test'", (target["id"], rid)
+        ).fetchall():
+            evaluated = traceability._evaluate(conn, db, link, cache)
+            if evaluated["state"] == "verified":
+                verified.update(evaluated["criteria_ids"])
+        if not required or not required <= verified:
+            missing.append(rid)
+    items.append(
+        {
+            "key": "revalidated",
+            "label": "새 인계에서 수용 기준 다시 증명",
+            "done": not missing,
+            "detail": ", ".join(missing),
+        }
+    )
+    tasks = [r[0] for r in conn.execute("SELECT id FROM tasks WHERE plan_id=? ORDER BY id", (target["plan_id"],))]
+    drift_states = {}
+    for task_id in tasks:
+        try:
+            drift_states[task_id] = drift_check.status(db, task_id)["gate"]["state"]
+        except (DomainError, OSError, ValueError, KeyError):
+            drift_states[task_id] = "unknown"
+    pending = {t: s for t, s in drift_states.items() if s not in DRIFT_SATISFIED}
+    items.append(
+        {
+            "key": "drift",
+            "label": "후속 작업 드리프트 검사",
+            "done": bool(tasks) and not pending,
+            "detail": ", ".join(f"{t}: {DRIFT_SATISFIED.get(s, s)}" for t, s in drift_states.items())
+            or "후속 작업이 아직 없습니다(계획 승인 뒤 생깁니다).",
+        }
+    )
+    expected, confirmed, note = set(), set(), ""
+    try:
+        if workspace_root is None:
+            raise StudioError("작업 공간을 알 수 없습니다.")
+        record = wc.change_for_target(workspace_root, target["id"]) or {"earlier": []}
+        for earlier in record["earlier"]:
+            _spec, drafts, _at = deliverable_drafts.package_sources(workspace_root, earlier, deliverables.NAMES)
+            expected.update(drafts)
+        _spec, drafts, _at = deliverable_drafts.package_sources(workspace_root, dict(target), deliverables.NAMES)
+        confirmed = {name for name, row in drafts.items() if row["state"] == "confirmed"}
+    except StudioError as error:
+        note = str(error)
+    left = sorted(expected - confirmed)
+    items.append(
+        {
+            "key": "deliverables",
+            "label": "납품 문서 다시 확정",
+            "done": not note and not left,
+            "detail": note or (", ".join(left) if left else ("해당 없음" if not expected else "모두 확정")),
+        }
+    )
+    return {"items": items, "done": all(i["done"] for i in items), "followups": tasks}

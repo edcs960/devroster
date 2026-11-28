@@ -153,6 +153,8 @@ def test_invalid_self_identity_rejected(workspace, tmp_path, fault):
 def test_canonical_pending_commands_rejected(workspace, tmp_path, state):
     with sqlite3.connect(workspace / ".agent-dev/state.db") as sql:
         sql.execute("INSERT INTO commands VALUES('other','digest',?,NULL,?)", (state, time.time()))
+        if state == "running":  # a running command is live while its lease is (T-54: a dead row is not)
+            sql.execute("INSERT INTO leases VALUES('command:other','h',1,?,?)", (time.time() + 300, time.time()))
     with pytest.raises(DomainError):
         backup.create_bundle(workspace, tmp_path / "bundle.zip")
 
@@ -331,7 +333,8 @@ def test_web_backup_and_restore_check(workspace):
 
 
 @pytest.mark.parametrize("kind", ["canonical", "studio"])
-def test_busy_writer_timeout_is_clear_and_leaves_no_archive(workspace, tmp_path, kind):
+def test_busy_writer_timeout_is_clear_and_leaves_no_archive(workspace, tmp_path, kind, monkeypatch):
+    monkeypatch.setattr(backup, "BUSY_TIMEOUT_SECONDS", 0.05)  # same refusal, without waiting 10 seconds
     store = studio(workspace)
     path = workspace / ".agent-dev/state.db" if kind == "canonical" else store.path
     import contextlib

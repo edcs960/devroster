@@ -116,3 +116,56 @@ def test_cli_search_key_is_kept_as_a_plain_file(root):
     project, _ = root
     first = source_search.cli_key(project)
     assert len(first) == 32 and source_search.cli_key(project, create=False) == first
+
+
+# --- T-100: the setup screen stores absolute module paths ---------------------------------------
+
+
+@pytest.fixture
+def saved(tmp_path, monkeypatch):
+    """A project saved through the setup screen (its module path is absolute), read as Windows does."""
+    from test_project_setup import config
+
+    from agent_dev.adapters.project_setup import ProjectSetup
+
+    monkeypatch.setattr(source_explorer, "descriptor_reads", lambda: False)
+    monkeypatch.setattr(source_explorer, "PATH_READS", True)
+    project = tmp_path / "project"
+    (project / "src").mkdir(parents=True)
+    (project / "src" / "app.py").write_text("print('hello')\n", encoding="utf-8")
+    ProjectSetup(project).save(config(project))
+    explorer = SourceExplorer(project)
+    module = explorer.modules()["modules"][0]["id"]
+    current = explorer._current()
+    assert os.path.isabs(current[2]["repositories"][module]["path"])  # what the screen stores
+    return project, explorer, module
+
+
+def with_module_path(explorer, module, path, monkeypatch, allowed=("app.py",)):
+    held = explorer._current()
+    row = dict(held[2]["repositories"][module], path=str(path), allowed_paths=list(allowed))
+    profile = dict(held[2], repositories={module: row})
+    monkeypatch.setattr(explorer, "_current", lambda: (held[0], held[1], profile))
+
+
+def test_a_project_saved_by_the_setup_screen_is_read(saved):
+    _, explorer, module = saved
+    assert "src" in [row["name"] for row in explorer.tree(module, "")["entries"]]
+    assert explorer.read(module, "src/app.py")["lines"] == ["print('hello')"]
+
+
+def test_an_absolute_module_beside_the_project_is_refused(saved, monkeypatch):
+    """<project>-x starts with the project's name but is not inside it."""
+    project, explorer, module = saved
+    beside = project.parent / (project.name + "-x")
+    beside.mkdir()
+    with_module_path(explorer, module, beside, monkeypatch)
+    with pytest.raises(DomainError, match="Windows에서는 프로젝트 폴더 안의 모듈만"):
+        explorer.tree(module, "")
+
+
+def test_an_absolute_module_below_the_project_reads_from_there(saved, monkeypatch):
+    project, explorer, module = saved
+    with_module_path(explorer, module, project / "src", monkeypatch)
+    assert [row["name"] for row in explorer.tree(module, "")["entries"]] == ["app.py"]
+    assert explorer.read(module, "app.py")["lines"] == ["print('hello')"]

@@ -10,6 +10,7 @@
   const KIND = {help: '도움말', request: '요청', status: '상태', run: '실행', approve: '승인', unknown: '알 수 없음', invalid: '형식 오류', notify: '상태 알림'};
   const SOCKET = {off: '멈춤', connecting: '연결 중', connected: '연결됨 · 메시지를 바로 받습니다', retrying: '다시 연결하는 중 · 그동안 조회 주기대로 확인'};
   let token = '';
+  let saved = null;  // settings as last read from the server (to see what a save turns on)
   const ids = value => value.split(',').map(v => v.trim()).filter(Boolean);
   const when = seconds => seconds ? new Date(seconds * 1000).toLocaleString() : '없음';
 
@@ -21,10 +22,14 @@
     if (data.token) token = data.token;
     return data;
   }
+  // Success is a toast (T-24 K27); a failure stays in the banner.
+  function done(message) { say(''); if (globalThis.DevRosterUI) globalThis.DevRosterUI.toast(message); else say(message); }
   function say(message, error) { $('messengers-result').textContent = error ? '' : message; $('messengers-error').hidden = !error; if (error) $('messengers-error').textContent = message; }
 
   function render(data) {
     const s = data.settings;
+    saved = s;
+    if (data.project) { $('messenger-project').dataset.name = data.project.name; $('messenger-project').textContent = '봇 토큰은 이 컴퓨터의 모든 프로젝트가 함께 씁니다. 채널·허용 대상·명령·리스너는 “' + data.project.name + '” 프로젝트(' + data.project.root + ')에 저장됩니다.'; }
     const from = key => { const source = (data.token_sources || {})[key]; return source ? ` 환경변수 ${source.env}에서 읽습니다${source.present ? '.' : ' · 지금 설정되지 않음. ' + source.hint}` : ''; };
     $('token-state').textContent = (data.token_saved ? '봇 토큰이 저장되어 있습니다.' : '봇 토큰이 아직 없습니다.') + from('SLACK_BOT_TOKEN');
     $('app-token-state').textContent = (data.app_token_saved ? '앱 수준 토큰이 저장되어 있습니다(Socket Mode).' : '앱 수준 토큰이 없습니다. Socket Mode를 쓸 때만 필요합니다.') + from('SLACK_APP_TOKEN');
@@ -32,6 +37,7 @@
     $('prefix').value = s.prefix; $('poll-seconds').value = s.poll_seconds; $('enabled').checked = s.enabled; $('notify').checked = s.notify; $('socket-mode').checked = s.socket_mode;
     for (const box of document.querySelectorAll('[data-command]')) box.checked = !!s.commands[box.dataset.command];
     for (const box of document.querySelectorAll('[data-bot-command]')) box.checked = !!s.bot_commands[box.dataset.botCommand];
+    $('messengers-trust').hidden = !data.trust_required;
     const facts = $('listener-state'); facts.replaceChildren();
     const fact = (label, value) => facts.append(node('dt', label), node('dd', value));
     fact('이 앱의 리스너', data.running ? '동작 중' : '멈춤');
@@ -46,13 +52,20 @@
 
   async function act(button, action, message) {
     button.disabled = true;
-    try { const data = await action(); render(data); say(message(data)); } catch (error) { say(errText(error), true); } finally { button.disabled = false; }
+    try { const data = await action(); render(data); done(message(data)); } catch (error) { say(errText(error), true); } finally { button.disabled = false; }
   }
   $('token-save').addEventListener('click', () => act($('token-save'), async () => { const data = await call('token', {value: $('token-value').value}); $('token-value').value = ''; return data; }, () => '봇 토큰을 저장했습니다.'));
   $('token-delete').addEventListener('click', async () => { if (await ask('슬랙 봇 토큰을 삭제할까요?', '삭제하면 리스너가 슬랙 메시지를 읽거나 답할 수 없습니다. 다시 쓰려면 토큰을 새로 저장해야 합니다.', '토큰 삭제')) act($('token-delete'), () => call('token', {delete: true}), () => '봇 토큰을 삭제했습니다.'); });
   $('app-token-save').addEventListener('click', () => act($('app-token-save'), async () => { const data = await call('app-token', {value: $('app-token-value').value}); $('app-token-value').value = ''; return data; }, () => '앱 수준 토큰을 저장했습니다. 리스너를 다시 시작하면 Socket Mode로 연결합니다.'));
   $('app-token-delete').addEventListener('click', async () => { if (await ask('슬랙 앱 수준 토큰을 삭제할까요?', '삭제하면 Socket Mode 연결을 쓸 수 없고, 리스너는 조회 주기대로 확인합니다.', '앱 토큰 삭제')) act($('app-token-delete'), () => call('app-token', {delete: true}), () => '앱 수준 토큰을 삭제했습니다.'); });
-  $('settings-form').addEventListener('submit', event => { event.preventDefault(); act($('settings-save'), () => call('save', {settings: {
+  // Turning on the approve command lets channel messages pass design, plan and Workflow gates;
+  // an approval made from Slack cannot be taken back here, so it needs a button press (D-09).
+  async function approveConfirmed() {
+    const turningOn = document.querySelector('[data-command="approve"]').checked && !(saved && saved.commands && saved.commands.approve);
+    if (!turningOn) return true;
+    return ask('슬랙 승인 명령을 켤까요?', '허용한 사용자가 이 프로젝트(' + ($('messenger-project').dataset.name || '지금 연 프로젝트') + ')의 설계·계획·Workflow 단계를 채널 메시지로 승인할 수 있게 됩니다. 승인자는 slack:사용자 ID로 기록되고, 실행된 승인은 이 화면에서 되돌릴 수 없습니다.', '승인 명령 켜기', {danger: true});
+  }
+  $('settings-form').addEventListener('submit', async event => { event.preventDefault(); if (!(await approveConfirmed())) return; act($('settings-save'), () => call('save', {settings: {
     enabled: $('enabled').checked, notify: $('notify').checked, socket_mode: $('socket-mode').checked, channel_id: $('channel-id').value.trim(), allowed_user_ids: ids($('allowed-users').value), allowed_bot_ids: ids($('allowed-bots').value),
     prefix: $('prefix').value.trim(), poll_seconds: Number($('poll-seconds').value),
     commands: Object.fromEntries([...document.querySelectorAll('[data-command]')].map(box => [box.dataset.command, box.checked])),

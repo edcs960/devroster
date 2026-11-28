@@ -49,3 +49,15 @@ body.app-shell.page-changes .changes-propose-panel{margin-top:20px}
 body.app-shell.page-changes .change-card{border:0;border-bottom:1px solid var(--ui-border);box-shadow:none}.app-shell.page-changes .change-card[aria-current=true]{background:var(--ui-accent-soft);box-shadow:inset 3px 0 var(--ui-accent)}
 body.app-shell.page-changes .change-original-columns{display:grid;grid-template-columns:1fr 1fr;gap:12px}.app-shell.page-changes .change-original-columns>section{background:var(--ui-surface-subtle);border:1px solid var(--ui-border);border-radius:6px;padding:12px;min-width:0}.app-shell.page-changes .change-original-columns h4{margin:0 0 16px}.app-shell.page-changes .change-original-columns strong{display:block;font-size:12px}.app-shell.page-changes .change-original-columns p{font:11px var(--ui-mono);margin:6px 0 16px;overflow-wrap:anywhere}
 @media(max-width:600px){body.app-shell.page-changes .change-original-columns{grid-template-columns:1fr}}
+
+/* T-22 2/2: wording change summary and completion checklist. */
+.page-changes .wording-load{display:flex;flex-wrap:wrap;gap:var(--ui-space-2) var(--ui-space-4);align-items:center;margin-top:var(--ui-space-3)}
+.page-changes .wording-load p{margin:0;flex:1 1 220px;min-width:0}
+.page-changes :is(.wording-summary,.wording-completion){border:1px solid var(--ui-border);border-radius:var(--ui-radius);padding:var(--ui-space-4);margin:var(--ui-space-3) 0;background:var(--ui-surface-subtle);min-width:0;overflow-wrap:anywhere}
+.page-changes :is(.wording-summary,.wording-completion) :is(h3,h4){margin:0 0 var(--ui-space-2)}
+.page-changes :is(.wording-summary,.wording-completion) ul{margin:0 0 var(--ui-space-3);padding-left:var(--ui-space-5)}
+.page-changes .wording-completion ul{list-style:none;padding:0;display:grid;gap:var(--ui-space-2)}
+.page-changes .wording-completion li{display:flex;flex-wrap:wrap;gap:var(--ui-space-2);align-items:baseline}
+.page-changes .wording-completion li small{flex-basis:100%}
+.page-changes .delta-row small{flex-basis:100%}
+.page-changes .delta-row{flex-wrap:wrap}

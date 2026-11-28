@@ -1,10 +1,13 @@
 """Composition and configuration resolution live outside the application layer."""
 
 import json
+import logging
 import shutil
+import time
 from contextlib import ExitStack
 from pathlib import Path
 
+from agent_dev.adapters import repository_trust
 from agent_dev.adapters.artifacts import FilesystemArtifacts
 from agent_dev.adapters.cli_runner import CliRunnerAdapter
 from agent_dev.adapters.governance import GovernanceRepository
@@ -71,6 +74,7 @@ def role_override(root, name):
 
 
 PROFILE_KEYS = {
+    "repository_trust",  # D-32: present only when the repository is marked untrusted
     "repositories",
     "phases",
     "role_context",
@@ -91,6 +95,7 @@ PROFILE_KEYS = {
     "test_paths",
     "document_paths",
     "design_references",
+    "approved_designs",
     "roles",
     "preview_services",
     "usage_policy",
@@ -226,7 +231,9 @@ class WorkflowRuntime:
             Database(db_path or self.locations.state_db), secrets=secrets
         )
         self.safety = ExecutionSafety(self.store)
-        self.artifacts = FilesystemArtifacts(self.store, self.locations.output_root)
+        self.artifacts = FilesystemArtifacts(
+            self.store, self.locations.output_root, cache_root=self.locations.cache_root
+        )
         self.governance = GovernanceRepository(self.store, self.project_root)
         self.wiki = WikiKnowledge(self.store, self.project_root)
         from agent_dev.adapters.ai_hooks import HOOKS_FILE, HookObserver
@@ -268,16 +275,42 @@ class WorkflowRuntime:
             if not profiles or profiles[0]["digest"] != scope["profile_digest"]:
                 raise DomainError(ErrorCode.POLICY_VIOLATION, "Frozen handoff profile changed.")
         profile = json.loads(profiles[0]["content_json"])
+        # The design condition reads the saved profile, never a per-task override (T-28).
+        stored_profile = profile
         override = task.definition.get("config_override", {})
         if set(profile) - PROFILE_KEYS or set(override) - PROFILE_KEYS:
             raise DomainError(ErrorCode.INVALID_INPUT, "Unknown profile configuration key.")
+        repository_trust.check_snapshot_inputs(profile, override)
+        if "approved_designs" in override:
+            # Approved designs change only through the approval flow (T-28), never per task.
+            raise DomainError(
+                ErrorCode.POLICY_VIOLATION, "approved_designs cannot be overridden per task."
+            )
         resolved = merge(
             {"schema_version": 1, "tools": [], "allowed_paths": []}, merge(profile, override)
         )
+        # Profiles from the CLI are not checked field by field; a snapshot must not freeze a
+        # test level a report cannot read.
+        from agent_dev.domain.test_evidence import invalid_levels
+
+        wrong = invalid_levels(resolved.get("verification", {}).get("commands", []))
+        if wrong:
+            raise DomainError(
+                ErrorCode.INVALID_INPUT,
+                "검증 명령의 시험 단계는 unit·integration·system·check 중 하나여야 합니다: " + ", ".join(wrong),
+            )
         # A project that chose shared AI tools gets them as of now; retries keep this list.
         from agent_dev.adapters.global_ai import effective_runners
 
-        runners, ai_origin = effective_runners(resolved)
+        # Judged in the environment the run gets (project values included), so a key or Vertex
+        # setting kept only in the project counts at approval as it does at run time.
+        try:
+            from agent_dev.adapters.environment import process_environment
+
+            approval_env = process_environment(self.root, resolved.get("environment_keys", []))
+        except (DomainError, ValueError, OSError):
+            approval_env = None
+        runners, ai_origin = effective_runners(resolved, approval_env)
         if runners is not None:
             resolved["runners"] = runners
             resolved["ai_settings_origin"] = ai_origin
@@ -319,7 +352,11 @@ class WorkflowRuntime:
                     raise DomainError(
                         ErrorCode.POLICY_VIOLATION, "Workflow includes a different handoff module."
                     )
-        from agent_dev.adapters.workflow_definitions import check_custom_roles, trusted_metadata
+        from agent_dev.adapters.workflow_definitions import (
+            check_custom_roles,
+            design_metadata,
+            trusted_metadata,
+        )
         from agent_dev.domain.role_policy import legacy_role, policy
         from agent_dev.domain.workflow_graph import legacy, normalize, preview
 
@@ -343,7 +380,7 @@ class WorkflowRuntime:
             ).digest(graph):
                 raise DomainError(ErrorCode.POLICY_VIOLATION, "Workflow version digest mismatch.")
             check_custom_roles(graph, resolved)
-            metadata = trusted_metadata(task.definition)
+            metadata = design_metadata(graph, trusted_metadata(task.definition), stored_profile)
             missing = preview(graph, metadata)["missing_roles"]
             if missing:
                 raise DomainError(
@@ -411,7 +448,9 @@ class WorkflowRuntime:
                 if phase.get("module"):
                     node["module"] = phase["module"]
         if resolved.get("workflow_legacy", False):
-            resolved["workflow_metadata"] = trusted_metadata(task.definition)
+            resolved["workflow_metadata"] = design_metadata(
+                resolved["workflow_graph"], trusted_metadata(task.definition), stored_profile
+            )
             missing = preview(resolved["workflow_graph"], resolved["workflow_metadata"])[
                 "missing_roles"
             ]
@@ -525,6 +564,7 @@ class WorkflowRuntime:
             name: dict(binding, path=str((self.project_root / binding["path"]).resolve()))
             for name, binding in resolved["repositories"].items()
         }
+        self.require_unprotected(repositories)  # before `git worktree add` in those folders
         resolved["repositories"] = WorktreeManager(
             self.locations.worktree_root, self.safety
         ).prepare(task_id, repositories)
@@ -536,7 +576,16 @@ class WorkflowRuntime:
         resolved["profile_version"] = profiles[0]["version"]
         from agent_dev.adapters.snapshot_tools import bind
 
+        # Set by the server, not a profile key: tasks approved from now on are priced by the
+        # T-16 rules; snapshots without it keep the earlier rules (basis 1).
+        resolved["cost_basis"] = 2
         return bind(self.root, resolved)
+
+    def require_unprotected(self, repositories):
+        """At approval, before every run/verification and for runner candidates (T-30)."""
+        from agent_dev.adapters.project_roots import require_unprotected
+
+        require_unprotected(self.project_root, repositories)
 
     def runners(self, task_id, lease=None):
         """Runner candidates for the task's approved AI tools."""
@@ -546,20 +595,69 @@ class WorkflowRuntime:
 
         task = self.store.task(task_id)
         resolved = self.store.snapshot(task_id)["resolved"]
-        process_env = process_environment(self.root, resolved.get("environment_keys", []))
+        self.require_unprotected(resolved.get("repositories", {}))
+        from agent_dev.adapters.design_delivery import files_supported, task_folder
+        from agent_dev.adapters.design_delivery import root as design_root
+
+        # Approved screen designs (T-28 2/4): a role reads this task's fresh copies only.
+        design_dirs = (
+            [str(task_folder(self.locations.cache_root, task_id))]
+            if resolved.get("approved_design_delivery") and files_supported()
+            else []
+        )
+        delivery_root = str(design_root(self.locations.cache_root)) if design_dirs else ""
+        base_env = process_environment(self.root, resolved.get("environment_keys", []))
+        shared: dict = {}
         if resolved.get("ai_settings_origin"):
-            # API keys saved on the AI tools screen fill only keys the project does not set.
             from agent_dev.adapters.global_ai import shared_keys
 
-            wanted = {
-                item.get("config", {}).get("credential_ref", "")
-                for item in resolved.get("runners", [])
-                if item.get("provider") in API_PROVIDERS
-            }
-            process_env = {
-                **{k: v for k, v in shared_keys().items() if k in wanted},
-                **process_env,
-            }
+            shared = shared_keys()
+
+        def runner_env(item) -> dict:
+            # API keys saved on the AI tools screen go only to the runner that uses them (an API
+            # runner its credential_ref, Gemini CLI GEMINI_API_KEY; never Codex or Claude, which
+            # run shells) and only for keys the project or OS environment does not set (T-76).
+            provider = item.get("provider")
+            if provider in API_PROVIDERS:
+                wanted = {item.get("config", {}).get("credential_ref", "")}
+            elif provider == "gemini_cli":
+                wanted = {"GEMINI_API_KEY"}
+            else:
+                wanted = set()
+            # An empty value in the project or OS environment counts as unset (as the readiness checks do).
+            return {**base_env, **{k: v for k, v in shared.items() if k in wanted and v and not base_env.get(k)}}
+
+        runner_envs = [runner_env(item) for item in resolved.get("runners", [])]
+        # A value this run uses as a credential is always masked, even if it is marked as a
+        # plain setting now (the approved snapshot may still name it, T-27).
+        used = {
+            item.get("config", {}).get("credential_ref", "")
+            for item in resolved.get("runners", [])
+        } - {""}
+        if any(item.get("provider") == "gemini_cli" for item in resolved.get("runners", [])):
+            used.add("GEMINI_API_KEY")
+        pinned = {
+            value for env in [base_env, *runner_envs] for key, value in env.items() if key in used and value
+        }
+        if "GEMINI_API_KEY" in used:
+            # Keys Gemini CLI reads from the app's own Gemini home .env are this run's credentials too.
+            from agent_dev.adapters.gemini_login import app_home_secrets
+
+            pinned |= app_home_secrets()
+        self.store.secrets = tuple(set(self.store.secrets) | pinned)
+        # What the runners send is masked with the boundary list (T-27 2/2): plain settings left
+        # out, this run's credentials always in. Storage and logs keep the full list.
+        from agent_dev.adapters.secrets import boundary
+
+        root, store = self.root, self.store
+        first: tuple = store.secrets if root is None else boundary(root, pinned, store.secrets)
+
+        def outbound() -> tuple:
+            # Read again for every call: a value registered between phases or retries is masked in
+            # the next request; what was masked at the start stays masked.
+            if root is None:
+                return tuple({*first, *store.secrets})
+            return tuple({*first, *boundary(root, pinned, store.secrets)})
         execution_module = resolved.get("execution_module")
         workspace = Path(
             (
@@ -568,8 +666,18 @@ class WorkflowRuntime:
                 else next(iter(resolved["repositories"].values()))
             )["worktree"]
         )
+        # This workspace's credential files (paths only): Claude's settings deny them (T-30).
+        # The database this run actually uses (--db may point elsewhere) and the default one.
+        databases = dict.fromkeys([Path(self.store.db.path), self.locations.state_db])
+        sensitive = {
+            "files": [str(path) for path in (
+                self.locations.environment_file, self.locations.studio_db,
+                *(db.with_name(db.name + suffix) for db in databases for suffix in ("", "-wal", "-shm")),
+            )],
+            "folders": [str(self.locations.oauth_dir)],
+        }
         candidates = []
-        for item in resolved.get("runners", []):
+        for item, process_env in zip(resolved.get("runners", []), runner_envs, strict=True):
             if item.get("enabled") is not True:
                 continue
             provider = item["provider"]
@@ -590,7 +698,18 @@ class WorkflowRuntime:
                 RunnerCandidate(
                     connection,
                     ApiRunnerAdapter(
-                        provider, dict(item.get("config", {}), process_env=process_env)
+                        provider,
+                        dict(
+                            item.get("config", {}),
+                            process_env=process_env,
+                            mask_secrets=outbound,
+                            # Approved design images are attached from the verified cache (4/4).
+                            **(
+                                {"design_cache_root": str(self.locations.cache_root)}
+                                if resolved.get("approved_design_delivery")
+                                else {}
+                            ),
+                        ),
                     )
                     if provider in API_PROVIDERS
                     else CliRunnerAdapter(
@@ -598,6 +717,8 @@ class WorkflowRuntime:
                         dict(
                             item.get("config", {}),
                             process_env=process_env,
+                            log_secrets=self.store.secrets,
+                            mask_secrets=outbound,
                             approved_add_dirs=[
                                 binding["worktree"]
                                 for binding in resolved["repositories"].values()
@@ -609,20 +730,88 @@ class WorkflowRuntime:
                                 .get("items", {})
                                 .values()
                             ],
+                            design_dirs=design_dirs,
+                            design_root=delivery_root,
                             project_checks=project_checks(resolved) if provider == "claude_cli" else [],
+                            sensitive_locations=sensitive,
                         ),
                         workspace,
                         dict(lease, db=str(self.store.db.path)) if lease else None,
                     ),
                 )
             )
-        return CapabilityRunnerRegistry(candidates, self.safety)
+        registry = self.registry(task_id, candidates, resolved.get("usage_policy"))
+        return repository_trust.attach(registry, self.store.db.path, task.project_id, resolved)
+
+    def registry(self, task_id, candidates, policy):
+        """The task's runner registry; recording adapters get its call sink and budget gate.
+
+        Every real provider call is recorded where it ends (T-26, D-16 A). Records are written
+        only when every runner of the task writes them, so an attempt with call records always
+        has all of its calls there (readers then trust them over RunnerUsage).
+        """
+
+        def recording(runner):  # The adapters that write call records declare the sink slot.
+            return "usage_sink" in vars(type(runner))
+
+        records = bool(candidates) and all(recording(c.runner) for c in candidates)
+        registry = CapabilityRunnerRegistry(candidates, self.safety)
+        sink, gate = self._call_sink(task_id, policy, registry.unsaved), self._call_gate(task_id, policy, registry.unsaved)
+        for candidate in candidates:
+            if recording(candidate.runner):
+                candidate.runner.call_gate = gate
+                if records:
+                    candidate.runner.usage_sink = sink
+        registry.records_calls, registry.call_gate = records, gate
+        return registry
+
+    def _call_sink(self, task_id, policy=None, unsaved=None):
+        def record(call):
+            for delay in (0.05, 0.2, None):
+                try:
+                    self.store.event(task_id, "AICallUsage", call)
+                    break
+                except Exception:
+                    if delay is None:
+                        # The attempt's RunnerUsage carries it instead (never a silent zero).
+                        if unsaved is not None:
+                            unsaved.setdefault(call.get("attempt_id") or "", []).append(call)
+                        raise
+                    time.sleep(delay)  # Same call_id again: readers count it once.
+            # Budget alerts right after each call, a failed one too. Its own transaction, after
+            # the record is committed: a failure here never undoes the record or calls again.
+            thresholds = getattr(self.store, "record_usage_thresholds", None)
+            if thresholds:
+                try:
+                    thresholds(task_id, policy)
+                except Exception:
+                    logging.getLogger(__name__).exception("Budget alerts could not be checked after an AI call")
+
+        return record
+
+    def _call_gate(self, task_id, policy=None, unsaved=None):
+        def gate(_request):
+            pause = getattr(self.store, "budget_pause", None)
+            # Records that could not be saved yet still cost money.
+            pending = [call for calls in (unsaved or {}).values() for call in calls]
+            if pause and (pause(task_id, policy, pending) if pending else pause(task_id, policy))[0]:
+                # Both coordinators turn this into a blocked task the user can resume.
+                raise DomainError(ErrorCode.POLICY_VIOLATION, "BUDGET_PAUSE")
+
+        return gate
 
     def execute(self, task_id, request_id, *, verify=False, runner=None, tools=None):
         from agent_dev.adapters import workspace_trust
 
         # Snapshots in a database that came with the folder were approved by someone else.
         workspace_trust.require(self.root, "검증" if verify else "작업 실행")
+        from agent_dev.adapters.secrets import require_readable
+
+        # D-20: prompts, logs and records of this run are masked with the registered values;
+        # a value the OS store cannot return would go out unmasked, so the run waits for it.
+        # Mask with exactly the list that passed: the one built at construction may have missed
+        # a value the keychain refused then.
+        self.store.secrets = tuple(set(self.store.secrets) | set(require_readable(self.root)))
         if not verify:
             from agent_dev.adapters.preparation import require_ai
 
@@ -632,6 +821,8 @@ class WorkflowRuntime:
 
         def operation():
             resolved = self.validate_snapshot_paths(task_id)
+            # Verification and a runner handed in skip runners(): check here for every run.
+            self.require_unprotected(resolved.get("repositories", {}))
             with ExitStack() as stack:
                 lease = stack.enter_context(self.safety.lease(f"task:{task_id}"))
                 for common in sorted(
@@ -673,9 +864,8 @@ class WorkflowRuntime:
             return []
         bindings = list(resolved.get("repositories", {}).values())
         cwd = bindings[0]["worktree"] if bindings else bundle["root"]
-        results = ai_hooks.run(
-            event, bundle, bundle["root"], cwd, dict(context, task_id=task_id), self.store.secrets
-        )
+        context = dict(context, task_id=task_id)
+        results = ai_hooks.run(event, bundle, bundle["root"], cwd, context, self.store.secrets, config_root=self.root)
         if results:
             self.store.event(task_id, "HookRun", {"event": event, "results": results})
         return results

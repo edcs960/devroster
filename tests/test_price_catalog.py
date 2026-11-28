@@ -99,6 +99,8 @@ def test_source_entries_become_rows_per_million_tokens():
         "input_per_million": 2.0,
         "cached_input_per_million": 0.5,
         "output_per_million": 8.0,
+        "cache_write_per_million": None,
+        "cache_write_1h_per_million": None,
     }
     # The vendor-prefixed entry is the vendor's own API; a missing cached price stays unknown.
     assert result[("gemini", "gemini-a")]["input_per_million"] == 0.1

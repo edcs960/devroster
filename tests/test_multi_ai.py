@@ -10,6 +10,7 @@ from importlib.resources import files
 from types import SimpleNamespace
 
 import pytest
+from cli_fakes import route_runs
 
 from agent_dev.adapters.ai_providers import PROVIDERS, defaults, endpoint, normalize
 from agent_dev.adapters.api_runner import ApiRunnerAdapter
@@ -415,6 +416,7 @@ def test_gemini_cli_actual_policy_and_argv(tmp_path, monkeypatch):
             return json.dumps({"response": "generated"}), ""
 
     monkeypatch.setattr("agent_dev.runners.gemini_cli.subprocess.Popen", Process)
+    route_runs(monkeypatch, Process)
     runner = GeminiCliRunner(
         {
             "model": "fixture-model",
@@ -605,7 +607,7 @@ def test_gemini_private_key_is_recognized_by_setup_check(tmp_path, monkeypatch):
     setup.save(settings)
     report = setup.check(check_auth=True)
     row = next(row for row in report["checks"] if row["name"] == "gemini_cli_login")
-    assert row["status"] == "pass" and "실제 접근은 실행 시" in row["message"]
+    assert row["status"] == "pass" and "실제 접근은 실행할 때" in row["message"]
     assert "fixture-private" not in json.dumps(report)
 
 
@@ -655,7 +657,7 @@ def test_api_invalid_json_and_response_limit(api_server):
 def test_gemini_policy_version_fails_closed(tmp_path, monkeypatch):
     monkeypatch.setattr(
         "agent_dev.runners.gemini_cli.subprocess.run",
-        lambda *a, **k: SimpleNamespace(returncode=0, stdout="older CLI"),
+        lambda *a, **k: SimpleNamespace(returncode=0, stdout="older CLI", stderr=""),
     )
     with pytest.raises(DomainError) as caught:
         GeminiCliRunner({"workspace_path": str(tmp_path)}).preflight()
@@ -685,6 +687,7 @@ def test_gemini_timeout_terminates_process_and_cleans_registry(tmp_path, monkeyp
 
     monkeypatch.setattr(GeminiCliRunner, "preflight", lambda self: None)
     monkeypatch.setattr("agent_dev.runners.gemini_cli.subprocess.Popen", Process)
+    route_runs(monkeypatch, Process)
     path = tmp_path / "processes.json"
     runner = GeminiCliRunner({"workspace_path": str(tmp_path), "process_registry_path": str(path)})
     with pytest.raises(subprocess.TimeoutExpired):
@@ -694,5 +697,7 @@ def test_gemini_timeout_terminates_process_and_cleans_registry(tmp_path, monkeyp
             PipelineStep("dev", "dev", "output", "prompt"),
             "prompt",
         )
-    assert calls == ["communicate", "terminate", "communicate"]
+    # Ending the process tree is run_cli's (tests/test_cli_process_lifecycle.py); the runner
+    # surfaces the timeout and leaves no registry entry.
+    assert calls == ["communicate"]
     assert ProcessRegistry(path).read()["processes"] == []

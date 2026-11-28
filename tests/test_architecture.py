@@ -53,23 +53,8 @@ KNOWN_PRIVATE_IMPORTS = {
     ("agent_dev.adapters.storage_migration", "agent_dev.adapters.backup", "_quiescent"),
 }
 # Groups of modules that import each other in a circle, in-function imports included:
-# (package prefix, module names). A module leaves its group when every circle through it
-# is cut; no module may join and two groups may not merge.
-KNOWN_CYCLES: list[tuple[str, str]] = [
-    (
-        "agent_dev.adapters.",
-        (
-            "ai_hooks ai_providers api_runner artifacts cli_runner code_index credential_store "
-            "design_references development_review diagnostics drift_check environment execution_view "
-            "global_ai global_settings governance integration_oauth integration_store integrations "
-            "phase_catalog preparation preview_host project_setup requirement_changes secrets "
-            "shared_integrations snapshot_tools source_explorer source_jobs source_search "
-            "state.sqlite.database state.sqlite.safety state.sqlite.store studio_generation "
-            "studio_handoff task_queries traceability verification wiki_knowledge workflow_definitions "
-            "workflow_runtime workspace workspace_registry workspace_trust"
-        ),
-    ),
-]
+# (package prefix, module names). The last groups were cut by T-10 (2026-11); keep it empty.
+KNOWN_CYCLES: list[tuple[str, str]] = []
 
 
 def module_name(path):
@@ -171,7 +156,7 @@ def test_checker_sees_lazy_relative_and_dynamic_imports():
     pairs = {(i, t) for i, t, _ in imports()}
     assert ("agent_dev.adapters.messenger", "agent_dev.adapters.studio_generation") in pairs  # inside a function
     assert ("agent_dev.application.workflow", "agent_dev.application.workflow_dag") in pairs  # relative
-    assert ("agent_dev.adapters.task_queries", "agent_dev.adapters.execution_view") in pairs  # __import__
+    assert ("agent_dev.adapters.task_queries", "agent_dev.adapters.execution_cost") in pairs  # __import__
     assert ("agent_dev.adapters.skill_store", "agent_dev.defaults") in pairs  # from agent_dev import x
 
 

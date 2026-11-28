@@ -1,0 +1,18 @@
+{
+  "total": 83,
+  "files": {
+    "agent_dev/adapters/api_runner.py": 91,
+    "agent_dev/adapters/bounded_process.py": 80,
+    "agent_dev/adapters/cli_runner.py": 87,
+    "agent_dev/adapters/ignored_watch.py": 75,
+    "agent_dev/adapters/process_group.py": 60,
+    "agent_dev/adapters/role_execution.py": 90,
+    "agent_dev/adapters/verification.py": 85,
+    "agent_dev/core/cli_home.py": 96,
+    "agent_dev/domain/content.py": 94,
+    "agent_dev/domain/exec_policy.py": 98,
+    "agent_dev/runners/process.py": 80,
+    "agent_dev/ui/local_web.py": 88,
+    "agent_dev/ui/session.py": 91
+  }
+}

@@ -119,3 +119,6 @@
   .page-agent #primary-action { flex: 1; }
   .page-agent .exec-card { border-right: 0; border-bottom: 1px solid var(--c-border); }
 }
+
+/* D-03: an API model without a price is a warning on the approval preview, never a block. */
+.page-agent .preview-warning { padding: var(--sp-2) var(--sp-3); border: 1px solid var(--c-warning-border); border-left: 3px solid var(--c-warning-dot); border-radius: var(--r-sm); background: var(--c-warning-bg); color: var(--c-text); overflow-wrap: anywhere; }

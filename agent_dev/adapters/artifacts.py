@@ -8,7 +8,7 @@ from agent_dev.adapters.skill_store import SKILLS_RULE, prompt_skills
 from agent_dev.adapters.state.sqlite.store import identifier
 from agent_dev.adapters.wiki_knowledge import prompt_items
 from agent_dev.domain import output_language, prompt_cache
-from agent_dev.domain.content import content_digest, redact
+from agent_dev.domain.content import content_digest, cut, redact
 from agent_dev.domain.errors import DomainError, ErrorCode
 
 # Keys that describe one role node; they stay per node inside a session context.
@@ -19,12 +19,16 @@ SESSION_NODE_KEYS = {
     "role_instruction",
     "role_source",
     "design_reference_bundles_untrusted",
+    "approved_screen_designs_untrusted",
+    "design_comparison_rule",
 }
 
 
 class FilesystemArtifacts:
-    def __init__(self, repository, output_root: Path):
+    def __init__(self, repository, output_root: Path, cache_root=None):
         self.repository, self.root = repository, Path(output_root).resolve()
+        # Where approved designs live and are handed to roles (T-28); None outside a workspace.
+        self.cache_root = cache_root
 
     def directory(self, task_id: str) -> Path:
         task = self.repository.task(task_id)
@@ -164,7 +168,7 @@ class FilesystemArtifacts:
                     "source": row["path"],
                     "digest": row["digest"],
                     "trust": "untrusted_data",
-                    "content": content.decode(errors="replace")[:6000],
+                    "content": cut(content.decode(errors="replace"), 6000, self.repository.secrets),
                 }
             )
         # prompt_cache.stable_first() below moves what every phase repeats to the front.
@@ -230,6 +234,34 @@ class FilesystemArtifacts:
                     (task_id,),
                 ),
             }
+        delivery = resolved.get("approved_design_delivery", {}).get("nodes", {}).get(phase_id)
+        if delivery:
+            # Approved screen designs (T-28 2/4): checked again and copied fresh for this node.
+            from agent_dev.adapters.design_delivery import prepare
+            from agent_dev.domain.design_reference import SCREEN_DESIGN_RULE
+
+            if self.cache_root is None:
+                raise DomainError(ErrorCode.POLICY_VIOLATION, "확정 디자인을 전달할 위치가 없습니다.")
+            payload["screen_design_rule"] = SCREEN_DESIGN_RULE
+            payload["approved_screen_designs_untrusted"] = prepare(
+                self.cache_root,
+                task_id,
+                phase_id,
+                delivery,
+                resolved.get("approved_design_records", []),
+                (resolved.get("context_policy") or {}).get("token_mode", "balanced"),
+            )
+            from agent_dev.domain.design_reference import COMPARISON_ROLES, DESIGN_COMPARISON_RULE
+            from agent_dev.domain.role_policy import role_id
+
+            node = next(
+                (n for n in resolved.get("workflow_graph", {}).get("nodes", []) if n.get("id") == phase_id),
+                {},
+            )
+            # Delivery is decided per graph node with a role (snapshot_tools.delivery_nodes).
+            if node.get("role_id") and role_id(node["role_id"]) in COMPARISON_ROLES:
+                # QA and reviewer compare the implementation with the design (T-28 4/4).
+                payload["design_comparison_rule"] = DESIGN_COMPARISON_RULE
         source = resolved.get("role_sources", {}).get(phase_id)
         if source:
             payload["role_source"] = source
@@ -289,7 +321,7 @@ class FilesystemArtifacts:
             for cid, text in zip(
                 requirement.get("criteria_ids", []), requirement.get("acceptance", []), strict=False
             ):
-                criteria.append({"id": cid, "text": str(text)[:300]})
+                criteria.append({"id": cid, "text": cut(str(text), 300, self.repository.secrets)})
         return criteria[:100]
 
     def session_context(self, task_id: str, session_id: str, node_ids) -> str:

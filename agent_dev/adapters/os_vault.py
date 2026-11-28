@@ -247,3 +247,35 @@ def vault(environ=None, platform=None):
         return None
     kind = PLATFORM_KIND.get(platform)
     return reader(kind, platform) if kind else None
+
+
+# Entries kept in DevRoster's files: {"kind": "keychain"|"dpapi", "token": ...} -----------------
+
+
+def is_entry(value) -> bool:
+    return isinstance(value, dict) and isinstance(value.get("kind"), str) and isinstance(value.get("token"), str)
+
+
+def protect_value(label, value):
+    """The entry that keeps ``value`` in the OS store now, or None when it stays in the file."""
+    store = vault()
+    if store is None:
+        return None
+    try:
+        return {"kind": store.kind, "token": store.protect(label, value)}
+    except VaultError:
+        return None
+
+
+def reveal_value(entry):
+    """The value behind ``entry``; VaultError when this computer cannot return it now."""
+    store = reader(entry["kind"]) if is_entry(entry) else None
+    if store is None:
+        raise VaultError("unavailable")
+    return store.reveal(entry["token"])
+
+
+def forget_value(entry):
+    store = reader(entry["kind"]) if is_entry(entry) else None
+    if store is not None:
+        store.forget(entry["token"])

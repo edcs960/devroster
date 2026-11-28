@@ -2,6 +2,7 @@
 
 import contextlib
 import json
+import re
 import subprocess
 from pathlib import Path, PurePosixPath
 from typing import NoReturn
@@ -432,6 +433,46 @@ def _evaluate(conn, db, row, cache=None):
     return link
 
 
+def evaluated_import(db, import_id, collect=None):
+    """Everything a delivery report needs from the canonical DB about one import, in one read.
+
+    The handoff, every frozen requirement with its revision provenance, and every link of the
+    import re-evaluated exactly as the traceability screen does (no paging, so totals are
+    complete). ``collect(conn)`` reads more rows in the same transaction. Files, Git and the
+    Studio DB that the evaluation reads are outside this transaction.
+    """
+    if not isinstance(import_id, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,199}", import_id):
+        fail("인계 ID를 확인해주세요.")
+    cache = {}
+    with contextlib.closing(db.connect()) as conn:
+        conn.execute("BEGIN")
+        row = conn.execute("SELECT * FROM handoff_imports WHERE id=?", (import_id,)).fetchone()
+        if row is None:
+            fail("인계를 찾을 수 없습니다.")
+        requirements = []
+        for item in conn.execute(
+            "SELECT requirement_id,content_json,content_digest FROM imported_requirements WHERE import_id=? ORDER BY rowid",
+            (import_id,),
+        ).fetchall():
+            content = json.loads(item["content_json"])
+            requirements.append(
+                {
+                    "id": item["requirement_id"],
+                    "content": content,
+                    "content_digest": item["content_digest"],
+                    "provenance": _change_provenance(conn, import_id, item["requirement_id"], cache),
+                }
+            )
+        links = [
+            _evaluate(conn, db, link, cache)
+            for link in conn.execute(
+                "SELECT * FROM requirement_links WHERE import_id=? ORDER BY rowid", (import_id,)
+            ).fetchall()
+        ]
+        extra = collect(conn, dict(row)) if collect else None
+    return {"import": dict(row), "requirements": requirements, "links": links, "extra": extra}
+
+
 def create_link(db, params):
     request = params.get("request_id")
     if (
@@ -610,6 +651,18 @@ def link_criteria_tests(db, task_id, run_id):
 
 
 def query(db, params):
+    """Requirements, links and coverage for the filters. With ``link_task_id`` only the link list
+    (and its cursor) narrows to that task; requirement states and coverage keep the whole scope."""
+    if not params.get("link_task_id"):
+        return _query(db, params)
+    # Only the link cursor belongs to the narrowed list; requirement/task/run cursors are the whole scope's.
+    others = {"requirements_cursor", "tasks_cursor", "runs_cursor"}
+    narrowed = _query(db, {key: value for key, value in params.items() if key not in others})  # checks ownership
+    whole = _query(db, {key: value for key, value in params.items() if key not in {"link_task_id", "cursor"}})
+    return dict(whole, links=narrowed["links"], next_cursor=narrowed["next_cursor"], link_task_id=params["link_task_id"])
+
+
+def _query(db, params):
     conditions = []
     args = []
     for key, column in (
@@ -620,6 +673,9 @@ def query(db, params):
         if params.get(key):
             conditions.append(column + "=?")
             args.append(params[key])
+    # T-24 K9: only this task's evidence in the link list (requirement states and coverage keep
+    # their whole scope; ``task_id`` stays the link editor's run filter).
+    link_task = params.get("link_task_id", "")
     state = params.get("state", "")
     if state and state not in VALID_STATES:
         fail("상태 필터를 확인해주세요.")
@@ -649,6 +705,22 @@ def query(db, params):
             ).fetchone()
             if owner["project_id"] != params["project_id"]:
                 fail("이 인계는 선택한 프로젝트에 속하지 않습니다.")
+        link_base, link_args = base, list(args)
+        if link_task:
+            # The task must belong to the project in scope: the named project, or the import's owner.
+            scope_project = params.get("project_id") or (
+                conn.execute("SELECT project_id FROM handoff_imports WHERE id=?", (params["import_id"],)).fetchone()["project_id"]
+                if params.get("import_id")
+                else ""
+            )
+            owned = conn.execute(
+                "SELECT 1 FROM tasks t JOIN handoff_imports hi ON hi.plan_id=t.plan_id WHERE t.id=?"
+                + (" AND hi.project_id=?" if scope_project else ""),
+                (link_task, scope_project) if scope_project else (link_task,),
+            ).fetchone()
+            if not owned:
+                fail("이 프로젝트의 인계된 작업이 아닙니다. 작업 ID를 확인해주세요.")
+            link_base, link_args = base + " AND rl.task_id=?", [*args, link_task]
         link_revision = conn.execute(
             "SELECT COUNT(*),COALESCE(SUM(rl.version),0) FROM requirement_links rl JOIN handoff_imports hi ON hi.id=rl.import_id WHERE "
             + base,
@@ -658,7 +730,7 @@ def query(db, params):
         revision = list(link_revision)
         scope = {
             key: params.get(key, "")
-            for key in ("project_id", "import_id", "requirement_id", "state", "task_id")
+            for key in ("project_id", "import_id", "requirement_id", "state", "task_id", "link_task_id")
         }
         scope["database"] = str(db.path)
         position = ""
@@ -668,18 +740,18 @@ def query(db, params):
                 not isinstance(position, str)
                 or not conn.execute(
                     "SELECT 1 FROM requirement_links rl JOIN handoff_imports hi ON hi.id=rl.import_id WHERE "
-                    + base
+                    + link_base
                     + " AND rl.id=?",
-                    (*args, position),
+                    (*link_args, position),
                 ).fetchone()
             ):
                 fail("이어보기 위치를 찾을 수 없습니다.", ErrorCode.STALE_VERSION)
         budget = min(800, limit * 4) if state else limit
         rows = conn.execute(
             "SELECT rl.*,hi.project_id,hi.source_studio_id FROM requirement_links rl JOIN handoff_imports hi ON hi.id=rl.import_id WHERE "
-            + base
+            + link_base
             + " AND rl.id>? ORDER BY rl.id LIMIT ?",
-            (*args, position, budget + 1),
+            (*link_args, position, budget + 1),
         ).fetchall()
         links, page, cache = [], [], {}
         last_scanned = position

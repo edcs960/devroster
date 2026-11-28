@@ -1,0 +1,146 @@
+{
+ "source": "@google/gemini-cli 0.71.1 bundled dotenv 17.1.0 parse",
+ "cases": [
+  {
+   "input": "A=1\nB = two\n",
+   "output": {
+    "A": "1",
+    "B": "two"
+   }
+  },
+  {
+   "input": "export C=3\n  export   C2=4",
+   "output": {
+    "C": "3",
+    "C2": "4"
+   }
+  },
+  {
+   "input": "D: four\nE:five\nF :six",
+   "output": {
+    "D": "four"
+   }
+  },
+  {
+   "input": "G='x # y'\nH=\"a\\nb\\rc\"\nI=`tick`",
+   "output": {
+    "G": "x # y",
+    "H": "a\nb\rc",
+    "I": "tick"
+   }
+  },
+  {
+   "input": "J=\"line1\nline2\"\nK='one\ntwo'\nL=`x\ny`",
+   "output": {
+    "J": "line1\nline2",
+    "K": "one\ntwo",
+    "L": "x\ny"
+   }
+  },
+  {
+   "input": "M=val # comment\n# N=hidden\nO=val#tail\nP= spaced  value   ",
+   "output": {
+    "M": "val",
+    "O": "val",
+    "P": "spaced  value"
+   }
+  },
+  {
+   "input": "Q=1\nQ=2",
+   "output": {
+    "Q": "2"
+   }
+  },
+  {
+   "input": "﻿R=bom\nS=after",
+   "output": {
+    "R": "bom",
+    "S": "after"
+   }
+  },
+  {
+   "input": "T=1\r\nU=2\r\n",
+   "output": {
+    "T": "1",
+    "U": "2"
+   }
+  },
+  {
+   "input": "V=\"a\\\"b\"\nW='it\\'s'",
+   "output": {
+    "V": "a\\\"b",
+    "W": "it\\'s"
+   }
+  },
+  {
+   "input": "X=\nY\nZ= # only comment",
+   "output": {
+    "X": "",
+    "Z": ""
+   }
+  },
+  {
+   "input": "DOT.NAME-1=ok\n9START=num",
+   "output": {
+    "DOT.NAME-1": "ok",
+    "9START": "num"
+   }
+  },
+  {
+   "input": "SQ='a\\nb'\nBT=`a\\nb`",
+   "output": {
+    "SQ": "a\\nb",
+    "BT": "a\\nb"
+   }
+  },
+  {
+   "input": "OPEN=\"unterminated\nNEXT=1",
+   "output": {
+    "OPEN": "\"unterminated",
+    "NEXT": "1"
+   }
+  },
+  {
+   "input": "gemini_api_key=lower\nMixed_Case=m",
+   "output": {
+    "gemini_api_key": "lower",
+    "Mixed_Case": "m"
+   }
+  },
+  {
+   "input": "QUOTED=\"a\" trailing\nSINGLE='b' # c",
+   "output": {
+    "QUOTED": "\"a\" trailing",
+    "SINGLE": "b"
+   }
+  },
+  {
+   "input": "\tTAB=tabbed\n   SPACES=lead",
+   "output": {
+    "TAB": "tabbed",
+    "SPACES": "lead"
+   }
+  },
+  {
+   "input": "EQ=a=b=c\nURLISH=http://x/y?z=1#frag",
+   "output": {
+    "EQ": "a=b=c",
+    "URLISH": "http://x/y?z=1"
+   }
+  },
+  {
+   "input": "EMPTYQ=\"\"\nEMPTYS=''",
+   "output": {
+    "EMPTYQ": "",
+    "EMPTYS": ""
+   }
+  },
+  {
+   "input": "MULTI=\"first\n# not a comment\nlast\"\nAFTER=yes",
+   "output": {
+    "MULTI": "first\n# not a comment\nlast",
+    "AFTER": "yes"
+   }
+  }
+ ]
+}

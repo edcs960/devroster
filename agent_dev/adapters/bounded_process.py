@@ -1,110 +1,43 @@
 """Subprocess output with a fixed memory budget and one wall-clock deadline."""
 
-import ctypes
-import errno
 import io
+import json
 import logging
 import os
 import selectors
 import signal
-import struct
 import subprocess
 import sys
 import threading
 import time
+import uuid
 from contextlib import nullcontext
 from dataclasses import dataclass
+from pathlib import Path
 from typing import cast
 
 from agent_dev.adapters.pipe_ownership import cleanup_pipe, spawn
+from agent_dev.adapters.process_group import (  # re-exported: stdio_transport and tests import them here
+    GroupPinUnavailable,
+    exited_unreaped,
+    pin_check,
+    signal_owned_group,
+    terminate_tree,
+)
 from agent_dev.domain.errors import DomainError, ErrorCode
 
 logger = logging.getLogger(__name__)
 
 
-# <sys/wait.h> on macOS: P_PID, WEXITED | WNOHANG | WNOWAIT. `siginfo_t.si_pid` is at offset 12.
-_DARWIN_P_PID = 1
-_DARWIN_WAIT_OPTIONS = 0x4 | 0x1 | 0x20
-_SIGINFO_SIZE = 128
-
-
-def _libc_waitid():
-    """os.waitid exists on macOS only from Python 3.13; older versions call libc directly."""
-    if hasattr(os, "waitid") or sys.platform != "darwin":
-        return None
-    try:
-        function = ctypes.CDLL(None, use_errno=True).waitid
-    except (OSError, AttributeError):
-        return None
-    function.argtypes = [ctypes.c_int, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_int]
-    function.restype = ctypes.c_int
-    return function
-
-
-_LIBC_WAITID = _libc_waitid()
-
-
 def wait_options():
-    if hasattr(os, "waitid") and hasattr(os, "P_PID"):
-        return os.WEXITED | os.WNOHANG | os.WNOWAIT
-    if _LIBC_WAITID is not None:
-        return _DARWIN_WAIT_OPTIONS
-    raise DomainError(
-        ErrorCode.CAPABILITY_UNAVAILABLE,
-        "회수 전 프로세스 그룹 소유권을 확인할 수 없습니다.",
-    )
-
-
-def _exited_pid(pid):
-    """PID of an exited but still unreaped child (0 while it runs); ChildProcessError once reaped.
-
-    WNOWAIT keeps the zombie, so the PID and its group cannot be reused while we hold it.
-    """
-    options = wait_options()
-    if hasattr(os, "waitid"):
-        result = os.waitid(os.P_PID, pid, options)
-        return 0 if result is None else result.si_pid
-    assert _LIBC_WAITID is not None
-    info = ctypes.create_string_buffer(_SIGINFO_SIZE)
-    while _LIBC_WAITID(_DARWIN_P_PID, pid, info, options) != 0:
-        code = ctypes.get_errno()
-        if code == errno.EINTR:
-            continue
-        if code == errno.ECHILD:
-            raise ChildProcessError(code, os.strerror(code))
-        raise OSError(code, os.strerror(code))
-    return struct.unpack_from("=i", info.raw, 12)[0]
-
-
-def exited_unreaped(process):
-    """Observe exit without releasing the child PID/group identity."""
-    with process._waitpid_lock:
-        if process.returncode is not None:
-            return True
-        try:
-            return _exited_pid(process.pid) != 0
-        except ChildProcessError:
-            return True
-
-
-def signal_owned_group(process, sig):
-    # Serialize with Popen poll/wait; never signal a reaped, reusable PID.
-    with process._waitpid_lock:
-        if process.returncode is not None:
-            return
-        try:
-            exited = _exited_pid(process.pid)
-        except ChildProcessError:
-            return
-        try:
-            os.killpg(process.pid, sig)
-        except ProcessLookupError:
-            pass
-        except PermissionError:
-            # macOS rejects a zombie-only group. Keep its original exit status.
-            if exited == 0:
-                # send_signal's internal poll cannot reap while we hold this lock.
-                process.send_signal(sig)
+    """Fail before spawning when the group cannot be pinned (Korean DomainError for callers)."""
+    try:
+        return pin_check()
+    except GroupPinUnavailable:
+        raise DomainError(
+            ErrorCode.CAPABILITY_UNAVAILABLE,
+            "회수 전 프로세스 그룹 소유권을 확인할 수 없습니다.",
+        ) from None
 
 
 @dataclass(frozen=True)
@@ -115,25 +48,73 @@ class ProcessOutput:
     overflow: bool
 
 
-def _terminate(process):
-    if os.name != "nt":
-        signal_owned_group(process, signal.SIGKILL)
-    elif os.name == "nt":
-        from agent_dev.adapters.process_guard import terminate_tree
+GUARD_GRACE = 2.0  # process_guard.GUARD_GRACE (the supervisor's own grace for the command)
+SUPERVISOR = Path(__file__).with_name("process_guard.py")
 
+
+def _terminate(process, supervised=False):
+    if os.name != "nt":
+        if supervised and not exited_unreaped(process):
+            # The supervisor ends the command's own group first; an immediate SIGKILL of the
+            # supervisor would orphan that group (T-39).
+            signal_owned_group(process, signal.SIGTERM)
+            deadline = time.monotonic() + GUARD_GRACE + 1
+            while time.monotonic() < deadline and not exited_unreaped(process):
+                time.sleep(0.02)
+        signal_owned_group(process, signal.SIGKILL)
+    else:
         terminate_tree(process)
     process.wait()
 
 
-def run_bounded(command, *, cwd, env, timeout, limit, tail=None, stderr=subprocess.STDOUT):
-    """Keep a prefix, or a tail, and terminate on deadline or total byte limit."""
+def _wait_entry(record_dir):
+    """The caller's wait entry, created before the supervisor starts (T-39, D22)."""
+    folder = Path(record_dir)
+    folder.mkdir(parents=True, exist_ok=True)
+    entry = folder / f"{os.getpid()}-{uuid.uuid4().hex}.json"
+    scratch = entry.with_name(entry.name + ".tmp")
+    scratch.write_text(json.dumps({"state": "starting", "caller": os.getpid(), "created": time.time()}), encoding="utf-8")
+    os.replace(scratch, entry)
+    return entry
+
+
+def _status(fd, deadline):
+    """The supervisor's one status line: ok / err N / unavailable; "" at EOF; None on timeout."""
+    data = b""
+    with selectors.DefaultSelector() as selector:
+        selector.register(fd, selectors.EVENT_READ)
+        while b"\n" not in data:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            if not selector.select(timeout=min(remaining, 0.05)):
+                continue
+            chunk = os.read(fd, 64)
+            if not chunk:
+                break
+            data += chunk
+    return data.decode("ascii", errors="replace").strip()
+
+
+def run_bounded(command, *, cwd, env, timeout, limit, tail=None, stderr=subprocess.STDOUT,
+                watch_parent=False, record_dir=None):  # fmt: skip
+    """Keep a prefix, or a tail, and terminate on deadline or total byte limit.
+
+    ``watch_parent`` (POSIX): the command runs under a supervisor that ends it when this process
+    dies, so a check or the final gate never outlives DevRoster or the check server (T-39).
+    ``record_dir``: a wait entry there exists until the command group is gone (D22).
+    """
     if os.name != "nt":
         wait_options()  # Fail before spawning if safe group pinning is unavailable.
     deadline = time.monotonic() + timeout
-    process, job = spawn(
-        command, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE, stderr=stderr, start_new_session=os.name != "nt",
-    )
+    supervised = watch_parent and os.name != "nt"
+    if supervised:
+        process, job = _supervised(command, cwd, env, stderr, deadline, timeout, record_dir)
+    else:
+        process, job = spawn(
+            command, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=stderr, start_new_session=os.name != "nt",
+        )
     output = bytearray()
     total = 0
     overflow = threading.Event()
@@ -181,7 +162,7 @@ def run_bounded(command, *, cwd, env, timeout, limit, tail=None, stderr=subproce
         reader.start()
         while True:
             if overflow.is_set():
-                _terminate(process)
+                _terminate(process, supervised)
                 break
             if drained.is_set() and (
                 exited_unreaped(process) if os.name != "nt" else process.poll() is not None
@@ -195,7 +176,7 @@ def run_bounded(command, *, cwd, env, timeout, limit, tail=None, stderr=subproce
                 time.sleep(min(0.01, remaining))
     finally:
         try:
-            _terminate(process)
+            _terminate(process, supervised)
         finally:
             if job is not None:
                 job.close()
@@ -220,3 +201,53 @@ def run_bounded(command, *, cwd, env, timeout, limit, tail=None, stderr=subproce
     return ProcessOutput(
         process.returncode, bytes(output[:limit]), total > (tail or limit), overflow.is_set()
     )
+
+
+def _supervised(command, cwd, env, stderr, deadline, timeout, record_dir):
+    """Start ``command`` under process_guard's parent mode and wait for its start status."""
+    entry = _wait_entry(record_dir) if record_dir else None
+    read_end, write_end = os.pipe()
+    guard = [
+        sys.executable, "-E", "-s", str(SUPERVISOR), "--parent", str(os.getpid()),
+        "--status-fd", str(write_end), *(["--record", str(entry)] if entry else []), "--", *command,
+    ]  # fmt: skip
+    try:
+        process, job = spawn(
+            guard, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=stderr, start_new_session=True, pass_fds=(write_end,),
+        )  # fmt: skip
+    except BaseException:
+        os.close(read_end)
+        if entry is not None:
+            entry.unlink(missing_ok=True)  # nothing was started
+        raise
+    finally:
+        os.close(write_end)
+    def abandon():
+        _terminate(process, supervised=True)
+        for pipe in (process.stdout, process.stderr):
+            if pipe is not None:
+                pipe.close()
+
+    try:
+        status = _status(read_end, deadline)
+    except BaseException:  # SystemExit (a SIGTERM'd check server) or Ctrl+C while waiting
+        abandon()
+        raise
+    finally:
+        os.close(read_end)
+    if status == "ok":
+        return process, job
+
+    if status is None:
+        abandon()
+        raise subprocess.TimeoutExpired(command, timeout)
+    abandon()
+    if status.startswith("err "):
+        if entry is not None:
+            entry.unlink(missing_ok=True)  # the command never started (we reaped the supervisor)
+        code = int(status.split()[1] or 0)
+        raise OSError(code, os.strerror(code))  # FileNotFoundError / PermissionError like Popen
+    if status == "unavailable" and entry is not None:
+        entry.unlink(missing_ok=True)
+    raise DomainError(ErrorCode.CAPABILITY_UNAVAILABLE, "회수 전 프로세스 그룹 소유권을 확인할 수 없습니다.")

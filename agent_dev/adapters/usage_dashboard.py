@@ -1,6 +1,6 @@
 """Read model for the usage and progress dashboard (/usage).
 
-Reads tasks, RunnerUsage events and each task's approved usage_policy from the
+Reads tasks, AI usage events (usage_events) and each task's approved usage_policy from the
 workspace state DB, and Studio job.usage events from the Studio DB, both read-only;
 the figures come from domain.usage_report. A Studio project is linked to the tasks
 whose plan one of its handoffs created (handoff_imports.plan_id = tasks.plan_id).
@@ -14,10 +14,12 @@ from datetime import date, datetime, timedelta
 from datetime import time as dtime
 
 from agent_dev.adapters import price_catalog, review_scorecard
+from agent_dev.adapters.execution_cost import task_basis
 from agent_dev.adapters.execution_view import STATE_LABELS, task_policy
 from agent_dev.adapters.state.sqlite.database import Database
 from agent_dev.adapters.state.sqlite.store import WorkflowRepository
 from agent_dev.adapters.task_queries import TaskQueries
+from agent_dev.adapters.usage_events import report_calls, task_rows
 from agent_dev.domain.content import redact
 from agent_dev.domain.errors import DomainError, ErrorCode
 from agent_dev.domain.usage_report import report
@@ -74,10 +76,11 @@ def studio_usage(path, since):
         if not isinstance(data, dict):
             continue
         priced = (
-            {"cost": data.get("cost"), "currency": data.get("currency"), "reason": data.get("cost_reason")}
+            {"cost": data.get("cost"), "currency": data.get("currency"), "reason": data.get("cost_reason"),
+             "basis": data.get("cost_basis", 1), "billing": data.get("billing"), "parts": data.get("parts")}
             if "cost_reason" in data
             else None
-        )
+        )  # fmt: skip
         calls.append(
             {
                 "studio_id": row["project_id"],
@@ -89,8 +92,11 @@ def studio_usage(path, since):
                     "phase_id": "studio:" + str(data.get("step") or ""),
                     "provider": data.get("provider") or "",
                     "usage": data.get("usage"),
+                    "usage_detail": data.get("usage_detail"),
                     "selection": {"model": data.get("model") or ""},
                     "runner_seconds": data.get("runner_seconds"),
+                    "failed": data.get("failed") is True,
+                    "purpose": "studio",
                 },
             }
         )
@@ -127,16 +133,12 @@ def summary(root, days=30, now=None):
     # A period starts at local midnight of its first day, so totals match the daily series.
     labels = day_labels(None, now, days) if days else None
     since = datetime.combine(date.fromisoformat(labels[0]), dtime.min).timestamp() if labels else None
-    calls = [
-        {"task_id": row["aggregate_id"], "payload": json.loads(row["payload_json"]), "created_at": row["created_at"]}
-        for row in db.rows(
-            "SELECT aggregate_id,payload_json,created_at FROM events WHERE kind='RunnerUsage' "
-            "AND created_at>=? ORDER BY created_at,version",
-            (since or 0,),
-        )
-    ]
+    # The source of each attempt is chosen over the whole history (call records or the old
+    # RunnerUsage), then the report keeps the calls made in the period by their own time.
+    calls = [call for call in report_calls(task_rows(db)) if since is None or call["created_at"] >= since]
     repository = WorkflowRepository(db)
     policies = {task_id: task_policy(repository, task_id) for task_id in {c["task_id"] for c in calls}}
+    bases = {task_id: task_basis(repository, task_id) for task_id in policies}
     planning, studio_titles = studio_usage(queries.locations.studio_db, since)
     if any(c["priced"] is None for c in planning):
         policies[STUDIO_POLICY] = current_policy(db)
@@ -148,7 +150,7 @@ def summary(root, days=30, now=None):
     calls = sorted(calls + planning, key=lambda c: c["created_at"])
     if labels is None:
         labels = day_labels(calls[0]["created_at"] if calls else None, now, days)
-    result = report(tasks, calls, policies, since=since, day=local_day, days=labels, studios=studios)
+    result = report(tasks, calls, policies, since=since, day=local_day, days=labels, studios=studios, bases=bases)
     result.update(
         reviewers=review_scorecard.summary(db, queries.locations.studio_db, since),
         ready=True,

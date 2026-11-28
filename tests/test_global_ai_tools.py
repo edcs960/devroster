@@ -8,16 +8,16 @@ from pathlib import Path
 
 import pytest
 
-from agent_dev.adapters import ai_tools_service
+from agent_dev.adapters import ai_tools_service, cli_auth
 from agent_dev.adapters.ai_providers import PROVIDERS, defaults
 from agent_dev.adapters.global_ai import (
     GlobalAi,
     compose_runners,
     effective_runners,
-    legacy_runtime,
     normalize_tools,
     validate_selection,
 )
+from agent_dev.adapters.legacy_ai_runtime import legacy_runtime
 from agent_dev.domain.errors import DomainError, ErrorCode
 
 
@@ -171,6 +171,63 @@ def test_api_keys_saved_once_reach_execution_without_entering_the_snapshot(runti
     assert registry.candidates[0].runner.environment["OPENAI_API_KEY"] == "sk-test-shared-value-123456"
 
 
+def test_shared_keys_reach_only_the_runner_that_uses_them(runtime, monkeypatch):
+    """T-76: GEMINI_API_KEY only to Gemini CLI, an API runner only its own key, Codex and Claude
+    (which run shells) neither; every one of them is masked."""
+    for name in ("OPENAI_API_KEY", "GEMINI_API_KEY"):
+        monkeypatch.delenv(name, raising=False)
+    GlobalAi().save(
+        tools(codex_cli={"enabled": True}, claude_cli={"enabled": True}, gemini_cli={"enabled": True},
+              openai_api={"enabled": True, "model": "gpt"}),
+        0,
+    )
+    ai_tools_service.set_key("OPENAI_API_KEY", "sk-test-openai-value-123456")
+    ai_tools_service.set_key("GEMINI_API_KEY", "gm-test-gemini-value-123456")
+    ai_tools_service.set_key("GOOGLE_API_KEY", "go-test-google-value-123456")  # never handed on
+    monkeypatch.setenv("OPENAI_API_KEY", "")  # empty in the OS environment counts as unset
+    with sqlite3.connect(runtime.store.db.path) as sql:
+        row = sql.execute("SELECT content_json FROM project_profile_versions WHERE project_id='P'").fetchone()
+        profile = json.loads(row[0])
+    profile["ai_tools"] = {"selected": ["codex_cli", "claude_cli", "gemini_cli", "openai_api"]}
+    runtime.store.revise_profile("P", profile, 0)
+    data = snapshot(runtime, "K2")
+    assert "test-gemini-value" not in json.dumps(data) and "test-openai-value" not in json.dumps(data)
+    gemini = next(r for r in data["resolved"]["runners"] if r["provider"] == "gemini_cli")
+    assert gemini["authenticated"] is True  # judged again from local files with the saved key
+    registry = runtime.runners("K2")
+    envs = {}
+    for candidate in registry.candidates:
+        adapter = candidate.runner  # ApiRunnerAdapter (environment) or CliRunnerAdapter (runner.process_env)
+        env = adapter.environment if hasattr(adapter, "environment") else adapter.runner.process_env
+        envs[adapter.provider] = env
+    assert set(envs) == {"codex_cli", "claude_cli", "gemini_cli", "openai_api"}
+    assert [p for p, env in envs.items() if env.get("GEMINI_API_KEY")] == ["gemini_cli"]
+    assert [p for p, env in envs.items() if env.get("OPENAI_API_KEY")] == ["openai_api"]
+    assert envs["openai_api"]["OPENAI_API_KEY"] == "sk-test-openai-value-123456"
+    assert not [p for p, env in envs.items() if env.get("GOOGLE_API_KEY")]
+    # Only the fixture values are compared: the set itself is never printed (it may hold real
+    # values from the developer's environment).
+    missing = {"gm-test-gemini-value-123456", "sk-test-openai-value-123456"} - set(runtime.store.secrets)
+    assert not missing
+
+
+def test_a_project_or_os_key_wins_and_vertex_stays_a_candidate(runtime, monkeypatch):
+    from agent_dev.adapters.gemini_login import app_gemini_home
+    from agent_dev.adapters.global_ai import effective_runners
+
+    folder = app_gemini_home() / ".gemini"
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "settings.json").write_text('{"security": {"auth": {"selectedType": "vertex-ai"}}}', encoding="utf-8")
+    for name in ("GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_LOCATION"):
+        monkeypatch.delenv(name, raising=False)
+    GlobalAi().save(tools(gemini_cli={"enabled": True}), 0)
+    profile = {"ai_tools": {"selected": ["gemini_cli"]}}
+    runners, _ = effective_runners(profile, {"PATH": "/bin"})
+    assert runners[0]["authenticated"] is False  # Vertex without project/location: not ready
+    runners, _ = effective_runners(profile, {"GOOGLE_CLOUD_PROJECT": "p", "GOOGLE_CLOUD_LOCATION": "us"})
+    assert runners[0]["provider"] == "gemini_cli" and runners[0]["authenticated"] is True
+
+
 def test_service_reports_key_presence_never_values():
     ai_tools_service.set_key("OPENAI_API_KEY", "sk-hidden-value-123456")
     text = json.dumps(ai_tools_service.state())
@@ -275,10 +332,9 @@ def test_project_setup_still_opens_when_the_shared_store_is_newer(tmp_path):
 
 
 def test_snapshot_probes_tools_nobody_has_checked(monkeypatch):
-    from agent_dev.adapters import project_setup
 
     calls = []
-    monkeypatch.setattr(project_setup, "auth_probe", lambda provider, command: calls.append(provider) or True)
+    monkeypatch.setattr(cli_auth, "auth_probe", lambda provider, command: calls.append(provider) or True)
     GlobalAi().save(tools(codex_cli={"enabled": True}, claude_cli={"enabled": True}), 0)
     runners, _ = effective_runners({"ai_tools": {"selected": ["claude_cli", "codex_cli"]}})
     assert calls == ["claude_cli", "codex_cli"] and all(r["authenticated"] for r in runners)
@@ -287,10 +343,9 @@ def test_snapshot_probes_tools_nobody_has_checked(monkeypatch):
 
 
 def test_setup_check_follows_the_shared_tools(tmp_path, monkeypatch):
-    from agent_dev.adapters import project_setup
     from agent_dev.adapters.project_setup import ProjectSetup
 
-    monkeypatch.setattr(project_setup, "auth_probe", lambda provider, command: False)
+    monkeypatch.setattr(cli_auth, "auth_probe", lambda provider, command: False)
     project = tmp_path / "proj"
     project.mkdir()
     git(project, "init", "-q")
@@ -373,12 +428,11 @@ def test_new_project_starts_on_the_shared_tools_and_pickers_show_their_state(tmp
 def test_setup_save_does_not_probe_runners_replaced_by_shared_tools(tmp_path, monkeypatch):
     # The setup page hides the login-check option once shared tools are selected; saving must not
     # launch logins for the project's own runners, which no longer run.
-    from agent_dev.adapters import project_setup
     from agent_dev.adapters.project_setup import ProjectSetup
 
     calls = []
     monkeypatch.setattr(
-        project_setup, "auth_probe", lambda provider, command: calls.append(provider) or True
+        cli_auth, "auth_probe", lambda provider, command: calls.append(provider) or True
     )
     project = tmp_path / "proj"
     project.mkdir()
@@ -396,3 +450,63 @@ def test_setup_save_does_not_probe_runners_replaced_by_shared_tools(tmp_path, mo
     own.pop("ai_tools", None)
     setup.save(own, check_auth=True)  # The project's own runners: the check still runs.
     assert calls
+
+
+def test_gemini_is_judged_with_the_project_environment_and_its_app_home_key_is_masked(runtime, monkeypatch):
+    """T-76: a key kept only in the project counts at approval (as at run time), and a key Gemini
+    CLI reads from the app's Gemini home .env is masked like the run's other credentials."""
+    from agent_dev.adapters import environment
+    from agent_dev.adapters.gemini_login import app_gemini_home
+    from agent_dev.adapters.studio_generation import credential_values
+
+    for name in ("GEMINI_API_KEY", "GOOGLE_API_KEY"):
+        monkeypatch.delenv(name, raising=False)
+    GlobalAi().save(tools(gemini_cli={"enabled": True}), 0)
+    with sqlite3.connect(runtime.store.db.path) as sql:
+        profile = json.loads(sql.execute("SELECT content_json FROM project_profile_versions WHERE project_id='P'").fetchone()[0])
+    profile["ai_tools"] = {"selected": ["gemini_cli"]}
+    runtime.store.revise_profile("P", profile, 0)
+    real = environment.process_environment
+    monkeypatch.setattr(environment, "process_environment", lambda root, keys: dict(real(root, keys), GEMINI_API_KEY="pj-test-project-value-123456"))
+    (gemini,) = snapshot(runtime, "K3")["resolved"]["runners"]
+    assert gemini["provider"] == "gemini_cli" and gemini["authenticated"] is True
+    folder = app_gemini_home() / ".gemini"
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / ".env").write_text("GOOGLE_API_KEY=ah-test-home-value-123456 # vertex express\n", encoding="utf-8")
+    runtime.runners("K3")
+    missing = {"ah-test-home-value-123456", "pj-test-project-value-123456"} - set(runtime.store.secrets)
+    assert not missing
+    assert "ah-test-home-value-123456" in credential_values({})  # Studio records and sends mask it too
+
+
+def test_a_lower_case_app_home_key_is_masked_where_names_ignore_case(runtime, monkeypatch):
+    """T-58 (D12): with Windows name rules the app home `gemini_api_key=` is the key Gemini uses,
+    so the run records and Studio results mask it like the upper-case spelling."""
+    from agent_dev.adapters import gemini_login
+    from agent_dev.adapters.studio_generation import credential_values
+
+    for name in ("GEMINI_API_KEY", "GOOGLE_API_KEY"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(gemini_login, "windows_names", lambda: True)
+    GlobalAi().save(tools(gemini_cli={"enabled": True}), 0)
+    with sqlite3.connect(runtime.store.db.path) as sql:
+        profile = json.loads(sql.execute("SELECT content_json FROM project_profile_versions WHERE project_id='P'").fetchone()[0])
+    profile["ai_tools"] = {"selected": ["gemini_cli"]}
+    runtime.store.revise_profile("P", profile, 0)
+    folder = gemini_login.app_gemini_home() / ".gemini"
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / ".env").write_text("gemini_api_key=lc-test-home-value-123456\n", encoding="utf-8")
+    (gemini,) = snapshot(runtime, "K3")["resolved"]["runners"]
+    assert gemini["authenticated"] is True  # judged with the same rule
+    runtime.runners("K3")
+    assert "lc-test-home-value-123456" in set(runtime.store.secrets)
+    assert "lc-test-home-value-123456" in credential_values({})
+
+
+def test_an_empty_os_value_does_not_hide_the_shared_key_at_approval(monkeypatch):
+    from agent_dev.adapters.global_ai import effective_runners
+
+    GlobalAi().save(tools(openai_api={"enabled": True, "model": "gpt"}), 0)
+    ai_tools_service.set_key("OPENAI_API_KEY", "sk-test-shared-value-654321")
+    runners, _ = effective_runners({"ai_tools": {"selected": ["openai_api"]}}, {"OPENAI_API_KEY": ""})
+    assert runners[0]["authenticated"] is True  # the run fills the empty value with the shared key too

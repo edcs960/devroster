@@ -13,7 +13,9 @@ from agent_dev.adapters.windows_launch import windows_command
 from agent_dev.core.cli_home import isolated_environment
 from agent_dev.core.models import AgentConfig, PipelineStep, Task
 from agent_dev.core.paths import PROJECT_ROOT
+from agent_dev.domain.errors import DomainError, ErrorCode
 from agent_dev.domain.model_routing import select_model
+from agent_dev.domain.session_ids import valid as valid_session
 from agent_dev.runners.common import (
     CodexUsageLimitError,
     ensure_mcp_servers,
@@ -22,7 +24,56 @@ from agent_dev.runners.common import (
     read_optional_text,
     resolve_project_path,
 )
-from agent_dev.storage.process_registry import ProcessRegistry
+
+# Passed to every exec and resume as a config override: `codex exec` never accepted
+# -a/--ask-for-approval, and a top-level -a only reaches the interactive UI.
+APPROVAL_POLICY = "never"
+# Options extra_args may not carry: they would change approvals, the sandbox or the profile
+# behind the runner's back (`-c` takes the last value, profiles layer over config).
+BLOCKED_FLAGS = frozenset(
+    {
+        "-a", "--ask-for-approval", "-s", "--sandbox", "-p", "--profile", "--full-auto",
+        "--approve-for-me", "--dangerously-bypass-approvals-and-sandbox", "--yolo",
+        "--dangerously-bypass-hook-trust",
+    }
+)
+SHORT_VALUE_FLAGS = ("-a", "-s", "-p")  # also refused when joined to their value (-sX)
+BLOCKED_KEYS = ("approval_policy", "approvals_reviewer", "sandbox_mode", "sandbox_workspace_write", "profile", "profiles")
+EXTRA_ARGS_REFUSED = "실행 인수에 승인·샌드박스 설정을 직접 넣을 수 없습니다."
+
+
+def _config_key(value: str) -> str:
+    """`approval_policy` from ` "approval_policy" =never`: the dotted key before the first `=`,
+    each part stripped of spaces and quotes."""
+    key = value.split("=", 1)[0]
+    return ".".join(part.strip().strip("\"'").strip() for part in key.strip().split("."))
+
+
+def check_extra_args(extra_args) -> None:
+    args = [str(arg) for arg in extra_args]
+    index = 0
+    while index < len(args):
+        arg = args[index]
+        name = arg.split("=", 1)[0]
+        if name in BLOCKED_FLAGS or (len(arg) > 2 and arg[:2] in SHORT_VALUE_FLAGS and not arg.startswith("--")):
+            raise DomainError(ErrorCode.POLICY_VIOLATION, EXTRA_ARGS_REFUSED)
+        value = None
+        if arg in {"-c", "--config"}:
+            if index + 1 >= len(args):
+                raise DomainError(ErrorCode.POLICY_VIOLATION, EXTRA_ARGS_REFUSED)
+            value = args[index + 1]
+            index += 1
+        elif arg.startswith("--config="):
+            value = arg[len("--config="):]
+        elif arg.startswith("-c="):  # clap also takes the short option joined with "="
+            value = arg[3:]
+        elif arg.startswith("-c") and not arg.startswith("--"):
+            value = arg[2:]
+        if value is not None:
+            key = _config_key(value)
+            if "=" not in value or not key or any(key == blocked or key.startswith(blocked + ".") for blocked in BLOCKED_KEYS):
+                raise DomainError(ErrorCode.POLICY_VIOLATION, EXTRA_ARGS_REFUSED)
+        index += 1
 
 
 class CodexResumeUnavailableError(RuntimeError):
@@ -44,6 +95,7 @@ class CodexCliRunner:
         self.inline_instruction = config.get("inline_instruction", "Return one Harness Control JSON result. Follow the approved phase scope.\n")
         self.collect_usage = bool(config.get("collect_usage", False))
         self.last_usage = {}
+        self.last_usage_detail = {}
         # Set per invocation by the caller; last_session_id is read back after run().
         self.resume_session_id = ""
         self.last_session_id = ""
@@ -52,7 +104,8 @@ class CodexCliRunner:
         self.model_config = deepcopy({key: config[key] for key in ("model", "effort", "routing") if key in config})
         self.last_selection = {}
         self.sandbox = config.get("sandbox", "workspace-write")
-        self.approval = config.get("approval", "never")
+        if "approval" in config and config["approval"] != APPROVAL_POLICY:
+            raise DomainError(ErrorCode.POLICY_VIOLATION, "Codex 승인 정책은 never로 고정되어 있어 바꿀 수 없습니다.")
         self.skip_git_repo_check = bool(config.get("skip_git_repo_check", True))
         self.extra_args = list(config.get("extra_args", []))
         self.add_dirs = [resolve_project_path(path) for path in config.get("add_dirs", [])]
@@ -61,11 +114,14 @@ class CodexCliRunner:
         # --mcp-config) into `codex exec` as `-c mcp_servers.*` config overrides so
         # both runners see the same MCP servers. Disable with codex_cli.inject_shared_mcp=false.
         self.inject_shared_mcp = bool(config.get("inject_shared_mcp", True))
-        self._exec_help: str | None = None
         self._known_mcp_names: set[str] | None = None
 
     def run(self, task: Task, agent: AgentConfig, step: PipelineStep, prompt: str) -> str:
+        # Before anything runs (mcp list) or is created (the output file).
+        check_extra_args(self.extra_args)
         self.last_usage = {}
+        self.last_usage_detail = {}
+        self.call_started = False  # True once the provider process exists (a call that counts).
         self.last_session_id = ""
         self.last_selection = select_model(self.model_config, task.to_dict(), step.step_id)
         self.ensure_required_mcp_servers(step)
@@ -80,7 +136,15 @@ class CodexCliRunner:
         ) as output_file:
             codex_output_path = Path(output_file.name)
 
+        try:
+            return self._run_with_output(task, step, instruction, codex_output_path)
+        finally:
+            codex_output_path.unlink(missing_ok=True)  # whatever happens after it was made (D16)
+
+    def _run_with_output(self, task, step, instruction, codex_output_path):
         if self.resume_session_id:
+            if not valid_session(self.resume_session_id):
+                raise DomainError(ErrorCode.POLICY_VIOLATION, "이어하기 대화 ID 형식이 올바르지 않아 실행하지 않았습니다.")
             # `exec resume` has no -C, --sandbox or --add-dir: the process cwd selects the
             # workspace and config overrides carry the same sandbox.
             command = [
@@ -90,6 +154,8 @@ class CodexCliRunner:
                 self.resume_session_id,
                 "-c",
                 "sandbox_mode=" + _toml_scalar(self.sandbox),
+                "-c",
+                "approval_policy=" + _toml_scalar(APPROVAL_POLICY),
                 "--output-last-message",
                 str(codex_output_path),
             ]
@@ -104,13 +170,13 @@ class CodexCliRunner:
                 str(self.workspace_path),
                 "--sandbox",
                 self.sandbox,
+                "-c",
+                "approval_policy=" + _toml_scalar(APPROVAL_POLICY),
                 "--output-last-message",
                 str(codex_output_path),
             ]
             for path in self.add_dirs:
                 command.extend(["--add-dir", str(path)])
-        if self.approval and self.supports_exec_option("--ask-for-approval"):
-            command.extend(["--ask-for-approval", self.approval])
         if self.last_selection["model"]:
             command.extend(["--model", self.last_selection["model"]])
         if self.last_selection["effort"]:
@@ -127,75 +193,31 @@ class CodexCliRunner:
         command.extend(self.extra_args)
         command.append("-" if self.stdin_prompt else instruction)
 
-        if getattr(self, "lease_config", None):
-            import sys
+        from agent_dev.runners import process as lifecycle
 
-            from agent_dev.adapters import process_guard
-            grant = self.lease_config
-            command = [sys.executable, process_guard.__file__, "--parent", str(os.getpid()),
-                       "--db", grant["db"], "--resource", grant["resource"],
-                       "--holder", grant["holder"], "--token", str(grant["token"]), "--", *command]
+        live = getattr(self, "live_log", None)
+        # Codex reads extra input from a stdin that is not a terminal until it ends; without a
+        # prompt on stdin it gets none (DEVNULL) so an app without a terminal never waits there.
+        run = lifecycle.launch(
+            self, command, kind="codex_cli", task_id=task.task_id, phase=step.step_id,
+            input_text=instruction if self.stdin_prompt else None,
+            on_line=live.write if live is not None else None,
+        )  # fmt: skip
+        stdout, stderr = run.stdout, run.stderr
 
-        process = subprocess.Popen(
-            windows_command(command),
-            env=isolated_environment(self.process_env),
-            cwd=self.workspace_path,
-            text=True, encoding="utf-8", errors="replace",
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            **({"stdin": subprocess.PIPE} if self.stdin_prompt else {}),
-        )
-        registry = ProcessRegistry(Path(self.process_registry_path)) if self.process_registry_path else ProcessRegistry()
-        registry.register(
-            task_id=task.task_id,
-            phase=step.step_id,
-            pid=process.pid,
-            command=command,
-            kind="codex_cli",
-        )
-        try:
-            live = getattr(self, "live_log", None)
-            if live is not None:
-                from agent_dev.runners.common import stream_communicate
-
-                stdout, stderr = stream_communicate(
-                    process, instruction if self.stdin_prompt else None, self.timeout_seconds, live.write
-                )
-            else:
-                stdout, stderr = process.communicate(timeout=self.timeout_seconds, **({"input": instruction} if self.stdin_prompt else {}))
-        except subprocess.TimeoutExpired:
-            # Give the lease supervisor a chance to terminate the provider tree.
-            process.terminate()
-            try:
-                process.communicate(timeout=5)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.communicate()
-            raise
-        except KeyboardInterrupt:
-            process.terminate()
-            try:
-                process.communicate(timeout=5)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.communicate()
-            raise
-        finally:
-            registry.unregister(process.pid)
-
-        output_text = read_optional_text(codex_output_path).strip()
-        codex_output_path.unlink(missing_ok=True)
+        # Usage first: reading the answer file may fail after the provider already counted tokens.
         if self.collect_usage:
-            from agent_dev.runners.usage import codex_session, codex_usage
+            from agent_dev.runners.usage import codex_session
 
-            self.last_usage = codex_usage(stdout)
-            self.last_session_id = codex_session(stdout) if process.returncode == 0 else ""
-        if process.returncode != 0:
+            self._keep_usage(stdout)
+            self.last_session_id = codex_session(stdout) if run.returncode == 0 else ""
+        output_text = read_optional_text(codex_output_path).strip()
+        if run.returncode != 0:
             message = "\n".join(
                 [
                     "Codex CLI execution failed.",
                     f"Command: {' '.join(command[:2])} ...",
-                    f"Return Code: {process.returncode}",
+                    f"Return Code: {run.returncode}",
                     "stdout:",
                     stdout.strip() or "(empty)",
                     "stderr:",
@@ -210,6 +232,17 @@ class CodexCliRunner:
                 raise CodexResumeUnavailableError(message)
             raise RuntimeError(message)
         return output_text or stdout.strip()
+
+    def _keep_usage(self, stdout):
+        """Usage the provider reported in ``stdout`` (turn events), also of a failed run."""
+        if isinstance(stdout, bytes):
+            stdout = stdout.decode("utf-8", "replace")
+        if not self.collect_usage or not stdout:
+            return
+        from agent_dev.runners.usage import codex_detail, codex_usage
+
+        self.last_usage = codex_usage(stdout)
+        self.last_usage_detail = codex_detail(stdout, self.last_selection.get("model", ""))
 
     def ensure_required_mcp_servers(self, step: PipelineStep) -> None:
         ensure_mcp_servers(
@@ -257,20 +290,6 @@ class CodexCliRunner:
             names = set()
         self._known_mcp_names = names
         return names
-
-    def supports_exec_option(self, option: str) -> bool:
-        if self._exec_help is None:
-            completed = subprocess.run(
-                windows_command([self.command, "exec", "--help"]),
-                cwd=self.workspace_path,
-                env=isolated_environment(self.process_env),
-                timeout=30,
-                text=True, encoding="utf-8", errors="replace",
-                capture_output=True,
-                check=False,
-            )
-            self._exec_help = f"{completed.stdout}\n{completed.stderr}"
-        return option in self._exec_help
 
 
 def read_shared_mcp_servers() -> dict:

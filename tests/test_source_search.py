@@ -57,7 +57,7 @@ def test_filename_mode_and_path_filter(root):
     search = service(root)
     assert paths(search.search("source", "a.py")) == [("src/a.py", None)]
     assert paths(search.search("source", "hello", mode="content", path="src/b")) == [("src/b/z.txt", 1)]
-    assert SourceExplorer(root).search("source", "a.py")["results"][0]["path"] == "src/a.py"
+    assert SourceSearch(SourceExplorer(root)).search("source", "a.py")["results"][0]["path"] == "src/a.py"
 
 
 def test_exclusions_secret_and_skip_reasons(root):
@@ -338,7 +338,13 @@ def test_folder_near_the_scan_cap_pages_within_budget(root):
     assert len(page["results"]) == 100 and page["reason"] == "results"
     assert scans == ["src/huge"]
     content = bounded(lambda: search.search("source", "needle", mode="content", path="src/huge"))
-    assert content["files_scanned"] == 50 and content["reason"] in {"files", "deadline"}
+    # The 50-file cap stops the scan, unless the 2-second deadline comes first (a loaded or
+    # traced run): then it stops early with that reason, never beyond the cap (T-91).
+    assert content["reason"] in {"files", "deadline"}
+    if content["reason"] == "files":
+        assert content["files_scanned"] == 50
+    else:
+        assert 1 <= content["files_scanned"] <= 50
 
 
 def test_nested_pinned_profile_keeps_outer_pin_and_threads_isolated(root):

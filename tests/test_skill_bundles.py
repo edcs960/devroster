@@ -271,6 +271,27 @@ def test_approved_skills_freezes_cached_skills_per_node(patched_store):
     assert approved_skills({"skills": {}}) == {}
 
 
+def test_a_raised_limit_widens_new_approvals_only(patched_store, monkeypatch):
+    """T-29 (D-27): an approved snapshot keeps the list frozen under the old limit; prompts never
+    re-apply limits, and only a new approval gets the wider list."""
+    from agent_dev.adapters.workflow_runtime import approved_skills
+    from agent_dev.domain import skill_selection
+
+    patched_store.ensure(["alpha", "beta"])
+    resolved = {
+        "skills": {"bundles": ["core", "web-react"], "roles": {"developer-frontend": ["alpha"]}},
+        "repositories": {},
+        "workflow_graph": {"nodes": [{"id": "fe", "kind": "role", "role_id": "developer-frontend"}]},
+    }
+    monkeypatch.setattr(skill_selection, "NODE_SKILLS", 1)  # the limit when the task was approved
+    frozen = approved_skills(resolved)
+    assert frozen["nodes"] == {"fe": ["alpha"]}
+    monkeypatch.setattr(skill_selection, "NODE_SKILLS", 2)  # raised later
+    old = dict(resolved, approved_skills=frozen)
+    assert [item["name"] for item in prompt_skills(old, "fe")] == ["alpha"]
+    assert approved_skills(resolved)["nodes"] == {"fe": ["alpha", "beta"]}
+
+
 def test_prompt_skills_drops_altered_cache(patched_store):
     from agent_dev.adapters.workflow_runtime import approved_skills
 

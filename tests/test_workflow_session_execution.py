@@ -348,3 +348,40 @@ def test_sections_after_an_issue_are_not_repaired(runtime):
     runner = StopsAtIssue(issue={"developer": ISSUE})
     runtime.execute("DAG", "run", runner=runner)
     assert all("repair" not in str(call) for call in runner.calls)
+
+
+class DetailedMerging(Merging):
+    """Every paid answer carries a detailed usage record with its own input count."""
+
+    def execute(self, request):
+        from dataclasses import replace
+
+        from agent_dev.domain import usage_record as record
+
+        result = super().execute(request)
+        tokens = result.usage.get("input_tokens")
+        if not tokens:
+            return result
+        part = record.part("claude_cli", "m", observed=True, input_reported=tokens, output=1)
+        return replace(result, usage_detail=record.detail(record.call("claude_cli", "usage", [part])))
+
+
+def usage_events(runtime):
+    return [
+        json.loads(r["payload_json"])
+        for r in runtime.store.db.rows("SELECT payload_json FROM events WHERE aggregate_id='DAG' AND kind='RunnerUsage'")
+    ]
+
+
+@pytest.mark.parametrize(("repair_works", "inputs"), [(True, [7, 3]), (False, [7, 3, 7])])
+def test_the_detailed_record_follows_the_paid_usage(runtime, repair_works, inputs):
+    prepare(runtime, graph())
+    runtime.execute("DAG", "run", runner=DetailedMerging(repair_works=repair_works))
+    events = usage_events(runtime)
+    planner = next(u for u in events if u["phase_id"] == "planner")
+    calls = planner["usage_detail"]["calls"]
+    assert [c["parts"][0]["input"] for c in calls] == inputs  # session, repair(, own run)
+    assert planner["usage"]["input_tokens"] == sum(inputs)
+    if repair_works:  # A session member that did not pay carries no record.
+        architect = next(u for u in events if u["phase_id"] == "architect")
+        assert "usage_detail" not in architect and architect["usage"] == {}

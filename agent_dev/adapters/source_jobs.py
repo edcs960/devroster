@@ -42,6 +42,10 @@ class SourceJobs:
 
     def start(self, module):
         self.access._module(module)
+        from agent_dev.adapters.secrets import require_readable
+
+        # D-20: captured files are stored masked with the full list (the one that passed the check).
+        self.access.secrets = tuple(set(self.access.secrets) | set(require_readable(self.access.setup.config)))
         binary = shutil.which("graphify")
         if not binary:
             return {

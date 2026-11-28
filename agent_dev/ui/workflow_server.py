@@ -31,7 +31,9 @@ class WorkflowWeb:
     @property
     def service(self) -> WorkflowDefinitions:
         if self._service is None:
-            self._service = WorkflowDefinitions(self.root)
+            from agent_dev.adapters.workflow_services import definitions
+
+            self._service = definitions(self.root)
         return self._service
 
     def read_service(self):
@@ -131,7 +133,15 @@ class WorkflowWeb:
                 elif operation == "export":
                     result = service.export(project, workflow, version)
                 elif operation in {"execution", "executionstate", "execution-state"}:
-                    result = service.execution_state(query.get("task_id", [""])[0])
+                    task_id = query.get("task_id", [""])[0]
+                    try:
+                        result = service.execution_state(task_id)
+                    except DomainError as exc:
+                        # T-24 K5: screens ask with optional=1; a task not prepared yet has no run
+                        # record, which is a normal empty state there (the CLI keeps the error).
+                        if query.get("optional") != ["1"] or exc.code != ErrorCode.APPROVAL_REQUIRED:
+                            raise
+                        result = {"task_id": task_id, "empty": True}
                 else:
                     self.send(handler, {"error": "NOT_FOUND"}, status=404)
                     return

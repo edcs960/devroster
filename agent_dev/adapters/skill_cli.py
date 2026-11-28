@@ -5,7 +5,13 @@ from pathlib import Path
 from agent_dev.adapters.project_setup import ProjectSetup
 from agent_dev.adapters.skill_store import SkillStore, cache_root, catalog, detect
 from agent_dev.domain.errors import DomainError, ErrorCode
-from agent_dev.domain.skill_selection import repository_skills, sanitize, suggest
+from agent_dev.domain.skill_selection import (
+    apply_limits,
+    repository_skills,
+    role_candidates,
+    sanitize,
+    suggest,
+)
 
 
 def _profile(root):
@@ -47,6 +53,7 @@ def listing():
             name: {
                 "description": bundle["description"],
                 "skills": [n for n, s in data["skills"].items() if name in s["bundles"]],
+                "selectable": bundle.get("selectable", True),
             }
             for name, bundle in data["bundles"].items()
         },
@@ -56,6 +63,15 @@ def listing():
                 "roles": skill["roles"],
                 "source": skill["source"],
                 "license": data["sources"][skill["source"]]["license"],
+                # pinned: upstream folder at a fixed commit and digest; adapter: reviewed local
+                # copy of an upstream skill; devroster: written for DevRoster.
+                "origin": "pinned"
+                if not data["sources"][skill["source"]].get("local")
+                else "adapter"
+                if skill.get("adapted_from")
+                else "devroster",
+                "note": skill.get("note", ""),
+                "needs": skill.get("needs", []),
             }
             for name, skill in data["skills"].items()
         },
@@ -104,12 +120,13 @@ def _plan(root):
         module: repository_skills(data, settings, module) if settings else []
         for module in repositories
     }
-    return project_id, version, repositories, plan, data
+    return project_id, version, repositories, plan, data, settings
 
 
 def status(root):
-    project_id, version, repositories, plan, data = _plan(root)
+    project_id, version, repositories, plan, data, settings = _plan(root)
     store = SkillStore(cache_root(), data)
+    cached = {}
     return {
         "project_id": project_id,
         "profile_version": version,
@@ -117,10 +134,34 @@ def status(root):
             module: {
                 "path": str(path),
                 "skills": store.status(path, _union(repositories, plan, path)),
+                "limits": _limits(data, settings, store, module, cached),
             }
             for module, path in repositories.items()
         },
     }
+
+
+def _limits(data, settings, store, module, cached):
+    """Per role, the skills the per-node limit leaves out in this module, by the run's rule:
+    only cached (verified) skills are candidates, so the list is exact after a sync."""
+    from agent_dev.domain.role_policy import ROLES
+
+    if not settings:
+        return {}
+
+    def description(name):
+        if name not in cached:
+            cached[name] = store.description(name) if store.cached(name) else None
+        return cached[name]
+
+    result = {}
+    for role in sorted(ROLES | set(settings.get("roles", {}))):
+        names = [n for n in role_candidates(data, settings, role, module) if description(n) is not None]
+        kept, _ = apply_limits(role, names, {n: description(n) or "" for n in names})
+        omitted = [n for n in names if n not in kept]
+        if omitted:
+            result[role] = omitted
+    return result
 
 
 def _union(repositories, plan, path):
@@ -130,7 +171,7 @@ def _union(repositories, plan, path):
 
 def sync(root, *, dry_run=False):
     """Install each repository's selected skills; managed skills no longer selected are removed."""
-    project_id, version, repositories, plan, data = _plan(root)
+    project_id, version, repositories, plan, data, _ = _plan(root)
     if dry_run:
         return {"project_id": project_id, "profile_version": version, "plan": plan}
     store = SkillStore(cache_root(), data)

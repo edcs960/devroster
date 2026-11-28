@@ -8,7 +8,7 @@ from typing import NoReturn
 from urllib.parse import urlencode, urlsplit, urlunsplit
 
 from agent_dev.adapters.mcp_client import request_remote
-from agent_dev.adapters.project_setup import atomic_json
+from agent_dev.core.io import atomic_json
 from agent_dev.domain.errors import DomainError, ErrorCode
 
 
@@ -46,7 +46,70 @@ class IntegrationOAuth:
             return ""
         if row.get("expires_at", 0) <= time.time() + 30:
             return ""
+        if "vault" in row:
+            from agent_dev.adapters import os_vault
+
+            try:
+                return os_vault.reveal_value(row["vault"])
+            except os_vault.VaultError:
+                return ""  # Read as "not authenticated": signing in again stores a new token.
         return row.get("access_token", "")
+
+    def _stored(self, key):
+        import json
+
+        path = self.path(key)
+        if not path.is_file() or path.is_symlink():
+            return None
+        try:
+            row = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        return row if isinstance(row, dict) else None
+
+    def protect_existing(self):
+        """Move access tokens still written in this workspace's OAuth files to the OS store."""
+        from agent_dev.adapters import os_vault
+
+        report = {"moved": 0, "left": 0}
+        directory = self.path("x").parent
+        if not directory.is_dir():
+            return report
+        for path in sorted(directory.glob("*.json")):
+            row = self._stored(path.stem)
+            if not row or not isinstance(row.get("access_token"), str):
+                continue
+            entry = os_vault.protect_value(f"DevRoster/oauth/{path.stem}", row["access_token"])
+            if entry is None:
+                report["left"] += 1
+                continue
+            stored = {k: v for k, v in row.items() if k != "access_token"}
+            try:
+                atomic_json(path, dict(stored, vault=entry))
+            except BaseException:
+                os_vault.forget_value(entry)
+                raise
+            report["moved"] += 1
+        return report
+
+    def storage_report(self):
+        from agent_dev.adapters import os_vault
+
+        report = {"file": 0, "protected": 0, "unreadable": 0}
+        directory = self.path("x").parent
+        if not directory.is_dir():
+            return report
+        for path in sorted(directory.glob("*.json")):
+            row = self._stored(path.stem) or {}
+            if isinstance(row.get("access_token"), str):
+                report["file"] += 1
+            elif os_vault.is_entry(row.get("vault")):
+                try:
+                    os_vault.reveal_value(row["vault"])
+                    report["protected"] += 1
+                except os_vault.VaultError:
+                    report["unreadable"] += 1
+        return report
 
     def start(self, row, redirect_uri):
         client_id = row.get("oauth_client_id", "")
@@ -182,17 +245,22 @@ class IntegrationOAuth:
             expires = min(float(token.get("expires_in", 3600)), 86400 * 30)
         except (TypeError, ValueError):
             reject("OAuth token 만료 정보를 확인해주세요.")
-        from agent_dev.adapters.project_setup import private_directory
+        from agent_dev.adapters import os_vault
+        from agent_dev.core.io import private_directory
 
         private_directory(self.path(pending["id"]).parent)
-        atomic_json(
-            self.path(pending["id"]),
-            {
-                "access_token": token["access_token"],
-                "expires_at": time.time() + expires,
-                "resource": pending["resource"],
-            },
-        )
+        previous = (self._stored(pending["id"]) or {}).get("vault")
+        entry = os_vault.protect_value(f"DevRoster/oauth/{pending['id']}", token["access_token"])
+        stored = {"expires_at": time.time() + expires, "resource": pending["resource"]}
+        try:
+            atomic_json(
+                self.path(pending["id"]),
+                dict(stored, vault=entry) if entry is not None else dict(stored, access_token=token["access_token"]),
+            )
+        except BaseException:
+            os_vault.forget_value(entry)
+            raise
+        os_vault.forget_value(previous)
         return {
             "connection_id": pending["id"],
             "authenticated": True,

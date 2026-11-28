@@ -107,7 +107,7 @@ def test_unsaved_workflow_draft_cannot_apply_previous_version():
     if not shutil.which("node"):
         pytest.skip("Node required for Workflow DOM interaction regression.")
     root = Path(__file__).parents[1]
-    subprocess.run(
+    result = subprocess.run(
         [
             "node",
             str(Path(__file__).with_name("workflow_ui_regression.js")),
@@ -117,6 +117,8 @@ def test_unsaved_workflow_draft_cannot_apply_previous_version():
         capture_output=True,
         text=True, encoding="utf-8", errors="replace",
     )
+    # Node exits 0 when a pending promise never settles: the last step must have printed.
+    assert "Workflow layout editor interactions passed" in result.stdout, result.stdout + result.stderr
 
 
 def test_validation_errors_carry_node_and_field_location(web):

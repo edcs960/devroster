@@ -5,9 +5,10 @@
   const errText = error => globalThis.DevRosterUI ? globalThis.DevRosterUI.errorMessage(error) : (error?.message || String(error));
   const $ = id => document.getElementById(id);
   const stale = Symbol('superseded');
+  let reviewTabs = null;  // set before load(); see the end of this file
   const statusLabels = {A: '추가', M: '수정', D: '삭제', R: '이름 변경', C: '복사', T: '형식 변경'};
   const stateLabels = {open: '처리 필요', resolved: '처리됨', stale: '코드 변경됨'};
-  let token = '', task = '', generation = 0, data = null, selected = null, anchor = null;
+  let token = '', task = '', generation = 0, data = null, selected = null, anchor = null, signalCounts = new Map();
   const node = (tag, value, className) => {
     const el = document.createElement(tag);
     if (value !== undefined) el.textContent = value;
@@ -30,6 +31,9 @@
     return body;
   }
   function notice(text) { $('review-notice').textContent = text; $('review-notice').hidden = !text; }
+  // Success is a toast (T-24 K27). #review-notice keeps its standing warnings (partial view, changed
+  // digest): a success never clears them.
+  function done(text) { if (globalThis.DevRosterUI) return globalThis.DevRosterUI.toast(text); const kept = $('review-notice').textContent; notice(kept ? kept + ' · ' + text : text); }
   function failure(error, form) {
     if (error === stale) return;
     const text = (error.status === 409 ? '내용이 바뀌었습니다. 새로고침 후 다시 확인해주세요. ' : '') + errText(error);
@@ -62,7 +66,10 @@
           button.type = 'button';
           const current = selected && selected.module === module.id && selected.stage === stage && selected.path === file.path;
           button.setAttribute('aria-current', String(Boolean(current)));
-          button.append(node('span', file.status, 'file-status'), node('span', file.old_path ? `${file.old_path} → ${file.path}` : file.path));
+          const name = node('span', file.old_path ? `${file.old_path} → ${file.path}` : file.path, 'file-name');
+          const warned = signalCounts.get(module.id + '\n' + file.path);
+          if (warned) name.append(node('span', `테스트 경고 ${warned}`, 'file-signal'));
+          button.append(node('span', file.status, 'file-status'), name);
           button.title = statusLabels[file.status] || file.status;
           button.addEventListener('click', () => openFile(module.id, stage, file.path));
           group.append(button);
@@ -75,19 +82,26 @@
   function threadsFor(file) {
     return data.threads.filter(t => t.anchor.module === file.module && t.anchor.stage === file.stage && t.anchor.path === file.path);
   }
+  let openSeq = 0;  // the latest file opened wins; an earlier file's late answer is dropped
   async function openFile(module, stage, path) {
-    const g = generation;
+    const g = generation, seq = ++openSeq;
     selected = {module, stage, path};
     anchor = null;
     $('comment-form').hidden = true;
     renderFiles();
     $('diff-title').textContent = path;
+    $('diff-badge').replaceChildren();
     $('diff-meta').textContent = '불러오는 중…';
     $('diff-body').replaceChildren();
     try {
       const params = new URLSearchParams({task, module, stage, path});
       const diff = await request('diff?' + params, undefined, g);
+      if (seq !== openSeq) return;
       if (diff.review_digest !== data.review_digest) notice('목록을 불러온 뒤 변경 내용이 바뀌었습니다. 새로고침해주세요.');
+      // T-24 K11: which comparison this diff is (per stage) and whether it is newer than the list.
+      const base = (data.modules.find(m => m.id === module)?.base_commit || '').slice(0, 12);
+      const range = {committed: `기준 ${base || '?'} → HEAD`, staged: 'HEAD → 스테이징', unstaged: '스테이징 → 작업본', untracked: '새 파일(추적 전)'}[stage] || stage;
+      $('diff-badge').replaceChildren(globalThis.DevRosterUI.viewerBadge({kind: 'diff', target: module + ' · ' + path, revision: range, digest: diff.review_digest, digestLabel: '검토 digest', stale: diff.review_digest !== data.review_digest ? '목록을 불러온 뒤 변경 내용이 바뀜' : false}));
       $('diff-meta').textContent = [data.stages[stage], statusLabels[diff.status] || diff.status, diff.binary ? '바이너리 파일 · 내용 생략' : '', diff.truncated ? '크기 한도로 일부만 표시' : ''].filter(Boolean).join(' · ');
       const lines = new Set(threadsFor(diff).map(t => t.anchor.side + ':' + t.anchor.line));
       if (!diff.hunks.length) $('diff-body').append(node('p', diff.binary ? '바이너리 변경은 내용을 표시하지 않습니다.' : '표시할 줄 변경이 없습니다.', 'review-meta'));
@@ -107,6 +121,7 @@
         $('diff-body').append(block);
       }
     } catch (error) {
+      if (seq !== openSeq) return;
       $('diff-meta').textContent = '';
       failure(error);
     }
@@ -172,7 +187,9 @@
     const approved=document.querySelector('input[name=decision][value=approved]');
     approved.disabled=!!reason;
     $('decision-reason').textContent=reason;
-    $('decision-form').querySelector('button[type=submit]').disabled=approved.checked&&!!reason;
+    const submit=$('decision-form').querySelector('button[type=submit]');
+    submit.disabled=approved.checked&&!!reason;
+    if(submit.disabled&&document.activeElement===submit){$('decision-form').tabIndex=-1;$('decision-form').focus({preventScroll:true});}
   }
   $('decision-form').addEventListener('change',()=>syncDecision());
   async function loadEvidence(g) {
@@ -186,11 +203,95 @@
       card.append(node('strong', proof.current ? '현재 변경에 대한 검증 통과' : '현재 검증 근거 없음'), node('p', proof.reason, 'review-meta'));
       for (const gate of proof.gates || []) card.append(node('p', `${gate.gate}: ${gate.passed ? '통과' : '실패'}${gate.required ? ' · 필수' : ''}`, 'review-meta'));
       box.replaceChildren(card);
+      // Commits on the task branch that DevRoster's publish did not make (D-19: warning only).
+      const foreign = $('foreign-commits'), modules = Object.entries(evidence.foreign_commits || {});
+      foreign.replaceChildren(); foreign.hidden = !modules.length;
+      for (const [module, info] of modules) {
+        if (info.error) { foreign.append(node('p', `${module}: ${info.error}`, 'review-meta')); continue; }
+        foreign.append(node('strong', `${module}: 작업 브랜치에 DevRoster가 만들지 않은 커밋 ${info.count}개${info.truncated ? ' 이상' : ''}`));
+        foreign.append(node('p', '검증 명령·훅·수동 커밋이나 기본 브랜치 반영으로 생긴 커밋입니다. 게시하면 함께 올라갑니다. 막지는 않습니다.', 'review-meta'));
+        const list = node('ul');
+        for (const c of info.commits) list.append(node('li', `${c.sha} ${c.subject}`));
+        foreign.append(list);
+      }
       const publish = $('publish');
       publish.replaceChildren();
       for (const row of evidence.publish) publish.append(node('p', `${row.repository} · PR ${row.pr_number || '없음'} · CI ${row.ci_state} · 병합 ${row.merge_state}. ${row.note}`, 'review-meta'));
     } catch (error) {
       if (error !== stale) {syncDecision('검증 근거를 불러오지 못했습니다. 새로고침해주세요.');box.replaceChildren(node('p', '검증 근거를 불러오지 못했습니다: ' + errText(error), 'review-meta'));}
+    }
+  }
+  // Test-weakening signals (domain/weakening_signals.py): warnings only, never a gate.
+  const STAGE_ORDER = ['untracked', 'unstaged', 'staged', 'committed'];
+  const SIGNAL_HINTS = {
+    assertions_reduced: 'assert를 helper로 묶었거나 여러 테스트를 하나로 합쳤다면 리팩터링일 수 있습니다.',
+    tests_removed: '이름만 바꿨다면 무시해도 됩니다.',
+    assertions_moved: '같은 assert가 다른 파일에 새로 생겼습니다. 옮긴 것이 맞는지 확인하세요.',
+    test_file_moved: '이 파일의 assert 대부분이 다른 파일에 새로 생겼습니다.',
+    test_config_changed: '테스트를 고르거나 빼는 설정일 수 있습니다. 내용은 판단하지 않습니다.',
+    code_wrapped_in_comment: '주석 안에 든 테스트는 실행되지 않습니다. 새 설명 주석만 고쳤다면 무시해도 됩니다.',
+    incomplete: '검토 한도 때문에 일부 테스트 파일을 읽지 않았습니다.',
+  };
+  function latestStage(module, path) {
+    const files = (data.modules.find(m => m.id === module)?.files || []).filter(f => f.path === path);
+    return STAGE_ORDER.find(stage => files.some(f => f.stage === stage));
+  }
+  function signalDetail(item) {
+    const parts = [];
+    if (item.removed !== undefined && item.added !== undefined) parts.push(`삭제 ${item.removed}개 · 추가 ${item.added}개`);
+    else if (item.removed !== undefined) parts.push(`assert ${item.removed}개`);
+    if (item.moved) parts.push(`다른 파일에서 찾은 assert ${item.moved}개`);
+    if (item.count) parts.push(`${item.count}곳`);
+    if (item.unchecked) parts.push(`읽지 않은 테스트 파일 ${item.unchecked}개`);
+    if (item.names?.length) parts.push('없어진 테스트: ' + item.names.join(', '));
+    if (item.added_names?.length) parts.push('이 파일에 새로 생긴 테스트: ' + item.added_names.join(', '));
+    if (item.moved_to?.length) parts.push('옮긴 곳: ' + item.moved_to.join(', '));
+    return parts.join(' · ');
+  }
+  function renderSignals(result) {
+    const list = $('test-signals-list');
+    list.replaceChildren();
+    signalCounts = new Map();
+    for (const item of result.items) {
+      if (item.level === 'warning' && item.path) signalCounts.set(item.module + '\n' + item.path, (signalCounts.get(item.module + '\n' + item.path) || 0) + 1);
+      const li = node('li', undefined, 'test-signal'); li.dataset.level = item.level;
+      li.append(node('strong', `${item.level === 'warning' ? '경고' : '참고'} · ${item.label}`));
+      if (item.path) li.append(node('p', `${item.module} · ${item.old_path && item.old_path !== item.path ? item.old_path + ' → ' : ''}${item.path}`, 'review-meta'));
+      const detail = signalDetail(item);
+      if (detail) li.append(node('p', detail));
+      if (SIGNAL_HINTS[item.kind]) li.append(node('p', SIGNAL_HINTS[item.kind], 'review-meta'));
+      if (item.examples.length) {
+        const more = node('details'), lines = node('ol');
+        more.append(node('summary', `바뀐 줄 ${item.examples.length}개 보기`));
+        for (const example of item.examples) {
+          const row = node('li');
+          row.append(node('span', `${example.side === 'old' ? '이전' : '현재'} ${example.line}: `, 'review-meta'), node('code', example.text));
+          lines.append(row);
+        }
+        more.append(lines); li.append(more);
+      }
+      const stage = item.path && latestStage(item.module, item.path);
+      if (stage) {
+        const open = node('button', '변경 보기', 'secondary test-signal-open'); open.type = 'button';
+        open.setAttribute('aria-label', `${item.path} 변경 보기`);
+        open.addEventListener('click', () => openFile(item.module, stage, item.path));
+        li.append(open);
+      }
+      list.append(li);
+    }
+    const tail = [!result.complete && '일부만 검사', result.truncated && '신호가 많아 일부만 표시'].filter(Boolean).join(' · ');
+    $('test-signals-summary').textContent = (!result.items.length
+      ? (result.checked ? `테스트 약화 신호 없음 (바뀐 테스트 파일 ${result.checked}개 검사)` : '바뀐 테스트 파일이 없습니다.')
+      : `경고 ${result.warnings}건 · 참고 ${result.notices}건 · 바뀐 테스트 파일 ${result.checked}개 검사`) + (tail ? ' · ' + tail : '');
+    renderFiles();
+  }
+  async function loadSignals(g) {
+    $('test-signals-summary').textContent = '테스트 변경을 확인하는 중…';
+    $('test-signals-list').replaceChildren();
+    try {
+      renderSignals(await request('test-signals?' + new URLSearchParams({task}), undefined, g));
+    } catch (error) {
+      if (error !== stale) $('test-signals-summary').textContent = '테스트 약화 경고를 불러오지 못했습니다: ' + errText(error);
     }
   }
   // Drift check (adapters/drift_check.py): approved requirements vs this task's scoped diff.
@@ -238,6 +339,8 @@
   });
   let previewData = null, prepared = null, session = null, shot = null, element = null;
   // Messages ending in "중…" mean the service or capture is still being prepared.
+  // The capture summary on this line stays; only a progress message ('…중…') is cleared after a success.
+  function clearProgress() { if ($('preview-status').textContent.endsWith('중…')) previewStatus(''); }
   function previewStatus(text) { $('preview-status').textContent = text; DevRosterProgress.busyAfter($('preview-status'), text.endsWith('중…'), '미리보기 준비 중'); }
   async function loadPreview(g) {
     try {
@@ -255,13 +358,82 @@
     if (!session && previewData.sessions[0] && previewData.sessions[0].process_lost) previewStatus('DevRoster가 다시 시작되어 이전에 시작한 미리보기 서비스가 종료되었습니다. 서비스를 다시 시작해주세요.');
     if (!previewData.browser_available) previewStatus('설치된 브라우저 실행기가 설정되지 않아 캡처할 수 없습니다. 변경 검토와 Studio 목업 검토는 계속 사용할 수 있습니다.');
     threadList($('preview-threads'), previewData.threads, '아직 화면 코멘트가 없습니다.', thread => node('span', `${thread.anchor.path} · ${thread.anchor.element.testid || thread.anchor.element.text || thread.anchor.element.path}`, 'review-meta'));
-    $('preview-decisions').replaceChildren(...previewData.decisions.map(d => node('p', `${d.decision === 'approved' ? '화면 확정' : '수정 요청'} · ${d.actor} · ${d.current ? '최신 캡처 기준' : '이전 캡처 기준 (현재 결정 아님)'}${d.note ? ' · ' + d.note : ''}`, 'review-meta')));
+    $('preview-decisions').replaceChildren(...previewData.decisions.map(d => node('p', `${d.decision === 'approved' ? '화면 확정' : '수정 요청'} · ${d.actor} · ${d.current ? '최신 캡처 기준' : '이전 캡처 기준 (현재 결정 아님)'}${d.design ? ' · 비교한 확정 디자인 ' + d.design.approval_id.slice(0, 12) : ''}${d.note ? ' · ' + d.note : ''}`, 'review-meta')));
     const latest = previewData.captures.find(c => c.current);
     if (latest && (!shot || shot.id !== latest.id)) showCapture(await request('preview-detail?' + new URLSearchParams({task, capture: latest.id}), undefined, g));
-    else if (!latest) { shot = null; $('preview-capture-view').hidden = true; }
+    else if (!latest) { shot = null; $('preview-capture-view').hidden = true; compareShot(null); }
+  }
+  // T-28 4/4: approved designs frozen in this task, shown beside the latest capture.
+  const DESIGN_RECOVERY = '확정 디자인 기록 또는 이미지가 승인 뒤에 바뀌었거나 없습니다. 참고 자료 화면에서 다시 확정한 뒤 새 작업을 승인해주세요.';
+  let designs = [];
+  async function loadDesigns(g) {
+    designs = [];
+    $('preview-design').hidden = true;
+    $('preview-decision-design-label').hidden = true;
+    let result;
+    try { result = await request('designs?' + new URLSearchParams({task}), undefined, g); } catch (error) { return; }  // display only; decisions are checked by the server
+    designs = result.designs || [];
+    if (!designs.length) return;
+    const options = [];
+    for (const design of designs) {
+      const label = `${design.screens.length ? design.screens.join(', ') : '화면 연결 없음'} · ${design.provider} · ${design.content_digest.slice(0, 12)}`;
+      if (design.status !== 'ok' || !design.images.length) {
+        const option = new Option(label + (design.status !== 'ok' ? ' · 손상' : ' · 이미지 없음'), design.id + ':');
+        options.push(option);
+        continue;
+      }
+      design.images.forEach((name, i) => options.push(new Option(label + (design.images.length > 1 ? ` · 이미지 ${i + 1}` : ''), design.id + ':' + name)));
+    }
+    $('preview-design-select').replaceChildren(...options);
+    $('preview-design').hidden = false;
+    showDesign();
+  }
+  function selectedDesign() {
+    const [id, name] = ($('preview-design-select').value || ':').split(':');
+    const design = designs.find(d => d.id === id);
+    return design ? {design, name} : null;
+  }
+  function showDesign() {
+    const picked = selectedDesign(), image = $('preview-design-image'), warning = $('preview-design-warning');
+    const usable = Boolean(picked && picked.design.status === 'ok' && picked.name);
+    warning.hidden = !picked || usable;
+    warning.textContent = !picked || usable ? '' : picked.design.status !== 'ok' ? DESIGN_RECOVERY : '이 확정 디자인에는 화면 이미지가 없습니다. 구조로만 비교합니다.';
+    $('preview-design-width').disabled = !usable;
+    $('preview-decision-design-label').hidden = !usable;
+    image.hidden = !usable;
+    if (!usable) { image.removeAttribute('src'); $('preview-design-meta').textContent = ''; return; }
+    const option = $('preview-design-select').selectedOptions[0];
+    image.alt = '확정 디자인: ' + option.textContent;
+    image.src = '/api/review/design-image?' + new URLSearchParams({task, approval: picked.design.id, name: picked.name});
+    $('preview-design-meta').textContent = `출처 ${picked.design.provider} · digest ${picked.design.content_digest.slice(0, 12)} · 승인 ID ${picked.design.id.slice(0, 12)}`;
+  }
+  $('preview-design-select').addEventListener('change', showDesign);
+  $('preview-design-image').addEventListener('error', () => {
+    if (!$('preview-design-image').getAttribute('src')) return;
+    $('preview-design-image').hidden = true;
+    $('preview-design-warning').textContent = '확정 디자인 이미지를 불러오지 못했습니다. ' + DESIGN_RECOVERY;
+    $('preview-design-warning').hidden = false;
+    $('preview-design-width').disabled = true;
+    $('preview-decision-design-label').hidden = true;
+  });
+  $('preview-design-width').addEventListener('click', () => {
+    const width = $('preview-design-image').naturalWidth;
+    if (!width) { previewStatus('디자인 이미지를 불러온 뒤 다시 눌러주세요.'); return; }
+    const value = Math.min(1920, Math.max(320, width));
+    $('preview-width').value = String(value);
+    previewStatus(`캡처 너비를 ${value}px로 맞췄습니다. 디자인 이미지를 2배 배율로 내보냈다면 절반 폭(${Math.max(320, Math.round(width / 2))}px)으로 캡처하세요.`);
+  });
+  function compareShot(manifest) {
+    const image = $('preview-compare-shot');
+    image.hidden = !manifest;
+    $('preview-compare-empty').hidden = Boolean(manifest);
+    if (!manifest) { image.removeAttribute('src'); image.alt = ''; return; }
+    image.src = '/api/review/preview-screenshot?' + new URLSearchParams({task, capture: manifest.id});
+    image.alt = `${manifest.path} 구현 캡처 (${manifest.viewport.width}×${manifest.viewport.height})`;
   }
   function showCapture(manifest) {
     shot = manifest;
+    compareShot(manifest);
     element = null;
     $('preview-comment').hidden = true;
     $('preview-capture-view').hidden = false;
@@ -286,7 +458,25 @@
       button.addEventListener('click', choose);
       list.append(button);
     }
-    previewStatus(`캡처 ${new Date(manifest.created_at * 1000).toLocaleString('ko-KR')} · ${manifest.path} · 요소 ${manifest.elements.length}개${manifest.blocked_origins.length ? ' · 차단한 외부 요청 ' + manifest.blocked_origins.length + '개' : ''}`);
+    renderConsole(manifest);
+    const errors = Array.isArray(manifest.console) ? ` · 콘솔 오류 ${manifest.console_total || 0}개` : ' · 콘솔 오류 수집 전 캡처';
+    previewStatus(`캡처 ${new Date(manifest.created_at * 1000).toLocaleString('ko-KR')} · ${manifest.path} · 요소 ${manifest.elements.length}개${manifest.blocked_origins.length ? ' · 차단한 외부 요청 ' + manifest.blocked_origins.length + '개' : ''}${errors}`);
+  }
+  // T-18: the page's own text, shown as plain text only (no HTML, no links).
+  function renderConsole(manifest) {
+    const box = $('preview-console'), list = $('preview-console-list');
+    list.replaceChildren();
+    if (box.dataset.capture !== manifest.id) { box.open = false; box.dataset.capture = manifest.id; }  // a new capture starts closed
+    if (!Array.isArray(manifest.console)) { box.hidden = true; return; }
+    box.hidden = false;
+    $('preview-console-summary').textContent = `브라우저 콘솔 오류 ${manifest.console_total || 0}개` + (manifest.console_truncated ? ` (일부만 표시: ${manifest.console.length}종)` : '');
+    if (!manifest.console.length) { list.append(node('li', '오류가 없었습니다.')); return; }
+    for (const row of manifest.console) {
+      const item = node('li');
+      item.append(node('strong', (row.kind === 'exception' ? '처리되지 않은 예외' : '콘솔 오류') + (row.count > 1 ? ` × ${row.count}` : '')), node('code', row.text));
+      if (row.source) item.append(node('small', row.source));
+      list.append(item);
+    }
   }
   function selectElement(item) {
     element = item;
@@ -297,13 +487,17 @@
     $('preview-comment').hidden = false;
     $('preview-body').focus();
   }
+  // The preview panel is redrawn after an action (forms hide, the session block may go): focus lost
+  // with the pressed control goes back to the nearest remaining part of the preview (holdFocus).
   async function previewAction(action, payload, success, form) {
+    const restore = globalThis.DevRosterUI?.holdFocus ? globalThis.DevRosterUI.holdFocus(document.activeElement, ['#preview-path', '#preview-prepare button[type=submit]']) : () => {};
     try {
       const result = await request(action, payload);
       cleared(form);
       if (success) success(result);
       await loadPreview(generation);
     } catch (error) { failure(error, form); }
+    finally { restore(); }
   }
   async function load(keepFile = false) {
     if (!task) { $('review-empty').hidden = false; return; }
@@ -317,22 +511,26 @@
       data = await request('bootstrap?' + new URLSearchParams({task}), undefined, g);
       token = data.token;
       $('review-task').textContent = `${data.task.id} · ${data.task.title}`;
-      document.querySelector('.review-task-switch').open=false;$('review-layout').hidden = false; $('review-screen-tab').disabled=false;
+      document.querySelector('.review-task-switch').open=false;$('review-layout').hidden = false; $('review-screen-tab').disabled=false;reviewTabs?.refresh();
       $('refresh').hidden = false;
       if (!data.complete) notice('변경 내용이 검토 한도(파일 100개·1MiB)를 넘어 일부만 표시합니다. 이 상태에서는 승인할 수 없습니다.');
       if (!keepFile) selected = null;
+      signalCounts = new Map();
       renderFiles();
       renderThreads();
       renderDecisions();
       loadEvidence(g);
+      loadSignals(g);
       loadDrift(g);
       loadPreview(g);
+      loadDesigns(g);
       const first = data.modules.flatMap(m => m.files.map(f => [m.id, f.stage, f.path]))[0];
       if (selected) openFile(selected.module, selected.stage, selected.path);
       else if (first) openFile(...first);
-      else { $('diff-title').textContent = '변경 내용 없음'; $('diff-meta').textContent = ''; $('diff-body').replaceChildren(); }
+      else { openSeq++; $('diff-title').textContent = '변경 내용 없음'; $('diff-badge').replaceChildren(); $('diff-meta').textContent = ''; $('diff-body').replaceChildren(); }
     } catch (error) {
-      $('review-layout').hidden = true;$('review-screen-tab').disabled=true;
+      $('review-layout').hidden = true;$('review-screen-tab').disabled=true;reviewTabs?.refresh();
+      openSeq++; $('diff-badge').replaceChildren();
       failure(error);
     } finally {
       if (g === generation) $('review-loading').hidden = true;
@@ -350,13 +548,16 @@
   $('comment-form').addEventListener('submit', async event => {
     event.preventDefault();
     if (!anchor) return;
+    // The comment form is hidden when the file is drawn again: focus goes back to the diff.
+    const restore = globalThis.DevRosterUI?.holdFocus ? globalThis.DevRosterUI.holdFocus(document.activeElement, ['#diff-body']) : () => {};
     try {
       await request('comment', Object.assign({body: $('comment-body').value, review_digest: data.review_digest}, anchor));
       $('comment-body').value = '';
       await load(true);
       cleared(event.target);
-      notice('코멘트를 남겼습니다.');
+      done('코멘트를 남겼습니다.');
     } catch (error) { failure(error, event.target); }
+    finally { restore(); }
   });
   $('decision-form').addEventListener('submit', async event => {
     event.preventDefault();
@@ -367,7 +568,11 @@
       $('decision-note').value = '';
       await load(true);
       cleared(event.target);
-      notice(decision === 'approved' ? '현재 변경 내용에 대한 승인을 기록했습니다.' : '수정 요청을 기록했습니다.');
+      // The submit button is disabled while the evidence reloads, which drops focus to the page.
+      // The decision controls are locked again while the evidence reloads (after this point too),
+      // which drops focus to the page: keep it on the decision form itself, which stays usable.
+      if (document.activeElement === document.body || event.target.contains(document.activeElement) && document.activeElement.disabled) { event.target.tabIndex = -1; event.target.focus({preventScroll: true}); }
+      done(decision === 'approved' ? '현재 변경 내용에 대한 승인을 기록했습니다.' : '수정 요청을 기록했습니다.');
     } catch (error) { failure(error, event.target); }
   });
   $('preview-prepare').addEventListener('submit', async event => {
@@ -383,7 +588,7 @@
     if (!prepared) return;
     const mode = new FormData(event.target).get('mode');
     previewStatus(mode === 'launch' ? '서비스를 시작하고 준비 상태를 확인하는 중…' : '서비스에 연결하는 중…');
-    previewAction('preview-start', {service: prepared.service.id, mode, confirm_digest: prepared.confirm_digest}, () => { $('preview-confirm').hidden = true; previewStatus('연결했습니다. 화면 경로를 입력해 캡처하세요.'); });
+    previewAction('preview-start', {service: prepared.service.id, mode, confirm_digest: prepared.confirm_digest}, () => { $('preview-confirm').hidden = true; done('미리보기 서비스에 연결했습니다.'); previewStatus('화면 경로를 입력해 캡처하세요.'); });
   });
   $('preview-capture').addEventListener('submit', event => {
     event.preventDefault();
@@ -391,22 +596,24 @@
     previewStatus('화면을 캡처하는 중…');
     previewAction('preview-capture', {session_id: session.id, generation: session.generation, path: $('preview-path').value, viewport: {width: Number($('preview-width').value), height: Number($('preview-height').value)}}, result => { if (result.available) showCapture(result); else previewStatus(result.reason); });
   });
-  $('preview-stop').addEventListener('click', () => { if (session) previewAction('preview-stop', {session_id: session.id}, () => previewStatus('연결을 종료했습니다.')); });
+  $('preview-stop').addEventListener('click', () => { if (session) previewAction('preview-stop', {session_id: session.id}, () => { previewStatus(''); done('미리보기 연결을 종료했습니다.'); }); });
   $('preview-comment').addEventListener('submit', event => {
     event.preventDefault();
     if (!shot || !element) return;
-    previewAction('preview-comment', {capture_id: shot.id, element: element.index, body: $('preview-body').value}, () => { $('preview-body').value = ''; $('preview-comment').hidden = true; previewStatus('화면 코멘트를 남겼습니다.'); }, event.target);
+    previewAction('preview-comment', {capture_id: shot.id, element: element.index, body: $('preview-body').value}, () => { $('preview-body').value = ''; $('preview-comment').hidden = true; clearProgress(); done('화면 코멘트를 남겼습니다.'); }, event.target);
   });
   $('preview-decision').addEventListener('submit', event => {
     event.preventDefault();
     if (!shot) { previewStatus('먼저 화면을 캡처해주세요.'); return; }
     const decision = new FormData(event.target).get('screen-decision');
-    previewAction('preview-decision', {capture_id: shot.id, decision, note: $('preview-note').value}, () => { $('preview-note').value = ''; previewStatus(decision === 'approved' ? '최신 캡처 기준으로 화면을 확정했습니다.' : '화면 수정 요청을 기록했습니다.'); }, event.target);
+    const picked = selectedDesign();
+    const compared = !$('preview-decision-design-label').hidden && $('preview-decision-design').checked && picked && picked.name ? {design: {approval_id: picked.design.id, name: picked.name}} : {};
+    previewAction('preview-decision', {capture_id: shot.id, decision, note: $('preview-note').value, ...compared}, () => { $('preview-note').value = ''; clearProgress(); done(decision === 'approved' ? '최신 캡처 기준으로 화면을 확정했습니다.' : '화면 수정 요청을 기록했습니다.'); }, event.target);
   });
+  // T-24 K12: shared tabs; the two views switch by body[data-review-view] (no panel ids).
+  document.body.dataset.reviewView='code';
+  reviewTabs = globalThis.DevRosterUI.tabs($('review-tabs'), choice => { document.body.dataset.reviewView = choice.id === 'review-screen-tab' ? 'screen' : 'code'; });
   task = new URLSearchParams(location.search).get('task') || '';
   $('task-input').value = task;
   load();
-
-  for(const kind of ['code','screen'])document.getElementById('review-'+kind+'-tab').addEventListener('click',()=>{document.body.dataset.reviewView=kind;for(const name of ['code','screen'])document.getElementById('review-'+name+'-tab').setAttribute('aria-selected',String(name===kind));});
-  document.body.dataset.reviewView='code';
 })();

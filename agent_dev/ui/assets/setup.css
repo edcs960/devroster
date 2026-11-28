@@ -39,6 +39,12 @@
 .page-settings .details-list{display:grid;grid-template-columns:max-content minmax(0,1fr);gap:4px 16px;font-size:13px}
 .page-settings .details-list dd{margin:0;overflow-wrap:anywhere}
 .page-settings .error{color:var(--ui-danger,#b42318)}
+.page-settings #settings-tabs{margin-top:var(--sp-5)}
+.page-settings .section-nav{display:flex;gap:var(--sp-2);flex-wrap:wrap;margin:var(--sp-4) 0}
+.page-settings .section-nav a{background:var(--c-surface);border:1px solid var(--c-border);padding:var(--sp-2) var(--sp-3);border-radius:var(--r-md);color:var(--c-text-2);text-decoration:none;font-size:var(--fs-sm)}
+.page-settings #pending-projects ul{margin:var(--sp-2) 0 0}
+.page-settings #pending-projects li{display:flex;gap:var(--sp-2);align-items:center;flex-wrap:wrap}
+.page-settings #apply-preview-table td{overflow-wrap:anywhere}
 @media(max-width:650px){
 .page-settings .details-list{grid-template-columns:1fr}
 .page-setup main{padding:24px 16px 60px}
@@ -97,7 +103,7 @@ body.app-shell.page-setup .setup-context dl{font-size:12px}.app-shell.page-setup
 body.app-shell.page-setup #settings-form>.save-bar{grid-column:1/-1;width:100%;border:0;border-top:1px solid var(--ui-border);border-radius:0;padding:16px 0 0;bottom:0;margin:0}
 body.app-shell.page-setup #runners{grid-template-columns:1fr;gap:8px}.app-shell.page-setup #runners>.card{padding:14px;border-radius:6px}
 body.app-shell.page-setup .role-list li{padding:12px 8px}.app-shell.page-setup #env-rows>.card{padding:16px}
-body.app-shell.page-setup #setup-steps{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:4px}
+body.app-shell.page-setup #setup-steps{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:4px}
 body.app-shell.page-setup #setup-steps a{text-align:center;padding:8px 4px;font-size:12px}
 @media(max-width:1000px){body.app-shell.page-setup #settings-form{grid-template-columns:minmax(0,1fr)}body.app-shell.page-setup .setup-context{grid-column:1;grid-row:2;border-left:0;border-top:1px solid var(--ui-border);padding:16px 0 0}body.app-shell.page-setup .save-bar{grid-row:3}body.app-shell.page-setup #setup-steps{grid-template-columns:repeat(3,1fr)}}
 body.app-shell.page-setup #modules .module-row{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.2fr) auto;gap:8px;align-items:end;border:0;border-bottom:1px solid var(--ui-border);border-radius:0;padding:12px 0;margin:0}
@@ -153,3 +159,21 @@ body.app-shell.page-setup #setup-steps a[aria-current] span{background:var(--ui-
 .page-setup .trust-items li { display: grid; gap: 2px; padding: var(--sp-2) var(--sp-3); border: 1px solid var(--c-border); border-radius: var(--r-sm); background: var(--c-surface); min-width: 0; }
 .page-setup .trust-items small { color: var(--c-text-3); font-size: var(--fs-xs); }
 .page-setup .trust-items code { overflow-wrap: anywhere; }
+.page-setup .trust-panel .error { margin: 0; padding: var(--sp-2) var(--sp-3); border-radius: var(--r-sm); background: var(--ui-danger-bg); color: var(--ui-danger); }
+.page-setup .trust-items .badge-warning { display: inline-block; padding: 0 6px; border-radius: var(--r-sm); background: var(--ui-danger-bg); color: var(--ui-danger); font-weight: 600; }
+
+/* Billing kind per tool (T-16): one labelled select per tool, wrapping on narrow screens. */
+.billing-group { min-width: 0; }
+.billing-rows { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(220px, 100%), 1fr)); gap: var(--sp-2) var(--sp-4); }
+.billing-rows select { width: 100%; }
+/* T-23: skill origins under each bundle and the design direction choice. */
+.page-setup .skill-list{margin-top:var(--sp-1)}.page-setup .skill-list summary{cursor:pointer;color:var(--ui-muted);font-size:var(--fs-xs)}.page-setup .skill-list ul{margin:var(--sp-1) 0 0;padding-left:var(--sp-4);text-align:left}.page-setup .skill-list li{margin:var(--sp-1) 0;overflow-wrap:anywhere}.page-setup .skill-list li small{display:block}.page-setup .skill-direction label{margin-right:var(--sp-2)}.page-setup .skill-direction select{max-width:100%;min-width:0}
+
+/* T-24 K17: each step saves and reverts on its own */
+body.app-shell.page-setup .step-actions{display:flex;flex-wrap:wrap;align-items:center;justify-content:flex-end;gap:var(--sp-2);margin-top:var(--sp-4);padding-top:var(--sp-3);border-top:var(--bw-1) solid var(--c-border)}
+body.app-shell.page-setup .step-actions [data-step-state]{margin-right:auto}
+body.app-shell.page-setup .shared-ai-values{margin:2px 0 0;font-size:var(--fs-sm);color:var(--c-text-3);overflow-wrap:anywhere}
+/* T-76/T-48: logins still needed (AI tools screen) and the way there from project setup */
+body.page-ai #login-needed{margin:var(--sp-2) 0}body.page-ai #login-needed[hidden]{display:none}
+body.page-ai .cli-login .alert{margin:var(--sp-2) 0}body.page-ai .cli-login code{overflow-wrap:anywhere;font-size:var(--fs-sm)}body.page-ai .cli-login details{margin-top:var(--sp-2)}
+body.app-shell.page-setup .shared-ai-login{display:inline-block;margin-top:2px;font-size:var(--fs-sm)}

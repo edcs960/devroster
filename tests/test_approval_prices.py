@@ -1,0 +1,278 @@
+"""D-03 / T-15: an API model without a price is reported at run approval, never blocked."""
+
+import json
+
+import pytest
+from test_project_journey import prepared, workspace  # noqa: F401  (pytest fixture)
+
+from agent_dev.adapters import approval_prices, global_ai
+from agent_dev.adapters.agent_console import AgentConsole
+from agent_dev.adapters.command_line import dispatch, parser
+from agent_dev.domain.usage_policy import (
+    api_models,
+    normalize_policy,
+    price_warning,
+    unpriced,
+    with_auto_prices,
+)
+
+NOW = 1_800_000_000  # 2027-01-15
+AUTO = [
+    {"vendor": "openai", "model": "gpt-5", "valid_from": "1970-01-01",
+     "input_per_million": 1.0, "cached_input_per_million": 0.1, "output_per_million": 8.0},
+]  # fmt: skip
+
+
+def runner(provider, model="", enabled=True, routing=None):
+    return {"provider": provider, "enabled": enabled, "config": {"model": model, "routing": routing}}
+
+
+def policy(currency="USD", book=(), exchange_rate=None):
+    value = {"currency": currency, "price_book": list(book)}
+    if exchange_rate:
+        value["exchange_rate"] = exchange_rate
+    return with_auto_prices(normalize_policy(value), AUTO)
+
+
+def test_api_models_are_what_a_run_can_call():
+    auto = {"mode": "auto", "profiles": {"simple": {"model": "a"}, "standard": {"model": "b"}, "complex": {"model": "b"}}}
+    runners = [
+        runner("exaone_api", "K-EXAONE"),
+        runner("openai_api", routing=auto),
+        runner("xai_api", "grok", enabled=False),
+        runner("claude_cli", "opus"),
+        runner("compatible_api"),
+    ]
+    workflow = {"document": {"nodes": [
+        {"id": "dev", "kind": "role", "model": "node-any"},
+        {"id": "qa", "kind": "role", "model": "node-exaone", "provider": "exaone_api"},
+        {"id": "cli", "kind": "role", "model": "node-cli", "provider": "claude_cli"},
+        {"id": "plain", "kind": "role", "model": "auto"},
+        {"id": "gate", "kind": "verification", "model": "ignored"},
+    ]}}  # fmt: skip
+    assert api_models(runners, workflow) == [
+        ("compatible_api", ""), ("compatible_api", "node-any"),
+        ("exaone_api", "K-EXAONE"), ("exaone_api", "node-any"), ("exaone_api", "node-exaone"),
+        ("openai_api", "a"), ("openai_api", "b"), ("openai_api", "node-any"),
+    ]  # fmt: skip
+    assert api_models([runner("claude_cli", "opus"), runner("codex_cli")]) == []
+    assert api_models(None, None) == []
+
+
+def test_unpriced_uses_the_same_lookup_as_the_cost():
+    pairs = [("openai_api", "gpt-5"), ("exaone_api", "K-EXAONE"), ("compatible_api", ""), ("openai_api", "gpt-5")]
+    assert unpriced(policy(), pairs, NOW) == [
+        {"provider": "compatible_api", "model": ""},
+        {"provider": "exaone_api", "model": "K-EXAONE"},
+    ]
+    owned = policy(book=[{"provider": "exaone_api", "model": "K-EXAONE", "valid_from": "2020-01-01",
+                          "input_per_million": 1, "output_per_million": 2}])  # fmt: skip
+    assert unpriced(owned, [("exaone_api", "K-EXAONE")], NOW) == []
+    later = policy(book=[{"provider": "exaone_api", "model": "K-EXAONE", "valid_from": "2099-01-01",
+                          "input_per_million": 1, "output_per_million": 2}])  # fmt: skip
+    assert unpriced(later, [("exaone_api", "K-EXAONE")], NOW) == [{"provider": "exaone_api", "model": "K-EXAONE"}]
+    # A KRW project without an exchange rate does not use the USD list.
+    assert unpriced(policy("KRW"), [("openai_api", "gpt-5")], NOW) == [{"provider": "openai_api", "model": "gpt-5"}]
+    assert unpriced(policy("KRW", exchange_rate=1400), [("openai_api", "gpt-5")], NOW) == []
+    assert unpriced(None, [("openai_api", "gpt-5")], NOW) == [{"provider": "openai_api", "model": "gpt-5"}]
+
+
+def test_the_warning_names_the_models_and_says_approval_still_works():
+    assert price_warning([]) == ""
+    text = price_warning([{"provider": "exaone_api", "model": "K-EXAONE"}, {"provider": "compatible_api", "model": ""}])
+    assert "exaone_api · K-EXAONE" in text and "compatible_api · 모델 미지정" in text
+    assert "승인은 할 수 있지만" in text and "예산" in text
+
+
+class Snapshots:
+    def __init__(self, resolved):
+        self.resolved = resolved
+
+    def snapshot(self, task_id):
+        if task_id not in self.resolved:
+            from agent_dev.domain.errors import DomainError, ErrorCode
+
+            raise DomainError(ErrorCode.APPROVAL_REQUIRED, "Input snapshot required.")
+        return {"resolved": self.resolved[task_id]}
+
+
+def test_approved_reads_the_frozen_snapshots(monkeypatch):
+    monkeypatch.setattr(approval_prices.price_catalog, "rows", lambda: AUTO)
+    repository = Snapshots({
+        "T1": {"runners": [runner("exaone_api", "K-EXAONE")], "usage_policy": None},
+        "T2": {"runners": [runner("openai_api", "gpt-5"), runner("exaone_api", "K-EXAONE")]},
+    })  # fmt: skip
+    check = approval_prices.approved(repository, ["T1", "T2", "missing"], clock=lambda: NOW)
+    assert check == {"rows": [{"provider": "exaone_api", "model": "K-EXAONE"}], "problem": ""}
+
+
+def test_an_effort_only_node_calls_the_runners_own_model():
+    auto = {"mode": "auto", "profiles": {t: {"model": "routed"} for t in ("simple", "standard", "complex")}}
+    runners = [runner("openai_api", "fixed-own", routing=auto)]
+    assert api_models(runners) == [("openai_api", "routed")]
+    effort = {"nodes": [{"id": "dev", "kind": "role", "effort": "high"}]}
+    assert api_models(runners, effort) == [("openai_api", "fixed-own"), ("openai_api", "routed")]
+    pinned_elsewhere = {"nodes": [{"id": "dev", "kind": "role", "effort": "high", "provider": "claude_cli"}]}
+    assert api_models(runners, pinned_elsewhere) == [("openai_api", "routed")]
+    auto_effort = {"nodes": [{"id": "dev", "kind": "role", "effort": "auto"}]}
+    assert api_models(runners, auto_effort) == [("openai_api", "routed")]
+
+
+def shared_store(monkeypatch):
+    from agent_dev.adapters import cli_auth
+
+    class Shared:
+        def read(self):
+            tools = {"claude_cli": {"enabled": True, "command": "claude", "model": ""},
+                     "exaone_api": {"enabled": True, "model": "K-EXAONE", "credential_ref": "", "base_url": ""}}  # fmt: skip
+            return {"revision": 1, "digest": "d", "values": {"tools": tools}}
+
+        def auth(self):
+            return {}
+
+        def record_auth(self, value):
+            raise AssertionError("a preview never saves login checks")
+
+    monkeypatch.setattr(approval_prices, "GlobalAi", Shared)
+    monkeypatch.setattr(cli_auth, "auth_probe", lambda *a: (_ for _ in ()).throw(AssertionError("no probe")))
+    monkeypatch.setattr(global_ai, "credential_ready", lambda *a: False)
+    monkeypatch.setattr(approval_prices.price_catalog, "rows", lambda: AUTO)
+
+
+def test_preview_composes_shared_tools_without_probing_or_saving(monkeypatch):
+    shared_store(monkeypatch)
+    profile = {"ai_tools": {"selected": ["claude_cli", "exaone_api"]}, "runners": [runner("openai_api", "own")]}
+    check = approval_prices.preview_profile(profile, {"workflow": {"nodes": [{"kind": "role", "model": "m2"}]}}, clock=lambda: NOW)
+    assert check["rows"] == [{"provider": "exaone_api", "model": "K-EXAONE"}, {"provider": "exaone_api", "model": "m2"}]
+
+
+def test_a_failing_check_becomes_a_note_never_an_error(monkeypatch):
+    def broken(policy):
+        raise ValueError("bad policy")
+
+    monkeypatch.setattr(approval_prices.price_catalog, "resolve", broken)
+    check = approval_prices.preview_profile({"runners": [runner("exaone_api", "K")]})
+    assert check == {"rows": [], "problem": approval_prices.NOT_CHECKED}
+    assert approval_prices.annotate({"plan_id": "P"}, check) == {"plan_id": "P", "price_warning": approval_prices.NOT_CHECKED}
+    assert approval_prices.approved(Snapshots({"T": {"runners": []}}), ["T"])["problem"] == approval_prices.NOT_CHECKED
+    assert approval_prices.annotate({"a": 1}, {"rows": [], "problem": ""}) == {"a": 1}
+
+
+def test_plan_preview_uses_the_profile_the_handoff_pinned(workspace, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(approval_prices.price_catalog, "rows", lambda: AUTO)
+    repo = workspace[1]
+
+    def revise(change):
+        row = repo.db.rows("SELECT content_json FROM project_profile_versions ORDER BY version DESC LIMIT 1")[0]
+        version = repo.db.rows("SELECT version FROM projects WHERE id='P1'")[0]["version"]
+        repo.revise_profile("P1", change(json.loads(row["content_json"])), version)
+
+    revise(lambda p: dict(p, runners=[dict(runner("exaone_api", "K-EXAONE"), id="exaone", capabilities=["text.generate"])]))
+    _first, result = prepared(workspace)  # The handoff pins the profile with the EXAONE runner.
+    revise(lambda p: dict(p, runners=[dict(runner("openai_api", "gpt-5"), id="openai", capabilities=["text.generate"])]))
+    check = approval_prices.preview_plan(repo.db, result["plan_id"], clock=lambda: NOW)
+    assert check["rows"] == [{"provider": "exaone_api", "model": "K-EXAONE"}]
+
+
+def test_console_preview_shows_the_warning_for_plan_approval(monkeypatch, workspace):  # noqa: F811
+    _first, result = prepared(workspace)
+    seen = []
+
+    def fake(db, plan_id, clock=None):
+        seen.append(plan_id)
+        return {"rows": [{"provider": "exaone_api", "model": "K-EXAONE"}], "problem": ""}
+
+    monkeypatch.setattr(approval_prices, "preview_plan", fake)
+    console = AgentConsole(workspace[0])
+    value = console.preview({"operation": "plan.approve", "fields": {"plan_id": result["plan_id"]}, "options": {}})
+    assert seen == [result["plan_id"]]
+    assert value["price_warnings"] == [{"provider": "exaone_api", "model": "K-EXAONE"}]
+    assert "비용을 추정할 수 없는 종량제 AI 모델" in value["price_warning"]
+    other = console.preview({"operation": "preset.list", "fields": {}, "options": {}})
+    assert "price_warning" not in other
+    monkeypatch.setattr(approval_prices, "preview_plan", lambda *a, **k: {"rows": [], "problem": ""})
+    quiet = console.preview({"operation": "plan.approve", "fields": {"plan_id": result["plan_id"]}, "options": {}})
+    assert "price_warning" not in quiet
+
+
+@pytest.fixture
+def project(tmp_path):
+    from test_reusable_workspace import git
+
+    from agent_dev.adapters.workspace import initialize
+
+    root = tmp_path / "project"
+    (root / "src").mkdir(parents=True)
+    (root / "src/source.txt").write_text("baseline", encoding="utf-8")
+    (root / ".gitignore").write_text("/.agent-dev/\n/output/\n", encoding="utf-8")
+    git(root, "init", "-q")
+    git(root, "config", "user.name", "Fixture")
+    git(root, "config", "user.email", "fixture@example.test")
+    git(root, "add", "--", "src/source.txt", ".gitignore")
+    git(root, "commit", "-qm", "baseline")
+    initialize(root, name="Example", project_id="EXAMPLE", paths=["src"])
+    return root
+
+
+def approve_plan(root, change):
+    from agent_dev.adapters.workflow_runtime import WorkflowRuntime
+
+    runtime = WorkflowRuntime(root)
+    profile = json.loads((root / ".agent-dev/config/profile.json").read_text(encoding="utf-8"))
+    profile.pop("workflow", None)
+    profile["role_context"] = {k: v for k, v in profile["role_context"].items() if k in {"planner", "developer", "qa"}}
+    profile["runners"][0]["authenticated"] = True
+    profile["runners"].append(
+        {"id": "exaone", "provider": "exaone_api", "enabled": True, "authenticated": True,
+         "capabilities": ["text.generate"], "config": {"model": "K-EXAONE"}}
+    )  # fmt: skip
+    change(profile)
+    version = runtime.store.db.rows("SELECT version FROM projects WHERE id='EXAMPLE'")[0]["version"]
+    runtime.store.revise_profile("EXAMPLE", profile, version)
+    runtime.store.design("EXAMPLE", "D", "## Scope\nChange source\n## Acceptance\nVerify diff\n## Constraints\nOnly src")
+    runtime.store.approve("design", "D", 1, "user")
+    runtime.store.create_plan("EXAMPLE", "PLAN", "D", 1, [{"id": "T", "title": "Example task", "system_name": "Example"}])
+    return dispatch(parser().parse_args(["plan", "approve", "PLAN", "--root", str(root)]))
+
+
+def test_plan_approval_goes_ahead_and_reports_unpriced_models(project):
+    approved = approve_plan(project, lambda profile: None)
+    assert approved["snapshots"]["T"]  # Approval went ahead.
+    assert approved["price_warnings"] == [{"provider": "exaone_api", "model": "K-EXAONE"}]
+    assert "승인은 할 수 있지만" in approved["price_warning"]
+
+
+def test_a_broken_price_setting_never_fails_the_approval(project):
+    # A profile saved through the CLI is not checked field by field; pricing it fails.
+    approved = approve_plan(project, lambda profile: profile.update(usage_policy={"currency": "EUR"}))
+    assert approved["snapshots"]["T"]
+    assert approved["price_warning"] == approval_prices.NOT_CHECKED and "price_warnings" not in approved
+
+
+def test_a_quick_run_is_checked_with_its_own_graph(monkeypatch):
+    monkeypatch.setattr(approval_prices.price_catalog, "rows", lambda: AUTO)
+    profile = {
+        "runners": [runner("openai_api", "gpt-5")],
+        "workflow": {"document": {"nodes": [{"id": "dev", "kind": "role", "model": "unlisted-model"}]}},
+    }
+    assert approval_prices.preview_profile(profile, clock=lambda: NOW)["rows"] == [
+        {"provider": "openai_api", "model": "unlisted-model"}
+    ]
+    quick = {"workflow": {"document": {"nodes": [{"id": "developer", "kind": "role", "role_id": "developer"}]}}}
+    assert approval_prices.preview_profile(profile, quick, clock=lambda: NOW)["rows"] == []
+
+
+def test_console_quick_preview_checks_the_quick_graph_not_the_project_workflow(tmp_path, monkeypatch):
+    from test_budget_pause import runtime_with
+
+    monkeypatch.setattr(approval_prices.price_catalog, "rows", lambda: AUTO)
+    runtime = runtime_with(tmp_path, None)
+    row = runtime.store.db.rows("SELECT content_json FROM project_profile_versions ORDER BY version DESC LIMIT 1")[0]
+    profile = json.loads(row["content_json"])
+    profile["runners"] = [dict(runner("exaone_api", "K-EXAONE"), id="exaone", capabilities=["text.generate"])]
+    profile["workflow"] = {"document": {"nodes": [{"id": "dev", "kind": "role", "role_id": "developer", "model": "project-only"}]}}
+    version = runtime.store.db.rows("SELECT version FROM projects WHERE id='P'")[0]["version"]
+    runtime.store.revise_profile("P", profile, version)
+    console = AgentConsole(runtime.root)
+    value = console.preview({"operation": "task.quick", "fields": {"module": "source", "title": "버튼 오류", "source": "반응 없음"}, "options": {}})
+    assert value["price_warnings"] == [{"provider": "exaone_api", "model": "K-EXAONE"}]

@@ -18,7 +18,8 @@ def write_hooks(root, value):
 
 
 def py(code):
-    return [sys.executable, "-c", code]
+    # -X utf8: the hook prints Korean; a Windows console code page (cp1252) cannot write it.
+    return [sys.executable, "-X", "utf8", "-c", code]
 
 
 def approve(root):
@@ -83,23 +84,31 @@ def test_tasks_need_the_exact_hooks_approved(workspace):  # noqa: F811
     assert "before_verify" in runtime.store.snapshot("T")["resolved"]["project_hooks"]["events"]
 
 
+def approved_here(root, hooks):
+    """A workspace made here with ``hooks`` approved: (bundle as an approved task holds it, config)."""
+    from agent_dev.adapters.workspace import initialize
+
+    initialize(root)
+    write_hooks(root, hooks)
+    approve(root)
+    return dict(ai_hooks.read_hooks(root), root=str(root.resolve())), ai_hooks._config(root)
+
+
 def test_hooks_changed_after_approval_do_not_run(tmp_path):
-    write_hooks(tmp_path, {"after_edit": [{"run": py("print('ran')")}]})
-    bundle = dict(ai_hooks.read_hooks(tmp_path), root=str(tmp_path))
-    assert ai_hooks.run("after_edit", bundle, tmp_path, tmp_path, {})[0]["ok"]
+    bundle, config = approved_here(tmp_path, {"after_edit": [{"run": py("print('ran')")}]})
+    assert ai_hooks.run("after_edit", bundle, tmp_path, tmp_path, {}, config_root=config)[0]["ok"]
     write_hooks(tmp_path, {"after_edit": [{"run": py("print('changed')")}]})
-    result = ai_hooks.run("after_edit", bundle, tmp_path, tmp_path, {})
+    result = ai_hooks.run("after_edit", bundle, tmp_path, tmp_path, {}, config_root=config)
     assert not result[0]["ok"] and "바뀌어" in result[0]["output"]
 
 
 def test_hook_gets_context_but_no_secrets(tmp_path, monkeypatch):
     monkeypatch.setenv("OPENAI_API_KEY", "sk-test-not-for-hooks-123456")
-    write_hooks(tmp_path, {"after_edit": [{"run": py(
+    bundle, config = approved_here(tmp_path, {"after_edit": [{"run": py(
         "import os; print(os.environ.get('DEVROSTER_EVENT'), os.environ.get('DEVROSTER_PHASE'), "
         "os.environ.get('OPENAI_API_KEY'))"
     )}]})
-    bundle = dict(ai_hooks.read_hooks(tmp_path), root=str(tmp_path))
-    output = ai_hooks.run("after_edit", bundle, tmp_path, tmp_path, {"phase": "developer"})[0]["output"]
+    output = ai_hooks.run("after_edit", bundle, tmp_path, tmp_path, {"phase": "developer"}, config_root=config)[0]["output"]
     assert output.split() == ["after_edit", "developer", "None"]
 
 
@@ -162,3 +171,58 @@ def test_studio_confirmation_runs_approved_hooks(workspace, tmp_path):  # noqa: 
     assert marker.read_text(encoding="utf-8") == "handoff"
     recent = ai_hooks.recent(ai_hooks._config(workspace))
     assert recent[0]["event"] == "studio_confirmed" and recent[0]["results"][0]["ok"]
+
+
+# -- T-94: hooks inside an approved task's input run only with this computer's approval --------
+
+
+def _marker_hooks(marker):
+    return {"after_edit": [{"run": py(f"open({str(marker)!r}, 'w').write('ran')")}]}
+
+
+@pytest.mark.parametrize("case", ["other-folder", "not-approved", "other-commands", "no-config", "missing-keys", "empty-root"])
+def test_snapshot_hooks_need_this_workspace_and_its_approval(tmp_path, case):
+    root = tmp_path / "project"
+    root.mkdir()
+    marker = tmp_path / "ran.txt"
+    bundle, config = approved_here(root, _marker_hooks(marker))
+    if case == "other-folder":
+        other = tmp_path / "other"
+        other.mkdir()
+        write_hooks(other, _marker_hooks(marker))
+        bundle = dict(ai_hooks.read_hooks(other), root=str(other))
+    elif case == "not-approved":
+        from agent_dev.adapters import workspace_trust
+
+        workspace_trust.record_hook_approval(workspace_trust.locations_for(config).state_db, "0" * 64, "t")
+    elif case == "other-commands":
+        bundle = dict(bundle, events={"after_edit": [{"name": "x", "run": py(f"open({str(marker)!r}, 'w')"), "timeout": 60}]})
+    elif case == "missing-keys":
+        bundle = {"events": bundle["events"]}
+    elif case == "empty-root":
+        bundle = dict(bundle, root="")
+    result = ai_hooks.run("after_edit", bundle, root, root, {}, config_root=None if case == "no-config" else config)
+    assert len(result) == 1 and result[0]["ok"] is False and result[0]["name"] == "승인 확인"
+    assert not marker.exists()
+
+
+def test_the_same_approved_hooks_still_run(tmp_path):
+    marker = tmp_path / "ran.txt"
+    root = tmp_path / "project"
+    root.mkdir()
+    bundle, config = approved_here(root, _marker_hooks(marker))
+    assert ai_hooks.run("after_edit", json.loads(json.dumps(bundle)), root, root, {}, config_root=config)[0]["ok"]
+    assert marker.read_text() == "ran"
+
+
+def test_verification_without_a_workspace_runs_no_snapshot_hooks(tmp_path):
+    from agent_dev.adapters.verification import VerificationAdapter
+
+    adapter = VerificationAdapter(repository=None)
+    assert adapter.config_root is None  # the gate path passes None to ai_hooks.run → nothing runs
+    marker = tmp_path / "ran.txt"
+    root = tmp_path / "project"
+    root.mkdir()
+    bundle, _ = approved_here(root, {"before_verify": _marker_hooks(marker)["after_edit"]})
+    result = ai_hooks.run("before_verify", bundle, root, root, {}, config_root=adapter.config_root)
+    assert result[0]["ok"] is False and not marker.exists()

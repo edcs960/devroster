@@ -172,13 +172,10 @@ class WorkflowRepository:
             "AND json_extract(payload_json,'$.ai_call') = 0)",
             (task_id, task_id, task_id),
         )
-        events = self.db.rows(
-            "SELECT payload_json FROM events WHERE aggregate_id=? AND kind='RunnerUsage' ORDER BY version",
-            (task_id,),
-        )
-        return summarize(
-            attempts, [json.loads(row["payload_json"]) for row in events], self.clock()
-        )
+        from agent_dev.adapters.usage_events import attempt_usage, task_rows
+
+        # An attempt with call records (T-26) counts the tokens of all its calls, failed ones too.
+        return summarize(attempts, attempt_usage(task_rows(self.db, [task_id])), self.clock())
 
     def register_project(self, project_id: str, name: str, profile: dict) -> None:
         with self.db.transaction() as connection:
@@ -204,6 +201,31 @@ class WorkflowRepository:
                 "SELECT MAX(version)+1 FROM project_profile_versions WHERE project_id=?",
                 (project_id,),
             ).fetchone()[0]
+            safe = json.loads(self._json(profile))
+            connection.execute(
+                "INSERT INTO project_profile_versions VALUES(?,?,?,?)",
+                (project_id, version, digest(safe), canonical(safe)),
+            )
+            connection.execute("UPDATE projects SET version=version+1 WHERE id=?", (project_id,))
+            self._event(connection, project_id, "ProfileRevised", {"profile_version": version})
+            return version
+
+    def revise_profile_with(self, project_id: str, expected_version: int, change) -> int:
+        """Read the latest profile, apply ``change(profile) -> profile`` and store it, all in one
+        transaction (checks that read the profile cannot race another revision)."""
+        with self.db.transaction() as connection:
+            row = connection.execute(
+                "SELECT version FROM projects WHERE id=?", (project_id,)
+            ).fetchone()
+            if row is None or row[0] != expected_version:
+                raise DomainError(ErrorCode.STALE_VERSION, "Project version changed.")
+            latest = connection.execute(
+                "SELECT version, content_json FROM project_profile_versions WHERE project_id=? "
+                "ORDER BY version DESC LIMIT 1",
+                (project_id,),
+            ).fetchone()
+            profile = change(json.loads(latest[1]) if latest else {})
+            version = (latest[0] if latest else 0) + 1
             safe = json.loads(self._json(profile))
             connection.execute(
                 "INSERT INTO project_profile_versions VALUES(?,?,?,?)",
@@ -561,13 +583,13 @@ class WorkflowRepository:
     def record_usage_thresholds(self, task_id, policy) -> list:
         """Record each newly crossed estimated-budget threshold once (with the usage write path)."""
         from agent_dev.adapters import price_catalog
-        from agent_dev.adapters.execution_view import usage_calls
+        from agent_dev.adapters.usage_events import usage_calls
         from agent_dev.domain.usage_policy import crossed_thresholds, estimate
 
         policy = price_catalog.resolve(policy)
         if policy is None:
             return []
-        summary = estimate(policy, usage_calls(self.db, task_id))
+        summary = estimate(policy, usage_calls(self.db, task_id), self._cost_basis(task_id))
         crossed = crossed_thresholds(policy, summary)
         if not crossed:
             return []
@@ -590,6 +612,8 @@ class WorkflowRepository:
                     {
                         "threshold": threshold,
                         "known_cost": summary["known_cost"],
+                        "budget_cost": summary["budget_cost"],
+                        "cost_basis": summary["cost_basis"],
                         "budget": summary["budget"],
                         "currency": summary["currency"],
                         "unknown_calls": summary["unknown_calls"],
@@ -598,33 +622,54 @@ class WorkflowRepository:
                 recorded.append(threshold)
         return recorded
 
-    def budget_pause(self, task_id, policy):
-        """(due, summary) for the opt-in pause at the estimated budget."""
+    def budget_pause(self, task_id, policy, pending=()):
+        """(due, summary) for the opt-in pause at the estimated budget.
+
+        pending: call records not saved yet (counted once with the saved ones, by call_id).
+        """
         from agent_dev.adapters import price_catalog
-        from agent_dev.adapters.execution_view import usage_calls
+        from agent_dev.adapters.usage_events import pending_calls, usage_calls
         from agent_dev.domain.usage_policy import budget_pause_due, estimate
 
         policy = price_catalog.resolve(policy)
         if policy is None or not policy.get("pause_at_budget"):
             return False, None
-        summary = estimate(policy, usage_calls(self.db, task_id))
+        calls = usage_calls(self.db, task_id) + pending_calls(task_id, pending)
+        summary = estimate(policy, calls, self._cost_basis(task_id))
         approved = self.db.rows(
             "SELECT payload_json FROM events WHERE aggregate_id=? AND kind='BudgetPauseApproved' ORDER BY version DESC LIMIT 1",
             (task_id,),
         )
-        approved_cost = json.loads(approved[0]["payload_json"]).get("known_cost") if approved else None
+        payload = json.loads(approved[0]["payload_json"]) if approved else {}
+        # The amount a resume accepted, in the same budget measure (basis 1 events: known_cost).
+        approved_cost = payload.get("budget_cost", payload.get("known_cost")) if approved else None
         return budget_pause_due(policy, summary, approved_cost), summary
+
+    def _cost_basis(self, task_id):
+        from agent_dev.domain.usage_policy import cost_basis
+
+        try:
+            resolved = self.snapshot(task_id)["resolved"]
+        except DomainError:
+            return 1
+        return cost_basis(resolved)
 
     def approve_budget_pause(self, task_id, summary):
         """A resume after a budget pause: the cost so far is accepted, one more budget may run."""
         self.event(
             task_id,
             "BudgetPauseApproved",
-            {"known_cost": summary["known_cost"], "budget": summary["budget"], "currency": summary["currency"]},
+            {
+                "known_cost": summary["known_cost"],
+                "budget_cost": summary.get("budget_cost", summary["known_cost"]),
+                "cost_basis": summary.get("cost_basis", 1),
+                "budget": summary["budget"],
+                "currency": summary["currency"],
+            },
         )
 
     def assert_change_allowed(self, task_id, connection=None):
-        from agent_dev.adapters.requirement_changes import execution_guard, guard_in_transaction
+        from agent_dev.adapters.change_guard import execution_guard, guard_in_transaction
 
         if connection is not None:
             return guard_in_transaction(connection, task_id, enforce=True)

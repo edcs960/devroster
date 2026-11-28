@@ -64,12 +64,14 @@ def test_second_launch_finds_the_running_copy(server, monkeypatch):
 
 def test_no_running_copy_when_nothing_answers(tmp_path, monkeypatch):
     monkeypatch.setenv("DEVROSTER_HOME", str(tmp_path / "home"))
+    # Held (bound, not listening) while asserting: no parallel test can take the number, and a
+    # connection to it is refused, as with a port nothing answers on (T-91).
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         free = sock.getsockname()[1]
-    monkeypatch.setattr(app, "DEFAULT_PORT", free)
-    app.record_instance(free)
-    assert app.running_instance() is None
+        monkeypatch.setattr(app, "DEFAULT_PORT", free)
+        app.record_instance(free)
+        assert app.running_instance() is None
 
 
 def test_clear_instance_keeps_another_process_file(tmp_path, monkeypatch):
