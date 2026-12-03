@@ -13,9 +13,13 @@ feature's cost covers planning as well as development.
 
 from agent_dev.domain.price_catalog import CURRENCY, SOURCE_NAME
 from agent_dev.domain.status import STATE_GROUP
-from agent_dev.domain.usage_policy import price_call
+from agent_dev.domain.usage_policy import CACHED_INSIDE_INPUT, CACHED_SEPARATE, price_call
 
 TOKEN_KEYS = ("input_tokens", "output_tokens", "cached_input_tokens")
+# Cache hit rate (T-32): input read from the provider's cache over all input, from calls that
+# reported both counts. Anthropic and Claude CLI report cached input next to the rest; the
+# others count it inside input. A call that reported no cached count is left out, never 0.
+CACHE_KEYS = ("cache_read_measured", "cache_input_measured", "cache_measured_calls")
 # Task states grouped by what the user should do about them (the shared definition, T-24 K3).
 STATE_GROUPS = STATE_GROUP
 GROUPS = ("in_progress", "needs_user", "blocked", "planned", "completed", "cancelled")
@@ -27,14 +31,32 @@ OPEN_LIMIT = 50
 def _bucket():
     # ``cost`` adds every priced call (as before); ``kinds`` splits it into pay-per-use,
     # subscription (API prices, not money spent) and previous (priced by the earlier rules).
-    return {"calls": 0, **dict.fromkeys(TOKEN_KEYS, 0), "total_tokens": 0, "cost": {}, "kinds": {}}
+    return {"calls": 0, **dict.fromkeys(TOKEN_KEYS, 0), "total_tokens": 0, **dict.fromkeys(CACHE_KEYS, 0),
+            "cost": {}, "kinds": {}}
 
 
-def _add(bucket, usage, parts):
+def _cache_counts(usage, provider):
+    """(cached, all input) of one call for the cache hit rate, or None when it cannot count."""
+    if "input_tokens" not in usage or "cached_input_tokens" not in usage:
+        return None
+    read, given = usage["cached_input_tokens"], usage["input_tokens"]
+    if provider in CACHED_SEPARATE:
+        return read, given + read
+    if provider in CACHED_INSIDE_INPUT and read <= given:
+        return read, given
+    return None
+
+
+def _add(bucket, usage, parts, provider=""):
     """One call: its legacy token counters and its priced parts [(kind, currency, cost)]."""
     bucket["calls"] += 1
     for key in TOKEN_KEYS:
         bucket[key] += usage.get(key, 0)
+    counted = _cache_counts(usage, provider)
+    if counted:
+        bucket["cache_read_measured"] += counted[0]
+        bucket["cache_input_measured"] += counted[1]
+        bucket["cache_measured_calls"] += 1
     bucket["total_tokens"] += usage.get("input_tokens", 0) + usage.get("output_tokens", 0)
     for kind, currency, cost in parts:
         if cost is None:
@@ -54,8 +76,10 @@ def _add_cost(bucket, kind, currency, cost):
 
 
 def _rounded(bucket):
+    measured = bucket["cache_input_measured"]
     return dict(
         bucket,
+        cache_hit_rate=round(bucket["cache_read_measured"] / measured, 4) if measured else None,
         cost={k: round(v, 6) for k, v in sorted(bucket["cost"].items())},
         kinds={kind: {k: round(v, 6) for k, v in sorted(costs.items())} for kind, costs in sorted(bucket["kinds"].items())},
     )
@@ -204,23 +228,23 @@ def report(tasks, calls, policies, *, since=None, day=None, days=(), studios=Non
             totals["runner_seconds"] += seconds
         if "input_tokens" not in usage or "output_tokens" not in usage:
             totals["unmeasured_calls"] += 1
-        _add(totals, usage, priced_parts)
+        _add(totals, usage, priced_parts, provider)
         # Calls and tokens go to the selected model; each part's cost to the model that answered.
-        _add(models.setdefault((provider, model), _bucket()), usage, [])
+        _add(models.setdefault((provider, model), _bucket()), usage, [], provider)
         for kind, currency, cost, _reason, part_provider, part_model in parts:
             _add_cost(models.setdefault((part_provider or provider, part_model or model), _bucket()), kind, currency, cost)
-        _add(roles.setdefault(payload.get("phase_id") or "", _bucket()), usage, priced_parts)
+        _add(roles.setdefault(payload.get("phase_id") or "", _bucket()), usage, priced_parts, provider)
         if studio_id:
             totals["studio_calls"] += 1
-            _add(per_studio.setdefault(studio_id, _bucket()), usage, priced_parts)
+            _add(per_studio.setdefault(studio_id, _bucket()), usage, priced_parts, provider)
         else:
             totals["task_calls"] += 1
             row = per_task.setdefault(task_id, dict(_bucket(), last_call_at=0))
-            _add(row, usage, priced_parts)
+            _add(row, usage, priced_parts, provider)
             row["last_call_at"] = max(row["last_call_at"], created)
         label = day(created) if day else None
         if label in daily:
-            _add(daily[label], usage, priced_parts)
+            _add(daily[label], usage, priced_parts, provider)
     def by_cost(row):
         return (-sum(row[1]["cost"].values()), -row[1]["total_tokens"], str(row[0]))
 
@@ -273,7 +297,7 @@ def report(tasks, calls, policies, *, since=None, day=None, days=(), studios=Non
 def _merge(*buckets):
     merged = _bucket()
     for bucket in buckets:
-        for key in ("calls", *TOKEN_KEYS, "total_tokens"):
+        for key in ("calls", *TOKEN_KEYS, "total_tokens", *CACHE_KEYS):
             merged[key] += bucket[key]
         for currency, amount in bucket["cost"].items():
             merged["cost"][currency] = merged["cost"].get(currency, 0.0) + amount

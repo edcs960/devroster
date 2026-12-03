@@ -5,6 +5,7 @@ import time
 from dataclasses import asdict
 from pathlib import Path
 
+from agent_dev.adapters.daily_spend import today_view
 from agent_dev.adapters.secrets import registered_secrets
 from agent_dev.adapters.state.sqlite.database import Database
 from agent_dev.adapters.state.sqlite.store import WorkflowRepository
@@ -12,6 +13,7 @@ from agent_dev.adapters.task_guidance import link
 from agent_dev.adapters.workspace import configuration_root
 from agent_dev.domain.content import redact
 from agent_dev.domain.errors import DomainError, ErrorCode
+from agent_dev.domain.failure_repeat import summary as repeat_summary
 
 
 class TaskQueries:
@@ -163,7 +165,7 @@ class TaskQueries:
             self.secrets,
         )
 
-    def usage(self, task_id):
+    def usage(self, task_id, daily=False):
         from agent_dev.domain.execution_limits import limits
 
         self.show(task_id)
@@ -171,7 +173,7 @@ class TaskQueries:
         repository = WorkflowRepository(self.db)
         task = repository.task(task_id)
         snapshot = repository.snapshot(task_id)["resolved"] if task.snapshot_id else {}
-        return {
+        result = {
             "task_id": task_id,
             "limits": limits(snapshot.get("execution_limits")),
             "usage": repository.execution_usage(task_id),
@@ -182,6 +184,9 @@ class TaskQueries:
             if task.snapshot_id
             else None,
         }
+        if daily:  # the CLI's `task usage`: today against the daily cap (T-72); screens read /usage
+            result["daily"] = today_view(self.root)
+        return result
 
     def show(self, task_id):
         if not self.db:
@@ -267,10 +272,14 @@ class TaskQueries:
                 "Runner capacity or quota is unavailable.",
                 f"After provider cooldown, run devroster task resume {task_id}.",
             )
-        findings = self.db.rows(
-            "SELECT id,fingerprint,severity,owner_phase,state,evidence,retries FROM findings WHERE task_id=? ORDER BY state,id LIMIT ?",
-            (task_id, limit),
-        )
+        findings = [
+            # A finding's kept repeat state (T-45) is shown as a sentence, never as raw JSON.
+            dict(row, evidence=repeat_summary(row["evidence"]))
+            for row in self.db.rows(
+                "SELECT id,fingerprint,severity,owner_phase,state,evidence,retries FROM findings WHERE task_id=? ORDER BY state,id LIMIT ?",
+                (task_id, limit),
+            )
+        ]
         if any(row["state"] == "open" for row in findings):
             reason(
                 "OPEN_FINDINGS",
@@ -371,11 +380,30 @@ class TaskQueries:
                     "The estimated cost reached the budget; execution paused before the next AI call.",
                     f"Check usage (devroster task usage {task_id}); resuming approves one more budget: devroster task resume {task_id}.",
                 )
+            elif failure and failure["payload"].get("reason") in {"SKILLS_CHANGED", "SKILL_UNAVAILABLE"}:
+                code = failure["payload"]["reason"]
+                why, todo = ("이 작업의 단계나 검사가 작업 폴더의 .ai/skills를 바꿔 다음 AI 호출 전에 멈췄습니다. 역할은 계속 승인 때 고정한 스킬만 받습니다.", "실행 기록의 '스킬 확인'에서 바뀐 파일을 확인하세요. 의도한 변경이면 이어서 실행(본 상태 그대로 확인한 것으로 기록), 아니면 작업 폴더에서 되돌린 뒤 이어서 실행하세요. 바뀐 스킬은 병합 뒤 새로 승인한 작업부터 쓰입니다.") if code == "SKILLS_CHANGED" else ("승인한 스킬을 확인하지 못해 다음 AI 호출 전에 멈췄습니다(승인 사본이 없거나 바뀜·실행 중 등록한 비밀값, 또는 카탈로그 스킬 캐시가 바뀜).", "카탈로그 스킬이면 관리 폴더 skills 아래 그 스킬의 캐시 폴더를 지우고 devroster skills sync로 다시 받은 뒤 이어서 실행하세요. 그 스킬 없이 계속하려면 이어서 실행하고, 승인 때 내용이 꼭 필요하면 계획을 새로 승인하세요.")
+                reason(code, why, todo + f" devroster task resume {task_id}.")
+            elif failure and failure["payload"].get("reason") == "DAILY_CAP":
+                reason(
+                    "DAILY_CAP",
+                    "오늘 종량제 추정 비용이 하루 상한에 도달했거나 상한·사용량을 읽지 못해 다음 AI 호출 전에 멈췄습니다.",
+                    f"/usage에서 오늘 사용량을 확인하고, 상한을 올리거나 내일(자정 이후) 이어서 실행하세요: devroster task resume {task_id}.",
+                )
             elif failure and failure["payload"].get("reason") == "VERIFICATION_CHANGED_SOURCE":
                 reason(
                     "VERIFICATION_CHANGED_SOURCE",
                     "A verification gate changed the source or moved Git HEAD (for example a test script ran git commit).",
                     f"Check the task branch for commits DevRoster did not make on /review?task={task_id}, undo them, then resume: devroster task resume {task_id}.",
+                )
+            elif failure and failure["payload"].get("reason") in {"REPEATED_FAILURE", "UNCHANGED_RETRY"}:
+                code = failure["payload"]["reason"]
+                reason(
+                    code,
+                    "The same check failure came back after one retry note asking for another approach."
+                    if code == "REPEATED_FAILURE"
+                    else "The step that should fix the failure changed no file, so the same failure would repeat.",
+                    f"Read the failing check output, fix the cause in the work folder, then resume (resuming with no change stops again soon): devroster task resume {task_id}.",
                 )
             elif failure and failure["payload"].get("reason") == "AWAITING_WORKFLOW_APPROVAL":
                 # A gate waiting for the user is a normal step, not a failure.
@@ -388,8 +416,9 @@ class TaskQueries:
                 payload = failure["payload"]
                 reason(
                     payload.get("code", "TASK_BLOCKED"),
-                    payload.get("reason", "Execution failed."),
-                    "Inspect the latest failure evidence and resolve its cause before resuming.",
+                    payload.get("reason", "실행이 실패했습니다."),
+                    # Neutral: some causes need a newly approved task, which the reason says (T-33).
+                    f"위 사유의 안내를 따르세요. 이어서 실행할 수 있으면: devroster task resume {task_id}",
                 )
         if task["state"] == "blocked" and not reasons:
             reason(

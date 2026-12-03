@@ -1,12 +1,17 @@
 """Approved argument-array verification, bounded to registered worktrees."""
 
 import json
+import os
 import subprocess
+import sys
+import tempfile
 from dataclasses import replace
 from pathlib import Path
 
+from agent_dev.adapters import gate_sandbox
 from agent_dev.adapters.bounded_process import run_bounded
-from agent_dev.adapters.pytest_attestation import observe
+from agent_dev.adapters.pytest_attestation import observe, observed_folder
+from agent_dev.adapters.sandbox_paths import under, worktree_problem
 from agent_dev.adapters.state.sqlite.store import identifier
 from agent_dev.adapters.worktrees import (
     changed_repositories,
@@ -97,6 +102,9 @@ class VerificationAdapter:
         )
         bindings = resolved.get("repositories", {})
         commands = resolved.get("verification", {}).get("commands", [])
+        sandbox = gate_sandbox.spec_maker(self.repository, self.config_root, resolved, bindings)
+        gate_sandbox.require_available(sandbox(False, 900))  # before any hook or gate runs (T-60, D8)
+        isolations = {}
         before = evidence_digest(bindings)
         source_commits = commit_fingerprint(bindings)
         results = []
@@ -109,6 +117,7 @@ class VerificationAdapter:
             ran = ai_hooks.run(
                 "before_verify", bundle, bundle["root"], cwd, {"task_id": task_id}, self.repository.secrets,
                 config_root=self.config_root,  # without one, snapshot hooks never run (T-94)
+                sandbox=gate_sandbox.spec_maker(self.repository, self.config_root, resolved, bindings, kind="hook"),
             )
             self.repository.event(task_id, "HookRun", {"event": "before_verify", "results": ran})
             # A failing before_verify hook is a failed required gate.
@@ -154,10 +163,13 @@ class VerificationAdapter:
                     cwd,
                     source_roots=[b["worktree"] for b in bindings.values()],
                 ) as (gate_env, read_observations):
+                    timeout = max(1, int(item.get("timeout_seconds", 900)))
+                    spec = with_observation(sandbox(item.get("network") is True, timeout), gate_env)
+                    wrapped = gate_sandbox.wrap(command, spec, env=gate_env, cwd=cwd)
+                    isolations[item["name"]] = wrapped.isolation
                     process = run_bounded(
-                        command, cwd=cwd, env=gate_env,
-                        timeout=max(1, int(item.get("timeout_seconds", 900))),
-                        limit=2_000_000, tail=12000,
+                        wrapped.argv, cwd=cwd, env=gate_env, timeout=timeout,
+                        limit=2_000_000, tail=12000, cpu_seconds=spec.cpu_seconds,
                         watch_parent=True,  # the gate ends if DevRoster is killed (T-39, D17)
                     )
                     code = 125 if process.overflow else process.returncode
@@ -169,13 +181,14 @@ class VerificationAdapter:
                     evidence = "[Output truncated; last 12000 bytes retained.]\n" + evidence
                 if process.overflow:
                     evidence = "Verification output limit exceeded (2000000 bytes).\n" + evidence
+                evidence = gate_sandbox.with_evidence(evidence, wrapped.isolation, code != 0)
             except subprocess.TimeoutExpired:
                 code, evidence = 124, "Verification timeout."
             except OSError:
                 code, evidence = 127, "Verification executable unavailable."
             except DomainError as exc:
-                if exc.code != ErrorCode.CAPABILITY_UNAVAILABLE:
-                    raise
+                if isinstance(exc, gate_sandbox.SandboxUnavailable) or exc.code != ErrorCode.CAPABILITY_UNAVAILABLE:
+                    raise  # "require" that cannot be met is never a 126 gate result (T-60)
                 code, evidence = 126, "Verification process cleanup could not be proven."
             results.append(
                 GateResult(item["name"], code == 0, item.get("required", True), code, evidence)
@@ -233,7 +246,8 @@ class VerificationAdapter:
                         result.required,
                         result.exit_code,
                         self.repository._json(
-                            {"text": result.evidence, **({"status": result.status} if result.status else {})}
+                            {"text": result.evidence, **({"status": result.status} if result.status else {}),
+                             **_isolation(isolations, result.gate)}
                         ),
                     ),
                 )
@@ -265,6 +279,7 @@ class VerificationAdapter:
                                 "exit_code": r.exit_code,
                                 "evidence": r.evidence,
                                 "test_results": observations.get(r.gate),
+                                **_isolation(isolations, r.gate),
                             }
                             for r in results
                         ],
@@ -336,3 +351,28 @@ class VerificationAdapter:
             "gates": [{"gate": r.gate, "passed": r.passed} for r in results],
             "requirement_links": linked,
         }
+
+
+def _isolation(isolations, gate) -> dict:
+    """{"isolation": ...} for a gate that ran with isolation on (nothing for "off": unchanged)."""
+    value = isolations.get(gate)
+    return {"isolation": value} if value and value.get("state") != "off" else {}
+
+
+def with_observation(spec, env, platform=None):
+    """Linux: the gate's isolation with the folder ``observe`` made for it bound in, since the
+    sandbox's own /tmp hides it (T-110). macOS writes it where it is. A folder the command can
+    already reach is not added; one that is not a real folder of this user any more (replaced by
+    a link from inside another command) refuses the gate instead of opening where it points."""
+    plugin = observed_folder(env)
+    if not plugin or not (platform or sys.platform).startswith("linux"):
+        return spec
+    if any(under(plugin, place) for place in (*spec.writable, *spec.reopen, spec.cache) if place):
+        return spec
+    if os.path.dirname(plugin) != tempfile.gettempdir():  # only the folder observe makes there
+        return replace(spec, refused=spec.refused or f"{plugin}: 정해진 위치 밖")
+    why = worktree_problem(plugin) or ("" if os.path.isdir(plugin) and not os.path.islink(plugin) else "폴더가 아님")
+    if why:
+        return replace(spec, refused=spec.refused or f"{plugin}: {why}")
+    return replace(spec, writable=(*spec.writable, plugin))
+

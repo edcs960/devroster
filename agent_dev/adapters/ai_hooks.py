@@ -100,7 +100,11 @@ def read_hooks(root) -> dict:
             if type(timeout) is not int or not 1 <= timeout <= MAX_TIMEOUT:
                 raise _fail(f"{event}[{index}]의 timeout은 1~600초입니다.")
             name = hook.get("name") or " ".join(command)[:80]
-            rows.append({"name": str(name)[:80], "run": command, "timeout": timeout})
+            network = hook.get("network", False)
+            if not isinstance(network, bool):
+                raise _fail(f"{event}[{index}]의 network는 true/false입니다.")
+            rows.append({"name": str(name)[:80], "run": command, "timeout": timeout,
+                         **({"network": True} if network else {})})  # fmt: skip
         if rows:
             events[event] = rows
     return {"events": events, "digest": _digest(root) if events else ""}
@@ -188,10 +192,14 @@ def _approved_here(bundle: dict, config_root) -> Path | None:
     return source
 
 
-def run(event: str, bundle: dict | None, project_root, cwd, context: dict, secrets=(), *, config_root) -> list[dict]:
+def run(event: str, bundle: dict | None, project_root, cwd, context: dict, secrets=(), *, config_root,
+        sandbox=None) -> list[dict]:  # fmt: skip
     """Run the event's hooks in order. Blocking events stop at the first failure.
 
-    ``config_root`` is the workspace whose approval counts; without a match nothing runs."""
+    ``config_root`` is the workspace whose approval counts; without a match nothing runs.
+    ``sandbox``: spec(network, timeout) from the task's snapshot (T-60); None runs as before.
+    A ``require`` that cannot be met raises SandboxUnavailable before any hook runs: the task
+    stops instead of a failing hook sending the code role back."""
     if not bundle or event not in bundle.get("events", {}):
         return []
     from agent_dev.adapters.bounded_process import run_bounded
@@ -218,24 +226,39 @@ def run(event: str, bundle: dict | None, project_root, cwd, context: dict, secre
             **{f"DEVROSTER_{k.upper()}": str(v) for k, v in context.items() if v is not None},
         },
     )
+    from agent_dev.adapters import gate_sandbox
+
+    if sandbox is not None:
+        gate_sandbox.require_available(sandbox(False, 600))
     results = []
     for hook in bundle["events"][event]:
         started = time.monotonic()
+        isolation = None
         try:
+            command = _command(project_root, hook["run"])
+            spec = sandbox(hook.get("network") is True, hook["timeout"]) if sandbox else gate_sandbox.Spec()
+            wrapped = gate_sandbox.wrap(command, spec, env=env, cwd=Path(cwd))
+            isolation = wrapped.isolation
             process = run_bounded(
-                _command(project_root, hook["run"]),
+                wrapped.argv,
                 cwd=Path(cwd),
                 env=env,
                 timeout=hook["timeout"],
                 limit=1_000_000,
                 tail=OUTPUT_TAIL,
+                # Isolated hooks run under the supervisor too: they end with DevRoster (T-60).
+                watch_parent=sandbox is not None, cpu_seconds=spec.cpu_seconds,
             )
             code = 125 if process.overflow else process.returncode
-            output = process.output.decode("utf-8", errors="replace")
+            # The tail first, then the isolation line: a long output never cuts the line off.
+            tail = process.output.decode("utf-8", errors="replace")[-OUTPUT_TAIL:]
+            output = gate_sandbox.with_evidence(tail, isolation, code != 0)
         except subprocess.TimeoutExpired:
             code, output = 124, f"제한 시간({hook['timeout']}초)을 넘겨 중단했습니다."
         except DomainError as exc:
-            code, output = 126, str(exc)
+            if isinstance(exc, gate_sandbox.SandboxUnavailable):
+                raise  # never a failed hook row: that would send the code role back (T-60, D20)
+            code, output = 126, str(exc)[-OUTPUT_TAIL:]
         except OSError:
             code, output = 127, "명령을 실행할 수 없습니다. 실행 파일 이름과 경로를 확인해주세요."
         result = {
@@ -244,7 +267,8 @@ def run(event: str, bundle: dict | None, project_root, cwd, context: dict, secre
             "ok": code == 0,
             "exit_code": code,
             "seconds": round(time.monotonic() - started, 2),
-            "output": redact(output[-OUTPUT_TAIL:], tuple(secrets)),
+            "output": redact(output, tuple(secrets)),
+            **({"isolation": isolation} if isolation and isolation.get("state") != "off" else {}),
         }
         results.append(result)
         if not result["ok"] and EVENTS[event] == "block":

@@ -26,7 +26,7 @@ import sqlite3
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from agent_dev.adapters import trust_outside, workspace_trust
+from agent_dev.adapters import tool_configs, trust_outside, workspace_trust
 from agent_dev.adapters.trust_outside import OutsideUnreadable
 from agent_dev.adapters.workspace_trust import status
 from agent_dev.domain.content import digest
@@ -34,6 +34,8 @@ from agent_dev.domain.env_routing import routes_ai_requests
 from agent_dev.domain.errors import DomainError, ErrorCode
 
 SHOWN_IDS = 10
+ROLE_LIMIT = 64 * 1024  # workflow_runtime.ROLE_OVERRIDE_LIMIT: what a run would accept
+ROLE_FILES = 200  # more override files than any real profile has roles: not read, not trusted
 
 
 def _argv(value) -> list[str]:
@@ -58,6 +60,7 @@ class Review:
     db_identity: list[int] | None = None
     outside: str = ""
     digest: str = ""
+    role_files: list = field(default_factory=list)  # (name, bytes) for the pre-trust scan only
     causes: dict = field(default_factory=dict)  # part -> "read" | "unsavable_frozen" | "unsavable_latest"
 
 
@@ -122,6 +125,8 @@ def _command_items(verification: list, previews: list, review: Review) -> None:
             review.items.append({
                 "kind": "검증 명령", "name": str(row.get("name", "")), "command": _argv(row.get("command")),
                 "folder": str(row.get("cwd") or "."),
+                **({"detail": "네트워크 허용: 격리 실행에서도 외부에 접속", "badge": "네트워크 허용"}
+                   if row.get("network") is True else {}),
             })  # fmt: skip
     for row in previews:
         if isinstance(row, dict):
@@ -139,8 +144,28 @@ def _commands(settings: dict, review: Review) -> None:
         verification = settings.get("verification") or []
         previews = settings.get("preview_services") or []
         review.canonical.update(runners=runners, verification=verification, preview_services=previews)
+        sandbox = settings.get("verification_sandbox", "prefer")
+        if sandbox != "prefer":  # the default stays out: folders trusted before keep their digest
+            review.canonical["verification_sandbox"] = sandbox
+        _sandbox_item(sandbox, review)
         _runner_items(runners, review)
         _command_items(verification, previews, review)
+
+
+SANDBOX_LABELS = {"off": "끔(권장하지 않음)", "require": "필수"}
+
+
+def _sandbox_item(mode, review: Review, before_isolation: bool = False) -> None:
+    """The verification isolation when it is not the default (T-60)."""
+    if before_isolation:
+        review.items.append({
+            "kind": "검증 격리", "name": "없음(이 기능 전에 승인됨)", "command": [], "warning": True,
+            "detail": "이 작업의 검증·확인 명령은 격리 없이 실행됩니다(홈 폴더 파일·네트워크 접근 가능)",
+        })  # fmt: skip
+    elif mode in SANDBOX_LABELS:
+        review.items.append({
+            "kind": "검증 격리", "name": SANDBOX_LABELS[mode], "command": [], "warning": mode == "off",
+        })  # fmt: skip
 
 
 def _repositories(profile: dict, source_root: Path, review: Review) -> None:
@@ -191,6 +216,10 @@ def _profile_items(value, review: Review, source_root: Path | None, part: str, u
         _runner_items({str(row.get("provider")): config}, review)
     verification = value.get("verification") or {}
     commands = verification.get("commands") if isinstance(verification, dict) else verification
+    if isinstance(verification, dict):
+        # Only an approved input without the key really runs without isolation (approved before).
+        old = part == "승인된 실행 입력" and bool(commands) and "sandbox" not in verification
+        _sandbox_item(verification.get("sandbox"), review, before_isolation=old)
     _command_items(commands or [], value.get("preview_services") or [], review)
     names = {n for n in value.get("environment_keys") or [] if isinstance(n, str)}
     if source_root is not None:
@@ -402,6 +431,89 @@ def _acts(messenger, review: Review) -> dict | None:
         return None
 
 
+STATES = {"read": "읽음", "unreadable": "읽지 못함", "not_read": "읽기 한도로 내용 안 봄", "link": "링크(따라가지 않음)"}
+
+
+def _tool_configs(root, review: Review) -> None:
+    """Other AI tools' settings anywhere in the project folder (T-114): listed with what they may
+    change, and in the digest (path, kind, read state, warnings) only when there are some."""
+    found = tool_configs.scan(Path(workspace_trust.locations_for(root).source_root))
+    if not found["rows"] and not found["partial"]:
+        return
+    for path, _kind, state, marks in found["rows"][:50]:
+        review.items.append({
+            "kind": "프로젝트의 AI 도구 설정", "name": path, "command": [],
+            "detail": str(STATES.get(state, state)) + (" · 주의: " + ", ".join(marks) if marks else "")
+            + " · 그 도구를 이 폴더에서 열면 적용될 수 있음(Codex는 신뢰한 프로젝트의 .codex 설정을 역할 실행에도 적용할 수 있음)",
+        })  # fmt: skip
+    if len(found["rows"]) > 50:
+        review.items.append({"kind": "프로젝트의 AI 도구 설정", "name": f"외 {len(found['rows']) - 50}개", "command": [], "detail": "목록 생략"})
+    if found["partial"]:
+        review.items.append({"kind": "프로젝트의 AI 도구 설정", "name": "일부만 검사", "command": [],
+                             "detail": "폴더가 커서 검사 한도(항목 10만 개)까지만 찾았습니다."})  # fmt: skip
+    review.canonical["tool_configs"] = {"rows": found["rows"], "partial": found["partial"]}
+
+
+def _roles(root, review: Review) -> None:
+    """Role instruction overrides a run would put into the AI's instructions (D2, T-63): listed,
+    and in the digest only when there is one, so folders without them keep their digest."""
+    from agent_dev.core.io import UnsafeFile, read_regular_file
+    from agent_dev.domain.content import content_digest
+
+    directory = Path(workspace_trust.locations_for(root).role_dir)
+    if not directory.exists() and not directory.is_symlink():
+        return
+    if directory.is_symlink() or not directory.is_dir():
+        _unread(review, "역할 지시 재정의")
+        return
+    rows = []
+    try:
+        entries = sorted(directory.iterdir())
+        if sum(1 for path in entries if path.suffix.lower() == ".md") > ROLE_FILES:
+            raise OSError("too many role override files")
+        for path in entries:
+            if path.suffix.lower() != ".md":  # developer.MD opens as developer.md on macOS/Windows
+                continue
+            data = read_regular_file(path, ROLE_LIMIT)
+            data.decode("utf-8")
+            rows.append([path.name, content_digest(data)])
+            review.role_files.append((path.name, data))
+            review.items.append({
+                "kind": "역할 지시 재정의", "name": path.name, "command": [],
+                "detail": f"{len(data)}바이트 · AI 지시에 들어감 · 권한은 바꾸지 못함",
+            })  # fmt: skip
+    except (UnsafeFile, OSError, UnicodeDecodeError):
+        _unread(review, "역할 지시 재정의")
+        return
+    if rows:
+        review.canonical["role_overrides"] = rows
+
+
+def _scan(root, found: Review) -> dict | None:
+    """safe-anything warnings on the MCP commands and role overrides (never in the digest, D10)."""
+    from agent_dev.adapters import security_scan
+
+    servers = [row for row in found.canonical.get("mcp") or [] if isinstance(row, dict)]
+    if not servers and not found.role_files:
+        return None
+    try:
+        target = digest({"mcp": servers, "roles": found.canonical.get("role_overrides")})
+    except ValueError:
+        return None
+    locations = workspace_trust.locations_for(root)
+    workspace = str(Path(locations.config_root).resolve())
+
+    def build(staged):
+        from agent_dev.adapters import scan_staging
+
+        security_scan.add_mcp(staged, servers)
+        for index, (name, data) in enumerate(found.role_files):
+            scan_staging.add(staged, f"역할 지시 재정의/{name}", data, instructions=True, copy=f"roles/{index}/{name}")
+
+    return security_scan.cached_scan(workspace, "trust", "settings", target, build, locations=locations,
+                                     forbidden=(locations.source_root, locations.config_root))  # fmt: skip
+
+
 def _hooks(root, review: Review) -> None:
     from agent_dev.adapters import ai_hooks
 
@@ -428,6 +540,8 @@ def collect(root) -> Review:
     )
     _connections(root, review)
     _outside(root, settings, review, profile_names)
+    _roles(root, review)
+    _tool_configs(root, review)
     _hooks(root, review)  # separately approved: listed, not part of the digest
     review.items = _dedupe(review.items)
     target = {
@@ -449,8 +563,10 @@ def review(root) -> dict:
     if not result["needs_trust"]:
         return dict(result, items=[], readable=True, digest="")
     found = collect(root)
+    scan = None if result["trusted"] else _scan(root, found)  # warnings only, outside the digest
     return dict(
         result,
+        scan=scan,
         items=[] if result["trusted"] else found.items,
         digest=found.digest,
         readable=not found.unreadable,

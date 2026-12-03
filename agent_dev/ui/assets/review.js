@@ -333,6 +333,32 @@
       if (error !== stale) $('drift-status').textContent = '드리프트 검사 상태를 불러오지 못했습니다: ' + errText(error);
     }
   }
+  // safe-anything on this task's change (adapters/review_scan.py, T-63): warnings only, as text.
+  const SCAN_ORDER = ['신규', '해소', '비교 확인 필요', '기존'], SCAN_SEVERITY = {critical: '매우 높음', high: '높음', medium: '중간', low: '낮음'};
+  let scanTimer = null;
+  async function loadScan(g, start) {
+    clearTimeout(scanTimer);
+    try {
+      if (start) await request('security-scan-start', {}, g);
+      const scan = await request('security-scan?' + new URLSearchParams({task}), undefined, g);
+      $('scan-run').disabled = scan.state === 'running';
+      $('scan-status').textContent = scan.state === 'running' ? '보안 검사 중… 변경 내용은 그대로 볼 수 있습니다.' : scan.state === 'idle' ? '아직 검사하지 않았습니다.' : '';
+      const box = $('scan-modules'); box.replaceChildren();
+      for (const [module, result] of Object.entries(scan.modules || {})) {
+        const counts = SCAN_ORDER.map(c => `${c} ${(result.counts || {})[c] || 0}`).join(' · ');
+        box.append(node('h3', `${module} · ${result.state}`), node('p', counts + (result.reason ? ' — ' + result.reason : ''), 'review-meta'));
+        const list = node('ol', undefined, 'drift-findings');
+        for (const item of (result.items || []).filter(i => i.class !== '기존').slice(0, 50)) {
+          const li = node('li', undefined, 'drift-finding'); li.dataset.severity = item.severity;
+          li.append(node('strong', `${item.class} · ${SCAN_SEVERITY[item.severity] || item.severity} · ${item.rule}`), node('p', `${item.path}:${item.line}${item.stage ? ' · ' + item.stage : ''}`, 'review-meta'));
+          list.append(li);
+        }
+        box.append(list);
+      }
+      if (scan.state === 'running') scanTimer = setTimeout(() => loadScan(generation, false), 2000);
+    } catch (error) { if (error !== stale) { $('scan-status').textContent = '보안 검사 결과를 받지 못했습니다(검토에는 영향 없음).'; } }
+  }
+  $('scan-run').addEventListener('click', () => { $('scan-run').disabled = true; loadScan(generation, true); });
   $('drift-run').addEventListener('click', async () => {
     $('drift-run').disabled = true;
     try { await request('drift-start', {}); loadDrift(generation); } catch (error) { $('drift-run').disabled = false; failure(error); }
@@ -522,6 +548,7 @@
       loadEvidence(g);
       loadSignals(g);
       loadDrift(g);
+      loadScan(g, true);
       loadPreview(g);
       loadDesigns(g);
       const first = data.modules.flatMap(m => m.files.map(f => [m.id, f.stage, f.path]))[0];

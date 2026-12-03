@@ -1,5 +1,7 @@
+import json
 import sqlite3
 import subprocess
+import time
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
@@ -216,3 +218,150 @@ def test_bounded_reentry(repository, tmp_path):
         assert flow.execute("T1", lease)["reason"] == "REENTRY_EXHAUSTED"
     assert runner.calls == 2
     assert repository.db.rows("SELECT * FROM findings")[0]["retries"] == 1
+
+
+def issue(issue_type="implementation", root_cause="bad result", target="developer"):
+    decision = {"handoff_status": "issue", "issue_type": issue_type, "root_cause": root_cause, "reentry_step_id": target}
+    return "```json\n" + json.dumps(decision, ensure_ascii=False) + "\n```"
+
+
+def findings(repository):
+    return repository.db.rows("SELECT * FROM findings ORDER BY rowid")
+
+
+def test_a_rephrased_root_cause_does_not_reset_the_linear_retry_budget(repository, tmp_path):
+    flow, runner = coordinator(repository, tmp_path, [issue(root_cause="원인 A"), issue(root_cause="다른 표현 B"), PASS])
+    with ExecutionSafety(repository).lease("task:T1") as lease:
+        assert flow.execute("T1", lease)["reason"] == "REENTRY_EXHAUSTED"
+    assert runner.calls == 2 and len(findings(repository)) == 1 and findings(repository)[0]["retries"] == 1
+
+
+def test_a_new_word_for_the_issue_type_does_not_reset_it_either(repository, tmp_path):
+    flow, runner = coordinator(repository, tmp_path, [issue("bug"), issue("Bug Fix"), PASS])  # both: other
+    with ExecutionSafety(repository).lease("task:T1") as lease:
+        assert flow.execute("T1", lease)["reason"] == "REENTRY_EXHAUSTED"
+    assert runner.calls == 2
+
+
+def test_another_kind_of_issue_has_its_own_budget(repository, tmp_path):
+    flow, runner = coordinator(repository, tmp_path, [issue("implementation"), issue("design"), PASS])
+    with ExecutionSafety(repository).lease("task:T1") as lease:
+        assert flow.execute("T1", lease)["state"] == "verifying"
+    assert runner.calls == 3 and len(findings(repository)) == 2
+
+
+def test_the_linear_key_names_the_phase_that_raised_the_issue(repository, tmp_path):
+    from agent_dev.domain.findings import retry_fingerprint
+
+    repository.create_plan("p", "plan2", "design", 1, [{"id": "T2", "title": "Two phases"}])
+    repository.approve("plan", "plan2", 1, "user")
+    repository.create_snapshot("T2", {
+        "design": "## Scope\nApproved design\n## Acceptance\nTests pass\n## Constraints\nApproved paths only",
+        "repositories": {"source": {"worktree": str(tmp_path / "worktree")}},
+        "phases": [{"id": "developer", "capabilities": ["code.write"]}, {"id": "qa", "capabilities": []}],
+        "verification": {"required_gates": ["unit"], "commands": []},
+    })  # fmt: skip
+    flow, _runner = coordinator(repository, tmp_path, [PASS, issue(), PASS, PASS])
+    with ExecutionSafety(repository).lease("task:T2") as lease:
+        assert flow.execute("T2", lease)["state"] == "verifying"
+    event = repository.db.rows("SELECT payload_json FROM events WHERE aggregate_id='T2' AND kind='FindingDetected'")
+    assert len(event) == 1
+    assert json.loads(event[0]["payload_json"])["fingerprint"] == retry_fingerprint("T2", "qa", "developer", "implementation")
+
+
+def test_an_after_edit_hook_failing_with_other_output_still_uses_one_budget(repository, tmp_path):
+    runs = iter(range(10))
+
+    def hooks(task_id, event, context):
+        return [{"ok": False, "name": "lint", "exit_code": 1, "output": f"line {next(runs)}: error at 12:0{next(runs)}"}]
+
+    runner = FakeRunner([PASS, PASS, PASS])
+    flow = WorkflowCoordinator(repository, runner, FilesystemArtifacts(repository, tmp_path / "output"),
+                               SnapshotPhaseCatalog(repository, tmp_path), parse_harness, hooks=hooks)  # fmt: skip
+    with ExecutionSafety(repository).lease("task:T1") as lease:
+        assert flow.execute("T1", lease)["reason"] == "REENTRY_EXHAUSTED"
+    assert runner.calls == 2
+
+
+def test_every_phase_context_lists_the_issue_types(repository, tmp_path):
+    from agent_dev.domain.findings import ISSUE_TYPES
+
+    context = json.loads(FilesystemArtifacts(repository, tmp_path / "output").context("T1", "developer"))
+    assert all(value in context["issue_type_rule"] for value in ISSUE_TYPES)
+
+
+def test_a_linear_hook_failing_the_same_way_gets_one_note_then_stops(repository, tmp_path):
+    """T-45 on the linear path: the same after_edit failure with nothing changed in between."""
+    repository.create_plan("p", "plan3", "design", 1, [{"id": "T3", "title": "Hooked"}])
+    repository.approve("plan", "plan3", 1, "user")
+    repository.create_snapshot("T3", {
+        "design": "## Scope\nApproved design\n## Acceptance\nTests pass\n## Constraints\nApproved paths only",
+        "repositories": {"source": {"worktree": str(tmp_path / "worktree")}},
+        "phases": [{"id": "developer", "capabilities": ["code.write"]}],
+        "verification": {"required_gates": ["unit"], "commands": []},
+        "execution_limits": {"max_reentries": 3},
+    })  # fmt: skip
+    seen = []
+
+    def hooks(task_id, event, context):
+        return [{"ok": False, "name": "lint", "exit_code": 1, "output": f"E501 line too long at {time.time()}"}]
+
+    class Recording(FakeRunner):
+        def execute(self, request):
+            seen.append("repeat_failure_note" in json.loads(request.context))
+            return super().execute(request)
+
+    runner = Recording([PASS] * 5)
+    flow = WorkflowCoordinator(repository, runner, FilesystemArtifacts(repository, tmp_path / "output"),
+                               SnapshotPhaseCatalog(repository, tmp_path), parse_harness, hooks=hooks)  # fmt: skip
+    with ExecutionSafety(repository).lease("task:T3") as lease:
+        result = flow.execute("T3", lease)
+    assert result["state"] == "blocked" and result["reason"] == "UNCHANGED_RETRY"
+    assert seen == [False, False, True]  # the note goes with the third try only
+    blocked = repository.db.rows("SELECT payload_json FROM events WHERE aggregate_id='T3' AND kind='ExecutionBlocked'")
+    assert json.loads(blocked[-1]["payload_json"])["reason"] == "UNCHANGED_RETRY"
+
+
+def test_a_linear_hook_failing_the_same_way_after_real_changes_stops_as_repeated(repository, tmp_path):
+    repository.create_plan("p", "plan4", "design", 1, [{"id": "T4", "title": "Hooked"}])
+    repository.approve("plan", "plan4", 1, "user")
+    repository.create_snapshot("T4", {
+        "design": "## Scope\nApproved design\n## Acceptance\nTests pass\n## Constraints\nApproved paths only",
+        "repositories": {"source": {"worktree": str(tmp_path / "worktree")}},
+        "phases": [{"id": "developer", "capabilities": ["code.write"]}],
+        "verification": {"required_gates": ["unit"], "commands": []},
+        "execution_limits": {"max_reentries": 3},
+    })  # fmt: skip
+    writes = iter(range(10))
+
+    def hooks(task_id, event, context):
+        (tmp_path / "worktree" / f"edit{next(writes)}.txt").write_text("x", encoding="utf-8")  # the step changed files
+        return [{"ok": False, "name": "lint", "exit_code": 1, "output": "E501 line too long"}]
+
+    flow = WorkflowCoordinator(repository, FakeRunner([PASS] * 5), FilesystemArtifacts(repository, tmp_path / "output"),
+                               SnapshotPhaseCatalog(repository, tmp_path), parse_harness, hooks=hooks)  # fmt: skip
+    with ExecutionSafety(repository).lease("task:T4") as lease:
+        assert flow.execute("T4", lease)["reason"] == "REPEATED_FAILURE"
+
+
+def test_a_passing_hook_in_between_ends_the_streak(repository, tmp_path):
+    """T-45: the same lint failure with passes between is not "in a row"."""
+    repository.create_plan("p", "plan5", "design", 1, [{"id": "T5", "title": "Two steps"}])
+    repository.approve("plan", "plan5", 1, "user")
+    repository.create_snapshot("T5", {
+        "design": "## Scope\nApproved design\n## Acceptance\nTests pass\n## Constraints\nApproved paths only",
+        "repositories": {"source": {"worktree": str(tmp_path / "worktree")}},
+        "phases": [{"id": "developer", "capabilities": ["code.write"]}, {"id": "qa", "capabilities": []}],
+        "verification": {"required_gates": ["unit"], "commands": []},
+        "execution_limits": {"max_reentries": 5},
+    })  # fmt: skip
+    runs = iter(range(1, 20))
+
+    def hooks(task_id, event, context):
+        return [{"ok": next(runs) % 2 == 0, "name": "lint", "exit_code": 1, "output": "E501 line too long"}]
+
+    outputs = [PASS, PASS, issue(target="developer"), PASS, PASS, issue(target="developer"), PASS, PASS, PASS]
+    flow = WorkflowCoordinator(repository, FakeRunner(outputs), FilesystemArtifacts(repository, tmp_path / "output"),
+                               SnapshotPhaseCatalog(repository, tmp_path), parse_harness, hooks=hooks)  # fmt: skip
+    with ExecutionSafety(repository).lease("task:T5") as lease:
+        assert flow.execute("T5", lease)["state"] == "verifying"

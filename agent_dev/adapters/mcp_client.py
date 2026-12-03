@@ -291,6 +291,7 @@ class McpClient:
         self.protocol_version = MODERN_PROTOCOLS[0]
         self.protocol_era = "modern"
         self.closed = False
+        self.tool_guard: Any = None  # the owner's check of a refreshed tool row (T-114)
         self.bindings = {}
         self.tool_schemas = {}
         self.cancelled = threading.Event()
@@ -303,7 +304,8 @@ class McpClient:
         try:
             if self.config["transport"] == "stdio":
                 argv = self.config["command"]
-                binary = shutil.which(argv[0])
+                # The executable the confirmed launch measured (T-114); never looked up again.
+                binary = self.config.get("_executable") or shutil.which(argv[0])
                 if not binary:
                     fail(
                         "MCP 실행 파일이 없습니다. 설치 준비를 확인해주세요.",
@@ -582,8 +584,14 @@ class McpClient:
         except RpcError as exc:
             if self.protocol_era != "modern" or self.process or exc.rpc_code != -32020:
                 raise
-            # Refresh a stale binding once. Existing Integrations readonly checks still apply.
-            self.tools()
+            # Refresh a stale binding once. Existing Integrations readonly checks still apply,
+            # and the owner's tool check runs on the refreshed list too (T-114).
+            refreshed = self.tools()
+            guard = getattr(self, "tool_guard", None)
+            if guard is not None:
+                for tool in refreshed:
+                    if isinstance(tool, dict) and tool.get("name") == name:
+                        guard(tool)
             if _schema_contract(original_schema) != _schema_contract(self.tool_schemas.get(name)):
                 fail(
                     "MCP 도구 스키마가 변경되었습니다. 연결을 다시 검사해주세요.",

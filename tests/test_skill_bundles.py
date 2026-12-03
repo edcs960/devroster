@@ -236,6 +236,35 @@ def test_sync_never_replaces_a_skill_it_does_not_manage(tmp_path, source_repo, t
     assert store.status(target_repo, ["alpha"]) == {"alpha": "conflict"}
 
 
+def test_a_copy_the_user_edited_is_kept_until_replacing_it_is_chosen(tmp_path, source_repo, target_repo):
+    """T-68 U1: sync and pruning keep an edited managed copy; replace_modified overwrites it."""
+    store = SkillStore(tmp_path / "cache", fixture_catalog(*source_repo))
+    store.sync_repository(target_repo, ["alpha", "beta"])
+    edited = target_repo / ".agents" / "skills" / "alpha" / "SKILL.md"
+    edited.write_text(edited.read_text(encoding="utf-8") + "\nMY NOTE\n", encoding="utf-8")
+    assert store.status(target_repo, ["alpha"]) == {"alpha": "modified"}
+    report = store.sync_repository(target_repo, ["alpha", "beta"])
+    assert report["kept"] == ["alpha"] and "alpha" not in report["installed"] + report["unchanged"]
+    assert "MY NOTE" in edited.read_text(encoding="utf-8")
+    pruned = store.sync_repository(target_repo, ["beta"])  # alpha deselected: still kept
+    assert pruned["kept"] == ["alpha"] and "alpha" not in pruned["removed"] and edited.is_file()
+    replaced = store.sync_repository(target_repo, ["alpha"], replace_modified=True)
+    assert replaced["installed"] == ["alpha"] and "MY NOTE" not in edited.read_text(encoding="utf-8")
+    assert store.status(target_repo, ["alpha"]) == {"alpha": "installed"}
+
+
+def test_an_edited_claude_copy_is_kept_too(tmp_path, source_repo, target_repo):
+    store = SkillStore(tmp_path / "cache", fixture_catalog(*source_repo))
+    store.sync_repository(target_repo, ["alpha"], links=False)  # a real copy, not a link
+    copy = target_repo / ".claude" / "skills" / "alpha"
+    assert copy.is_dir() and not copy.is_symlink()
+    (copy / "SKILL.md").write_text("changed by hand\n", encoding="utf-8")
+    assert store.status(target_repo, ["alpha"]) == {"alpha": "modified"}
+    assert store.sync_repository(target_repo, ["alpha"], links=False)["kept"] == ["alpha"]
+    assert (copy / "SKILL.md").read_text(encoding="utf-8") == "changed by hand\n"
+    assert store.sync_repository(target_repo, [], links=False)["kept"] == ["alpha"]
+
+
 # Snapshot and prompts -----------------------------------------------------------------
 
 
@@ -366,3 +395,15 @@ def test_setup_keeps_module_choices_and_stores_them_per_repository(tmp_path, mon
 
 
 
+
+
+def test_the_cli_asks_for_replacing_edited_copies_explicitly(monkeypatch, tmp_path):
+    from agent_dev.adapters import skill_cli
+    from agent_dev.adapters.command_line import parser
+
+    seen = {}
+    monkeypatch.setattr(skill_cli, "sync", lambda root, **kwargs: seen.update(kwargs) or {})
+    skill_cli.run(parser().parse_args(["skills", "sync", "--root", str(tmp_path)]))
+    assert seen == {"dry_run": False, "replace_modified": False}
+    skill_cli.run(parser().parse_args(["skills", "sync", "--replace-modified", "--root", str(tmp_path)]))
+    assert seen["replace_modified"] is True

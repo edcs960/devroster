@@ -6,12 +6,12 @@
   const ask = (title, body, confirm, opts = {}) => globalThis.DevRosterUI ? globalThis.DevRosterUI.confirmAction(title, body, confirm, opts) : Promise.resolve(window.confirm(title + '\n' + body));
   // Shared settings screen. Every action calls the local settings API; rules live in the services.
   const $ = id => document.getElementById(id);
-  const LIMITS = ['max_attempts', 'max_runner_seconds', 'phase_timeout_seconds', 'max_reentries', 'session_timeout_seconds'];
+  const LIMITS = ['max_attempts', 'max_runner_seconds', 'phase_timeout_seconds', 'max_reentries', 'session_timeout_seconds', 'same_failure_limit'];
   const LABELS = {
     'ai.provider': '기본 AI 도구', 'ai.model': '모델', 'ai.effort': '추론 강도',
     'limits.max_attempts': '최대 시도', 'limits.max_runner_seconds': '실행 최대 초',
     'limits.phase_timeout_seconds': '단계 제한 초', 'limits.max_reentries': '재진입 횟수',
-    'limits.session_timeout_seconds': '세션 제한 초'
+    'limits.session_timeout_seconds': '세션 제한 초', 'limits.same_failure_limit': '같은 실패 반복 한도'
   };
   const ORIGINS = {global: '공통값', project: '프로젝트 지정', default: '기본값'};
   // workspaceRoot: the open workspace (connections, storage, worktrees). targetRoot: the project

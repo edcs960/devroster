@@ -126,7 +126,7 @@
     const cols=make('div',undefined,'columns');field(cols,'검증 이름',row.name,'text','name');field(cols,'실행할 모듈',row.module,'text','module',[...$('modules').children].map(c=>{const key=c.querySelector('[data-field=id]').value;return [key,key];}));card.append(cols);
     field(card,'명령 (실행파일 + 인수)',argvText(row.command||[]),'text','command');card.append(make('p','예: npm run build / python -m pytest -q. &&, 파이프 등 shell 문법은 사용하지 않습니다.','hint'));
     const advanced=make('details',undefined,'gate-advanced');advanced.append(make('summary','실행 폴더·시간·시험 단계·필수 검증'));card.append(advanced);const second=make('div',undefined,'columns');field(second,'실행 폴더 (모듈 기준)',row.cwd||'.','text','cwd');field(second,'제한시간 (초)',row.timeout_seconds||900,'number','timeout_seconds');field(second,'시험 단계',row.level||'','text','level',[['','미분류'],['unit','단위 시험'],['integration','통합 시험'],['system','시스템 시험'],['check','검사(빌드·lint 등)']]);advanced.append(second);
-    const label=make('label',undefined,'check'),check=make('input');check.type='checkbox';check.checked=row.required!==false;check.dataset.field='required';label.append(check,document.createTextNode('필수 검증: 실패하면 개발 완료를 차단'));advanced.append(label);$('gates').append(card);
+    const label=make('label',undefined,'check'),check=make('input');check.type='checkbox';check.checked=row.required!==false;check.dataset.field='required';label.append(check,document.createTextNode('필수 검증: 실패하면 개발 완료를 차단'));advanced.append(label);const netLabel=make('label',undefined,'check'),net=make('input');net.type='checkbox';net.checked=row.network===true;net.dataset.field='network';netLabel.append(net,document.createTextNode('네트워크 허용: 격리 실행에서도 이 명령은 외부 네트워크에 접속할 수 있음(필요한 명령만)'));advanced.append(netLabel);$('gates').append(card);
   }
   function previewCard(row={}) {
     const card=make('div',undefined,'card');card.dataset.kind='preview';const header=make('div',undefined,'card-title');header.append(make('h3','미리보기 서비스'),removeButton(card));card.append(header);
@@ -146,8 +146,13 @@
   // The automatic price list is in USD; another currency needs the project's own exchange rate.
   function showExchange() {const off=$('cost-currency').value==='USD';$('cost-exchange').hidden=off;$('cost-exchange-hint').hidden=off;}
   $('cost-currency').addEventListener('change',showExchange);
+  // D-31: typing a first budget turns 'pause at budget' on (once the user touches it, it is theirs);
+  // clearing that budget again turns it back off. A saved budget keeps its saved choice.
+  $('cost-budget').addEventListener('input',()=>{if(state.pauseAuto!=='free'&&state.pauseAuto!=='auto')return;const has=$('cost-budget').value.trim()!=='';$('cost-pause').checked=has;state.pauseAuto=has?'auto':'free';});
+  $('cost-pause').addEventListener('change',()=>{state.pauseAuto='user';});
   function renderPolicy(policy) {
-    $('cost-currency').value=policy?.currency||'USD';$('cost-exchange-rate').value=rateText(policy?.exchange_rate);showExchange();$('cost-budget').value=rateText(policy?.estimated_budget);$('cost-thresholds').value=(policy?.alert_thresholds||[]).map(v=>Math.round(v*10000)/100).join(', ');$('cost-pause').checked=!!policy?.pause_at_budget;
+    $('cost-currency').value=policy?.currency||'USD';$('cost-exchange-rate').value=rateText(policy?.exchange_rate);showExchange();$('cost-budget').value=rateText(policy?.estimated_budget);$('cost-thresholds').value=(policy?.alert_thresholds||[]).map(v=>Math.round(v*10000)/100).join(', ');$('cost-pause').checked=!!policy?.pause_at_budget;$('cost-daily-cap').value=rateText(policy?.daily_cap);
+    state.pauseAuto=policy?.estimated_budget==null?'free':'saved';  // D-31: a first budget turns pausing on
     $('price-book').replaceChildren();(policy?.price_book||[]).forEach(priceCard);
     state.billing={...(policy?.billing||{})};
   }
@@ -197,9 +202,12 @@
     const thresholds=$('cost-thresholds').value.split(',').map(v=>v.trim()).filter(Boolean).map(v=>num(v)/100),budget=num($('cost-budget').value);
     const pause=$('cost-pause').checked,currency=$('cost-currency').value,exchange=currency==='USD'?null:num($('cost-exchange-rate').value);
     if(exchange!==null&&!(exchange>0))throw new Error('환율은 0보다 큰 숫자로 입력해주세요.');
-    if(!book.length&&!thresholds.length&&budget===null&&!pause&&exchange===null)return Object.keys(billing).length?{billing}:null;  // a currency alone was never saved
+    const cap=num($('cost-daily-cap').value);
+    if(cap!==null&&!(cap>0))throw new Error('하루 상한은 0보다 큰 숫자로 입력해주세요.');
+    if(cap!==null&&currency!=='USD'&&exchange===null)throw new Error('하루 상한을 쓰려면 환율을 입력해주세요. 자동 가격표(USD)로 계산한 비용을 상한과 비교하는 데 씁니다.');
+    if(!book.length&&!thresholds.length&&budget===null&&!pause&&exchange===null&&cap===null)return Object.keys(billing).length?{billing}:null;  // a currency alone was never saved
     if(pause&&!(budget>0))throw new Error('예산 도달 시 멈추려면 작업당 예상 예산을 입력해주세요.');
-    return {currency,alert_thresholds:thresholds,estimated_budget:budget,pause_at_budget:pause,price_book:book,...(exchange===null?{}:{exchange_rate:exchange}),...(Object.keys(billing).length?{billing}:{})};
+    return {currency,alert_thresholds:thresholds,estimated_budget:budget,pause_at_budget:pause,price_book:book,...(exchange===null?{}:{exchange_rate:exchange}),...(Object.keys(billing).length?{billing}:{}),...(cap===null?{}:{daily_cap:cap})};
   }
   const SETTING_NAME=/(^|_)(PORT|HOST|HOSTNAME|ENV|ENVIRONMENT|MODE|LEVEL|REGION|LOCALE|TZ|DEBUG)$/i,SECRET_NAME=/(^|_)(TOKEN|KEY|SECRET|PASSWORD|PAT|CREDENTIAL)(_|$)/i;
   // A project whose values were never classified keeps masking them all; ask once (T-27).
@@ -269,9 +277,9 @@
     project(settings){$('root').value=settings.root;if(settings.root_problem)fieldError($('root'),settings.root_problem);else clearFieldError($('root'));$('name').value=settings.name;$('project-id').value=settings.project_id;$('project-id').disabled=settings.profile_version>0;$('create-directories').checked=!!settings.create_directories;$('modules').replaceChildren();restoringModules=true;try{settings.modules.forEach(moduleCard);}finally{restoringModules=false;}refreshModuleChoices();
       const quoted="'"+settings.root.replace(/'/g,/^[A-Za-z]:/.test(settings.root)?"''":"'\\''")+"'";$('commands').textContent=`devroster studio --root ${quoted}\ndevroster dashboard --root ${quoted}\ndevroster setup --check --check-auth --root ${quoted}`;},
     development(settings){$('gates').replaceChildren();$('preview-services').replaceChildren();settings.verification.forEach(gateCard);(settings.preview_services||[]).forEach(previewCard);renderPolicy(settings.usage_policy);renderBilling();
-      $('limits').replaceChildren();const labels={max_attempts:'최대 AI 실행 횟수',max_runner_seconds:'총 AI 실행 시간 (초)',phase_timeout_seconds:'단계별 제한시간 (초)',max_reentries:'재진입 횟수',session_timeout_seconds:'세션 제한시간 (초, 0: 역할별 합)'};Object.entries(settings.limits).forEach(([k,v])=>field($('limits'),labels[k],v,'number',k));
+      $('limits').replaceChildren();const labels={max_attempts:'최대 AI 실행 횟수',max_runner_seconds:'총 AI 실행 시간 (초)',phase_timeout_seconds:'단계별 제한시간 (초)',max_reentries:'재진입 횟수',session_timeout_seconds:'세션 제한시간 (초, 0: 역할별 합)',same_failure_limit:'같은 실패 반복 한도'};Object.entries(settings.limits).forEach(([k,v])=>field($('limits'),labels[k],v,'number',k));
       $('ports').replaceChildren();Object.entries(settings.ports).forEach(([k,v])=>field($('ports'),({setup:'설정 화면',studio:'기획·화면 검토',dashboard:'개발 현황'})[k]+' 포트',v,'number',k));
-      $('verification-scope').value=settings.verification_scope||'all';$('completion-mode').value=settings.completion_mode||'local';$('drift-gate').value=settings.drift_gate||'off';$('untrusted-repository').checked=!!settings.untrusted_repository;$('output-language').value=settings.output_language||'';$('test-paths').value=(settings.test_paths||[]).join(', ');$('document-paths').value=(settings.document_paths||[]).join(', ');$('wiki-dir').value=settings.wiki_dir||'';renderStructuredWarning();},
+      $('verification-scope').value=settings.verification_scope||'all';$('verification-sandbox').value=settings.verification_sandbox||'prefer';$('completion-mode').value=settings.completion_mode||'local';$('drift-gate').value=settings.drift_gate||'off';$('untrusted-repository').checked=!!settings.untrusted_repository;$('output-language').value=settings.output_language||'';$('test-paths').value=(settings.test_paths||[]).join(', ');$('document-paths').value=(settings.document_paths||[]).join(', ');$('wiki-dir').value=settings.wiki_dir||'';renderStructuredWarning();},
     ai(settings){$('context-token').value=settings.context_policy?.token_mode||'balanced';$('context-ponytail').value=settings.context_policy?.ponytail||'off';$('provider').replaceChildren();Object.entries(state.providers).forEach(([p,info])=>{const option=make('option',info.label);option.value=p;$('provider').append(option);});$('provider').value=settings.ai.provider;$('runners').replaceChildren();Object.keys(state.providers).forEach(p=>runnerCard(p,settings.ai.runners[p]));
       state.aiTools=settings.ai_tools?{selected:[...settings.ai_tools.selected]}:null;renderSharedAi();},
     roles(settings){state.roles=structuredClone(settings.roles);$('role-domain').value=state.roles.domain;renderRoles();},
@@ -330,6 +338,8 @@
   // Skills install per git repository; modules sharing one repository share one line.
   const repoLabel=(m,row)=>row?.path?`${row.path.split(/[\\/]/).filter(Boolean).pop()} 저장소`:m;
   function renderSkillStatus(data) {const box=$('skill-status');box.replaceChildren();for(const [m,row] of Object.entries(data.suggestions||{})){box.append(make('p',`${m}: 감지 ${row.markers.join(', ')||'없음'} → 제안 ${row.suggested.join(', ')}`,'hint'));}
+    const notRun={};for(const [name,scan] of Object.entries((data.status||data).scans||{})){if(scan.state==='미실행'){(notRun[scan.reason]=notRun[scan.reason]||[]).push(name);continue;}const findings=scan.findings||[];if(scan.state==='완료'&&!findings.length)continue;const line=make('p',`스킬 ${name} · 보안 검사(safe-anything) ${scan.state}`+(findings.length?` · 경고 ${findings.length}건: `+findings.slice(0,10).map(f=>`${SCAN_SEVERITY[f.severity]||f.severity} ${f.rule} ${f.path}:${f.line}`).join(', ')+(findings.length>10?` 외 ${findings.length-10}건`:''):'')+(scan.reason?` — ${scan.reason}`:'')+(Object.keys(scan.excluded||{}).length?' · 검사에서 뺀 것: '+Object.entries(scan.excluded).map(([k,v])=>`${k} ${v}`).join(', '):''),findings.length?'warning':'hint');box.append(line);}
+    for(const [reason,names] of Object.entries(notRun))box.append(make('p',`스킬 보안 검사(safe-anything) 미실행 — ${reason} (${names.join(', ')})`,'hint'));
     for(const [m,row] of Object.entries(data.status?.repositories||{})){const counts={};Object.values(row.skills).forEach(v=>counts[v]=(counts[v]||0)+1);box.append(make('p',`${repoLabel(m,row)}: `+(Object.entries(counts).map(([k,n])=>`${SKILL_STATES[k]||k} ${n}`).join(' · ')||'선택한 스킬 없음')));
       for(const [role,names] of Object.entries(row.limits||{}))box.append(make('p',`${repoLabel(m,row)} · ${role}: 역할당 한도(12개·설명 4,000자)로 빠지는 스킬 ${names.join(', ')}`,'warning'));}
     for(const [m,row] of Object.entries(data.repositories||{})){const failed=Object.keys(row.failed||{}),origin=Object.values(row.origin||{}),count=k=>origin.filter(v=>v===k).length;box.append(make('p',`${repoLabel(m,row)}: 설치 ${row.installed.length} · 유지 ${row.unchanged.length} · 제거 ${row.removed.length} · 캐시 사용 ${count('cache')} · 새로 받음 ${count('fetched')} · 내장 ${count('local')}`+(row.conflicts.length?` · 건너뜀(같은 이름) ${row.conflicts.join(', ')}`:''),failed.length||row.conflicts.length?'warning':''));
@@ -398,7 +408,7 @@
     guidance:()=>({skills:collectSkills()}),
     development:()=>({verification:cards('gates').map(row=>({...row,command:parseArgs(row.command)})),
       preview_services:cards('preview-services').map(row=>({id:row.id,module:row.module,argv:parseArgs(row.argv),cwd:row.cwd||'.',port:row.port,readiness_path:row.readiness_path||'/',startup_timeout:row.startup_timeout,env_refs:row.env_refs.split(',').map(v=>v.trim()).filter(Boolean),allowed_origins:row.allowed_origins.split(',').map(v=>v.trim()).filter(Boolean)})),
-      usage_policy:collectPolicy(),verification_scope:$('verification-scope').value,completion_mode:$('completion-mode').value,drift_gate:$('drift-gate').value,untrusted_repository:$('untrusted-repository').checked,output_language:$('output-language').value.trim(),test_paths:splitPaths($('test-paths').value),document_paths:splitPaths($('document-paths').value),wiki_dir:$('wiki-dir').value.trim(),
+      usage_policy:collectPolicy(),verification_scope:$('verification-scope').value,verification_sandbox:$('verification-sandbox').value,completion_mode:$('completion-mode').value,drift_gate:$('drift-gate').value,untrusted_repository:$('untrusted-repository').checked,output_language:$('output-language').value.trim(),test_paths:splitPaths($('test-paths').value),document_paths:splitPaths($('document-paths').value),wiki_dir:$('wiki-dir').value.trim(),
       limits:Object.fromEntries([...$('limits').querySelectorAll('[data-field]')].map(i=>[i.dataset.field,Number(i.value)])),ports:Object.fromEntries([...$('ports').querySelectorAll('[data-field]')].map(i=>[i.dataset.field,Number(i.value)]))}),
     environment:()=>({environment:cards('env-rows'),environment_classified:!!(state.settings?.environment_classified||state.classificationTouched)}),
   };
@@ -495,7 +505,9 @@
   $('diagnose').addEventListener('click',async()=>{if(state.dirty){notice('수정 내용을 저장한 뒤 진단해주세요.',true);return;}try{busy(true);notice('환경을 확인하고 있습니다.');const data=await api('check',{root:sourceRoot(),check_auth:authCheck()});$('checks').replaceChildren();data.checks.forEach(row=>{const el=make('div',undefined,'result'),badge=make('span',({pass:'준비됨',warn:'확인 필요',fail:'조치 필요'})[row.status]||row.status,'badge '+row.status),body=make('div');body.append(make('strong',row.label||row.name),make('p',row.summary||row.message));if(row.status!=='pass'&&row.action)body.append(make('p',row.action));const detail=make('details');detail.append(make('summary','자세히 보기'),make('p',row.message));if(row.fix&&row.status!=='pass')detail.append(make('p',row.fix));body.append(detail);el.append(badge,body);$('checks').append(el);});if(data.ready)done('검사를 마쳤습니다.','확인 필요 항목도 읽어주세요.');else notice('진단 결과에 표시된 조치부터 진행해주세요.',true);}catch(e){notice(errText(e),true);}finally{busy(false);}});
   $('skills-suggest').addEventListener('click',async()=>{try{busy(true);const data=await api('skills/status',{root:sourceRoot(),modules:cards('modules').map(({id,path})=>({id,path}))});let changed=0;for(const [m,row] of Object.entries(data.suggestions)){for(const b of row.suggested){const box=$('skill-bundles').querySelector(`input[data-bundle="${CSS.escape(b)}"][data-module="${CSS.escape(b==='core'?'':m)}"]`);if(box&&!box.checked){box.checked=true;changed++;}}}if(changed){dirtySteps.add('guidance');syncStepBars();}renderSkillStatus(data);if(changed)done('감지한 스택으로 스킬 묶음을 제안했습니다.','확인한 뒤 이 단계를 저장해주세요.');else notice('현재 선택이 감지한 스택과 같습니다.');}catch(e){notice(errText(e),true);}finally{busy(false);}});
   $('skill-direction').addEventListener('change',()=>{state.dirty=true;directionNote();});
-  $('skills-sync').addEventListener('click',async()=>{if(state.dirty){notice('스킬 선택을 바꿨다면 먼저 설정을 저장해주세요.',true);return;}try{busy(true);notice('고정한 버전의 스킬을 받아 저장소에 설치하고 있습니다.');const data=await api('skills/sync',{root:sourceRoot()});renderSkillStatus(data);const failed=Object.values(data.repositories).some(r=>Object.keys(r.failed).length||r.conflicts.length);if(failed)notice('일부 스킬을 설치하지 못했습니다. 아래 결과를 확인해주세요.',true);else{$('skill-status').append(make('p','Claude Code·Codex를 다시 열면 설치한 스킬이 보입니다.','hint'));done('스킬을 저장소에 설치했습니다.');}}catch(e){notice(errText(e),true);}finally{busy(false);}});
+  // A copy the user edited is kept (T-68 U1); replacing it is a separate, confirmed choice.
+  async function syncSkills(replace){if(state.dirty){notice('스킬 선택을 바꿨다면 먼저 설정을 저장해주세요.',true);return;}if(replace&&!await ask('직접 고친 스킬 사본을 바꿀까요?','저장소에서 직접 고친 DevRoster 관리 스킬 사본을 기본 내용으로 덮어씁니다. 고친 내용은 사라집니다.','고친 사본도 바꾸기'))return;try{busy(true);notice('고정한 버전의 스킬을 받아 저장소에 설치하고 있습니다.');const data=await api('skills/sync',{root:sourceRoot(),replace_modified:!!replace});renderSkillStatus(data);const failed=Object.values(data.repositories).some(r=>Object.keys(r.failed).length||r.conflicts.length);const kept=[...new Set(Object.values(data.repositories).flatMap(r=>r.kept||[]))];if(kept.length){const line=make('p',`직접 고친 사본은 바꾸지 않았습니다: ${kept.join(', ')}. 기본 내용으로 바꾸려면 오른쪽 버튼을 누르거나 devroster skills sync --replace-modified 를 실행하세요.`,'hint');const button=make('button','고친 사본도 바꾸기','secondary');button.type='button';button.id='skills-replace-modified';button.addEventListener('click',()=>syncSkills(true));line.append(' ',button);$('skill-status').append(line);}if(failed)notice('일부 스킬을 설치하지 못했습니다. 아래 결과를 확인해주세요.',true);else{$('skill-status').append(make('p','Claude Code·Codex·Gemini CLI(신뢰한 폴더)를 다시 열면 설치한 스킬이 보입니다.','hint'));done('스킬을 저장소에 설치했습니다.');}}catch(e){notice(errText(e),true);}finally{busy(false);}}
+  $('skills-sync').addEventListener('click',()=>syncSkills(false));
   // Project AI rules (.ai/rules): this project only. DevRoster's own rules stay read only.
   function renderRules(data){
     $('rules-builtin').textContent='DevRoster 기본 규칙(수정 불가): '+(data.builtin||[]).join(', ');
@@ -505,7 +517,7 @@
     for(const item of data.items){const li=make('li');const name=item.path.split('/').pop();li.append(make('code',item.path),make('span',Math.max(1,Math.round(item.bytes/1024))+'KB','hint'));const del=make('button','삭제','ghost sm');del.type='button';del.setAttribute('aria-label',name+' 규칙 삭제');del.addEventListener('click',()=>removeRule(name));li.append(del);list.append(li);}
     const skills=$('ai-skills-list');skills.replaceChildren();
     if(!(data.skills||[]).length)skills.append(make('li','프로젝트 스킬이 없습니다.','hint'));
-    for(const skill of data.skills||[]){const li=make('li');li.append(make('code',skill.name),make('span',skill.description+(skill.roles.length?' · 역할: '+skill.roles.join(', '):' · 모든 역할'),'hint'));skills.append(li);}
+    for(const skill of data.skills||[]){const li=make('li');const size=skill.bytes===undefined?'':` · ${(skill.bytes/1024).toFixed(1)}KB · 약 ${skill.tokens.toLocaleString()}토큰`+(skill.references?` · 참고 파일 ${skill.references}개`:'');li.append(make('code',skill.name),make('span',skill.description+(skill.roles.length?' · 역할: '+skill.roles.join(', '):' · 모든 역할')+size,'hint'));for(const w of skill.warnings||[])li.append(make('p',w,'warning'));skills.append(li);}
     const labels={current:'최신',update:'다시 생성 필요',create:'새로 만들 예정',absent:'만들 내용 없음',conflict:'충돌',remove:'정리 예정',created:'생성함',updated:'갱신함',removed:'정리함'};
     $('rules-files').textContent=[...(data.warnings||[]),...(data.files||[]).map(f=>`${f.file}: ${labels[f.state]||f.state}${f.warning?' ('+f.warning+')':''}${f.reason?' ('+f.reason+')':''}`)].join(' · ');
     $('rules-preview').textContent=data.preview||'전달할 프로젝트 규칙이 없습니다.';
@@ -528,6 +540,14 @@
     const command=(item.command||[]).join(' ');if(command||!item.detail&&item.kind!=='환경변수 이름')li.append(make('code',command||'(명령 없음)'));if(item.folder)li.append(make('small','실행 폴더 · '+item.folder));if(item.detail)li.append(make('small',item.detail));return li;}
   // Why a part cannot be trusted, and what can be done about it (T-94). The AI-step fix is offered
   // only where saving that step really rewrites the profile: not with the shared AI tools.
+  // safe-anything warnings before trusting (T-63): warnings only, the tool's fixed rule text, as text.
+  const SCAN_FAMILY={code:'코드',secret:'비밀값',agent:'AI 지시·MCP',mobile:'모바일',config:'설정',dependency:'의존성'};
+  const SCAN_SEVERITY={critical:'매우 높음',high:'높음',medium:'중간',low:'낮음'};
+  function renderTrustScan(scan){const box=$('trust-scan');box.replaceChildren();box.hidden=!scan;if(!scan)return;
+    const findings=scan.findings||[];const head=make('p',`보안 검사(safe-anything) · ${scan.state}`+(scan.state==='완료'||scan.state==='부분 검사'?` · 경고 ${findings.length}건`:'')+(scan.reason?` — ${scan.reason}`:''),findings.length?'warning':'hint');box.append(head);
+    const excluded=Object.entries(scan.excluded||{}).map(([k,v])=>`${k} ${v}`);if(excluded.length)box.append(make('p','검사에서 뺀 것: '+excluded.join(', '),'hint'));
+    if(findings.length){const list=make('ul',undefined,'trust-items');for(const f of findings){const li=make('li');li.append(make('small',`${SCAN_SEVERITY[f.severity]||f.severity} · ${SCAN_FAMILY[f.family]||f.family} · ${f.rule}${f.cwe?' · '+f.cwe:''}`));li.append(make('div',`${f.path}:${f.line}`));if(f.message)li.append(make('div',f.message,'hint'));if(f.fix)li.append(make('div','고치는 방법: '+f.fix,'hint'));list.append(li);}box.append(list);}
+    box.append(make('p',`${scan.note||''}${scan.isolated?' · 격리 실행':''} · 경고만 보여 주며 신뢰를 막지 않습니다.`,'hint'));}
   function trustReadFailure(data){const causes=data.causes||{};const parts=data.unreadable||[];const lines=['설정을 읽지 못해 신뢰할 수 없습니다: '+parts.join(', ')+'.'];
     if(parts.some(p=>causes[p]==='read'))lines.push('파일이나 DB 내용이 읽을 수 있는 형식이 아닙니다. 고친 뒤 다시 읽어주세요.');
     if(parts.some(p=>causes[p]==='unsavable_frozen'))lines.push('이미 있는 작업이나 다른 프로젝트가 설정 화면에서 고칠 수 없는 실행 설정을 갖고 있습니다. 직접 만든 것이 아니면 이 폴더를 신뢰하지 마세요.');
@@ -535,12 +555,12 @@
     return lines.join(' ');}
   async function loadTrust(){
     try{const data=await api('trust',{root:sourceRoot()});const show=data.needs_trust&&!data.trusted;$('trust').hidden=!show;if(!show)return;
-      state.trustDigest=data.digest||'';const list=$('trust-items');list.replaceChildren(...(data.items||[]).map(trustItem));
+      state.trustDigest=data.digest||'';const list=$('trust-items');list.replaceChildren(...(data.items||[]).map(trustItem));renderTrustScan(data.scan);
       $('trust-empty').hidden=(data.items||[]).length>0||data.readable===false;
       $('trust-reason').hidden=!TRUST_REASONS[data.reason];$('trust-reason').textContent=TRUST_REASONS[data.reason]||'';
       const unreadable=data.readable===false;$('trust-error').hidden=!unreadable;$('trust-error').textContent=unreadable?trustReadFailure(data):'';
       $('trust-approve').disabled=unreadable||!state.trustDigest;}
-    catch(e){$('trust').hidden=false;$('trust-items').replaceChildren();$('trust-error').hidden=false;$('trust-error').textContent=errText(e);$('trust-approve').disabled=true;}}
+    catch(e){$('trust').hidden=false;$('trust-items').replaceChildren();renderTrustScan(null);$('trust-error').hidden=false;$('trust-error').textContent=errText(e);$('trust-approve').disabled=true;}}
   $('trust-reload').addEventListener('click',()=>loadTrust());
   $('trust-approve').addEventListener('click',async()=>{try{busy(true);const data=await api('trust/approve',{root:sourceRoot(),digest:state.trustDigest});$('trust').hidden=!(data.needs_trust&&!data.trusted);done('이 프로젝트의 설정을 신뢰했습니다.','이제 설정의 명령을 실행할 수 있습니다. 훅은 아래에서 따로 승인해주세요.');refreshCliAuth();loadHooks();}catch(e){notice(errText(e),true);loadTrust();}finally{busy(false);}});
   async function loadHooks(){try{renderHooks(await api('hooks',{root:sourceRoot()}));}catch(e){$('ai-hooks-list').replaceChildren();$('hooks-approve').hidden=true;$('hooks-status').textContent='';}}

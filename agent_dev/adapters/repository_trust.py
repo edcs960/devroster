@@ -135,10 +135,25 @@ def check_profile(profile) -> None:
 
 
 def check_snapshot_inputs(profile, override) -> None:
-    """At approval: the mark is a project setting (a per-task override could clear it)."""
+    """At approval: the mark is a project setting (a per-task override could clear it); the
+    verification isolation too, and a profile's isolation fields are checked (T-60, D7)."""
+    from agent_dev.adapters import gate_sandbox
+
     if isinstance(override, dict) and PROFILE_KEY in override:
         raise DomainError(ErrorCode.POLICY_VIOLATION, OVERRIDE_REFUSED)
+    gate_sandbox.check_override(override)
+    gate_sandbox.check_profile(profile)
     check_profile(profile)
+
+
+def with_isolation(resolved: dict) -> dict:
+    """The approved snapshot records the isolation mode explicitly and turns the CPU limit on;
+    a snapshot without them (approved before) keeps running as it was approved (T-60)."""
+    from agent_dev.adapters import gate_sandbox
+
+    if isinstance(resolved.get("verification"), dict):
+        resolved["verification"] = gate_sandbox.snapshot_verification(resolved["verification"])
+    return resolved
 
 
 def attach(registry, db_path, project_id, resolved):

@@ -1,12 +1,17 @@
 """Bounded existing runner adapter, with explicit workspace and MCP configuration."""
 
+import json
+import os
 import re
 import subprocess
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from agent_dev.adapters import live_log, skill_references
 from agent_dev.core.models import AgentConfig, PipelineStep, Task
+from agent_dev.domain import runner_failure
+from agent_dev.domain.content import outbound_text, redact
 from agent_dev.domain.contracts import PhaseResult
 from agent_dev.domain.errors import DomainError, ErrorCode
 from agent_dev.domain.session_ids import valid as valid_session
@@ -15,33 +20,11 @@ from agent_dev.runners.claude_cli import ClaudeCliRunner, ClaudeResumeUnavailabl
 from agent_dev.runners.codex_cli import CodexCliRunner, CodexResumeUnavailableError
 from agent_dev.runners.common import (
     ClaudeUsageLimitError,
+    CliRunFailed,
     CodexUsageLimitError,
     GeminiUsageLimitError,
 )
 from agent_dev.runners.gemini_cli import GeminiCliRunner
-
-
-def _live_log_for(provider, bindings, attempt_id, secrets=None):
-    """The attempt's live log, or None when it cannot be written (the run goes on without).
-
-    ``secrets`` is the mask list the run checked (D-20); without it (a caller that has none)
-    the process-wide project's list is used as before."""
-    from agent_dev.adapters.live_log import LiveLog, log_path
-
-    if not bindings or not attempt_id:
-        return None
-    if secrets is None:
-        try:
-            from agent_dev.adapters.secrets import registered_secrets
-            from agent_dev.core.paths import PROJECT_ROOT
-
-            secrets = registered_secrets(PROJECT_ROOT)
-        except Exception:  # noqa: BLE001 - masking falls back to the generic secret patterns
-            secrets = ()
-    try:
-        return LiveLog(log_path(bindings, attempt_id), provider, secrets)
-    except OSError:
-        return None
 
 
 class CliRunnerAdapter:
@@ -51,11 +34,13 @@ class CliRunnerAdapter:
         self.log_secrets = tuple(config.pop("log_secrets", ())) or None
         # The run's boundary list (T-27 2/2): masks the prompt right before it is sent.
         self._masks = config.pop("mask_secrets", ())
+        self.skill_gate = config.pop("skill_gate", None)  # the skill lock, before every call (T-113)
+        copies = config.pop("skill_copies", [])  # the approved snapshot's frozen skill copies (T-75)
         approved_dirs = [Path(path).resolve() for path in config.get("approved_add_dirs", [])]
         if any(not path.is_relative_to(workspace.resolve().parent) for path in approved_dirs):
             raise DomainError(
                 ErrorCode.POLICY_VIOLATION,
-                "Additional repositories must be approved task worktrees.",
+                "추가 저장소는 승인된 작업 폴더만 쓸 수 있어 실행하지 않았습니다. 계획의 대상 저장소를 확인하고 새로 승인하세요.",
             )
         # Approved skill folders are read-only references inside the verified skill cache.
         skill_dirs = [Path(path).resolve() for path in config.get("skill_dirs", [])]
@@ -68,7 +53,7 @@ class CliRunnerAdapter:
             outside = False
         if outside:
             raise DomainError(
-                ErrorCode.POLICY_VIOLATION, "Skill folders must come from the verified cache."
+                ErrorCode.POLICY_VIOLATION, "스킬 폴더가 확인된 캐시가 아니어서 실행하지 않았습니다. 스킬 캐시 위치를 확인하거나 작업을 새로 승인하세요."
             )
         # Approved screen designs (T-28 2/4): exactly one task folder below design-delivery.
         design_dirs = [Path(path) for path in config.pop("design_dirs", [])]
@@ -85,7 +70,7 @@ class CliRunnerAdapter:
             )
         ):
             raise DomainError(
-                ErrorCode.POLICY_VIOLATION, "Design folders must be this task's delivery folder."
+                ErrorCode.POLICY_VIOLATION, "디자인 폴더가 이 작업의 전달 폴더가 아니어서 실행하지 않았습니다. 디자인 전달을 다시 확인하세요."
             )
         design_dirs = [path.resolve() for path in design_dirs]
         config = dict(
@@ -116,7 +101,7 @@ class CliRunnerAdapter:
             "gemini_cli": GeminiCliRunner,
         }
         if provider not in factories:
-            raise DomainError(ErrorCode.CAPABILITY_UNAVAILABLE, "Unknown runner adapter.")
+            raise DomainError(ErrorCode.CAPABILITY_UNAVAILABLE, "알 수 없는 AI 도구입니다. 프로젝트 설정에서 AI 도구를 다시 고른 뒤 새로 승인하세요.")
         # Approved verification commands a Claude code role may run while working (check_server).
         self.project_checks = list(config.pop("project_checks", []) or [])
         self.provider, self.runner = provider, factories[provider](config)
@@ -124,6 +109,14 @@ class CliRunnerAdapter:
         self.runner.add_dirs = approved_dirs + (
             [] if provider == "codex_cli" else skill_dirs + design_dirs
         )
+        # Skill and design folders are references: readable, never edited (Gemini's policy, T-75).
+        self.runner.read_only_dirs = [] if provider == "codex_cli" else skill_dirs + design_dirs
+        # Frozen project skill copies (T-75): checked again before every call with its masks.
+        project_copies = skill_references.cache().resolve() / "project"
+        # Every copy of the approved snapshot, granted now or not: a resumed session may hold a
+        # path a former call listed (only those inside the cache are ever checked or granted).
+        watched = [Path(path).resolve() for path in copies] + skill_dirs
+        self.frozen_dirs = list(dict.fromkeys(d for d in watched if d.is_relative_to(project_copies)))
         self.runner.lease_config = lease_config
         if provider == "claude_cli":
             # The runner adds the isolation options (once). The last element is always the
@@ -157,7 +150,11 @@ class CliRunnerAdapter:
         folder = Path(tempfile.mkdtemp(prefix="devroster-checks-"))
         config, servers = folder / "checks.json", folder / "mcp.json"
         records = folder / "records"  # one wait entry per running check (T-39, D22)
-        checks = [dict(check, record_dir=str(records)) for check in self.project_checks]
+        from agent_dev.adapters.gate_sandbox import with_write_blocked
+
+        # The checks may not rewrite their own settings, records or server (T-39 §3.5, T-60).
+        checks = [dict(check, record_dir=str(records), sandbox=with_write_blocked(check.get("sandbox"), folder))
+                  for check in self.project_checks]  # fmt: skip
         config.write_text(json.dumps({"checks": checks, "max_calls": 10}), encoding="utf-8")
         servers.write_text(
             json.dumps(
@@ -187,7 +184,7 @@ class CliRunnerAdapter:
         shutil.rmtree(folder, ignore_errors=True)
 
     def _live_log(self, request, bindings):
-        return _live_log_for(self.provider, bindings, request.attempt_id, self.log_secrets)
+        return live_log.for_attempt(self.provider, bindings, request.attempt_id, self.log_secrets)
 
     # Set by the owner (workflow runtime, Studio): receives one record per real provider call.
     usage_sink: Callable[[dict], object] | None = None
@@ -205,7 +202,26 @@ class CliRunnerAdapter:
 
         if self.trust_gate is not None:
             self.trust_gate(self.provider)
+        if getattr(self, "skill_gate", None) is not None:
+            self.skill_gate()
 
+        # Frozen skill copies checked again with this call's masks (T-75): a value registered
+        # mid-run is never read plain from a copy the runner may still open.
+        masks = self.mask_secrets if hasattr(self, "_masks") else ()
+        # Every granted project copy, by its real path (a prompt path may itself be masked).
+        gone = {d for d in getattr(self, "frozen_dirs", []) if masks and skill_references.holds_masked(d, masks)}
+        if gone and self.provider == "codex_cli":
+            # Codex reads outside its work folder without --add-dir: withdrawing cannot stop it.
+            raise DomainError(
+                ErrorCode.POLICY_VIOLATION,
+                "실행 중 등록한 비밀값이 승인된 스킬 사본에 있어 Codex로 실행하지 않았습니다. 스킬에서 값을 지우고 작업을 다시 승인하세요.",
+            )
+        if gone:
+            self.runner.add_dirs = [d for d in self.runner.add_dirs if Path(d).resolve() not in gone]
+            self.runner.read_only_dirs = [d for d in getattr(self.runner, "read_only_dirs", []) if Path(d).resolve() not in gone]
+        # The prompt names them as given or masked: both forms are withdrawn there.
+        forms = {str(d) for d in gone} | {outbound_text(json.dumps(str(d)), masks)[1:-1] for d in gone}
+        prompt, _unusable = skill_references.recheck(prompt, masks, forms)
         self.runner.last_usage, self.runner.last_usage_detail = {}, {}
         if hasattr(self.runner, "call_started"):
             self.runner.call_started = False
@@ -293,6 +309,18 @@ class CliRunnerAdapter:
             self._settle_checks(raising=sys.exc_info()[0] is None)
             self._detach_checks(self._checks_folder)
 
+    def _note_failure(self, failure, exc):
+        """The exit code and the cause in the live log; Gemini writes nothing there while it runs,
+        so its error lines are added (masked like every line, at most 20 lines)."""
+        log = self.runner.live_log
+        if log is None:
+            return
+        log.note(f"[실패] 종료 코드 {exc.returncode} · 분류: {runner_failure.KIND_NAMES[failure.kind]}")
+        if self.provider == "gemini_cli":
+            lines = [line for line in (exc.stderr or "").splitlines() if "error" in line.lower() or "실패" in line][-20:]
+            for line in lines:
+                log.note("[알림] " + redact(line, log.secrets)[:200])  # masked before the cut
+
     def _execute(self, request):
         import json
 
@@ -362,29 +390,24 @@ class CliRunnerAdapter:
             except (ClaudeResumeUnavailableError, CodexResumeUnavailableError):
                 output = self._restart(task, agent, step, request, sent)
         except (ClaudeUsageLimitError, CodexUsageLimitError, GeminiUsageLimitError):
-            raise DomainError(ErrorCode.CAPACITY_EXHAUSTED, "Runner quota exhausted.") from None
+            raise runner_failure.quota(self.provider) from None
         except subprocess.TimeoutExpired:
-            raise DomainError(ErrorCode.EXTERNAL_TRANSIENT, "Runner timed out.") from None
-        except (RuntimeError, OSError, ValueError) as exc:
-            text = str(exc).lower()
-            if "model" in text and "not supported" in text:
-                raise DomainError(
-                    ErrorCode.CAPABILITY_UNAVAILABLE,
-                    "Configured model is unsupported by this CLI account. Select a supported model in the project profile and approve a new task.",
-                ) from None
-            if any(
-                marker in text
-                for marker in ("not logged in", "unauthorized", "authentication", "login required")
-            ):
-                raise DomainError(
-                    ErrorCode.AUTH_REQUIRED, "Runner requires authentication."
-                ) from None
-            raise DomainError(
-                ErrorCode.POLICY_VIOLATION,
-                "Runner execution failed; inspect restricted local evidence.",
-            ) from None
+            raise runner_failure.timeout(self.provider) from None
+        except CliRunFailed as exc:
+            # Classified from the exit code and the CLI's own error output, never its answer
+            # (T-33); the raw text stays in the masked live log only.
+            failure = runner_failure.classify_cli(
+                self.provider, returncode=exc.returncode, stdout=exc.stdout, stderr=exc.stderr,
+                supervised=bool(getattr(self.runner, "lease_config", None)), posix=os.name != "nt",
+                log=self.runner.live_log is not None,
+            )  # fmt: skip
+            self._note_failure(failure, exc)
+            raise failure from None
+        except (RuntimeError, OSError, ValueError):
+            # Not the tool's own exit: the work folder, a settings file or the answer file.
+            raise runner_failure.unknown(self.provider, log=self.runner.live_log is not None) from None
         if len(output) > 2_000_000:
-            raise DomainError(ErrorCode.INVALID_INPUT, "Runner response exceeds evidence limit.")
+            raise DomainError(ErrorCode.INVALID_INPUT, "AI 도구 응답이 2MB를 넘어 결과를 쓰지 않았습니다. 작업 범위를 줄여 다시 실행하세요.")
         self._settle_checks()  # before the inspection: no check may still change files
         if role_policy:
             direct_policy = dict(role_policy, mode="readonly") if not code_allowed else role_policy

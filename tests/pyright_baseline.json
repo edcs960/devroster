@@ -1,0 +1,47 @@
+{
+  "_comment": "pyright 오류 기준선(T-41): (플랫폼, 파일, 규칙)별 개수. 줄어들기만 한다. scripts/pyright_baseline.py가 비교하고, --update로 낮추고, pyright를 올리거나 파일을 옮길 때는 --show 출력으로 바꾼 뒤 PR에서 검토한다.",
+  "platforms": {
+    "Darwin": {
+      "agent_dev/adapters/pipe_ownership.py": {
+        "reportAttributeAccessIssue": 2
+      },
+      "agent_dev/adapters/process_group.py": {
+        "reportAttributeAccessIssue": 1
+      }
+    },
+    "Linux": {},
+    "Windows": {
+      "agent_dev/adapters/bounded_process.py": {
+        "reportAttributeAccessIssue": 1
+      },
+      "agent_dev/adapters/external_tools.py": {
+        "reportAttributeAccessIssue": 2
+      },
+      "agent_dev/adapters/gate_sandbox.py": {
+        "reportAttributeAccessIssue": 1
+      },
+      "agent_dev/adapters/pipe_ownership.py": {
+        "reportArgumentType": 14,
+        "reportAttributeAccessIssue": 10,
+        "reportCallIssue": 1,
+        "reportOptionalMemberAccess": 3
+      },
+      "agent_dev/adapters/process_group.py": {
+        "reportAttributeAccessIssue": 6
+      },
+      "agent_dev/adapters/process_guard.py": {
+        "reportAttributeAccessIssue": 5
+      },
+      "agent_dev/adapters/source_explorer.py": {
+        "reportAttributeAccessIssue": 5
+      },
+      "agent_dev/adapters/source_jobs.py": {
+        "reportAttributeAccessIssue": 4
+      },
+      "agent_dev/adapters/source_search.py": {
+        "reportAttributeAccessIssue": 5
+      }
+    }
+  },
+  "pyright": "1.1.414"
+}

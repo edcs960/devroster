@@ -18,7 +18,7 @@
   - 층 지도: `ports`는 application, `core`·`runners`·`scm`·`storage`·`migration`·`config`·`defaults`·`templates`는 adapters, `app.py`·`entrypoints.py`·`fa.py`는 모든 층을 조립하는 bootstrap이다. 패키지 루트(`agent_dev.__version__`)는 어느 층이든 읽을 수 있다.
   - `tests/test_architecture.py`가 함수 안 import·상대 import·`__import__`까지 검사한다. 새 패키지는 그 파일의 `LAYERS`에 층을 정한다. 다른 모듈의 `_` 이름은 import하지 않는다. 서로를 다시 import하는 순환(함수 안 import 포함)을 새로 만들지 않는다.
   - 남아 있는 위반은 같은 파일의 `KNOWN_*` 목록에 있고 줄어들기만 한다. 위반을 고치면 목록에서 지운다.
-- 감사 기준(`tests/test_audit_invariants.py`): 프로세스를 직접 만드는 모듈, 800줄을 넘는 모듈과 그 상한, 영어로 남은 사용자 오류 문구(`tests/audit_known_english.json`)는 목록에 있는 것만 허용하고 목록은 줄어들기만 한다. 새 오류 문구는 한국어로 쓰고, 고친 항목은 목록에서 지운다.
+- 감사 기준(`tests/test_audit_invariants.py`): 프로세스를 직접 만드는 모듈, 800줄을 넘는 모듈과 그 상한, 영어로 남은 사용자 오류 문구(`tests/audit_known_english.json`), 파일별 함수 안 import 수(`tests/audit_known_lazy_imports.json`, T-97)는 목록에 있는 것만 허용하고 목록은 줄어들기만 한다. 새 오류 문구는 한국어로 쓰고, 새 import는 모듈 최상위에 두며(플랫폼 전용 모듈은 모듈 최상위 `sys.platform` 가드 아래), 고친 항목은 목록에서 지우거나 낮춘다.
 - `agent_dev/defaults/`의 AGENTS.md·역할 파일은 **제품이 사용자 프로젝트에 주는 기본 규칙**이다. 이 저장소를 개발하는 규칙(`.ai/rules`)과 섞지 않는다.
 - 사용자에게 보이는 문구(화면, 오류, CLI 도움말)는 한국어로 쓴다. 기술 용어·명령·경로는 원문 그대로 둔다.
 - 기존 API 계약, 데이터, 권한, 승인 조건, 화면의 DOM id는 바꾸지 않는다. 바꿔야 하면 이유와 영향을 먼저 알린다.
@@ -30,7 +30,7 @@
 - 전체 테스트: `.venv/bin/python -m pytest -q -p no:cacheprovider`
 - 브라우저 테스트는 `AGENT_DEV_TEST_PLAYWRIGHT_MODULE`(Playwright 모듈 경로)과 `AGENT_DEV_TEST_BROWSER_EXECUTABLE`(Chrome 실행 파일)을 지정해야 실행되고, 없으면 건너뛴다. 화면을 바꿨다면 지정해서 실행한다.
 - 커버리지: `python -m pytest -q -n auto --dist loadgroup --cov --cov-report=`(코어 수만큼 병렬, 워커 수는 `PYTEST_XDIST_AUTO_NUM_WORKERS`로 줄임) 뒤 `python scripts/coverage_floor.py`(`ci_local.py`의 tests 단계가 둘 다 실행). 인자 없는 `pytest`는 지금처럼 순차로 돈다. 병렬에서 같이 돌 수 없는 테스트는 원인을 고치고, 진짜 공유 자원이면 `@pytest.mark.xdist_group("serial-<자원>")`. 하한(`tests/coverage_floor.json`)은 올리기만 하고, 내려야 하면 이유를 먼저 알린다.
-- lint는 `ruff check agent_dev tests scripts`, 타입 검사는 `.github/workflows/`에 적힌 범위 그대로 `pyright --pythonplatform Linux`를 실행한다. 도구 버전은 `pyproject.toml`의 `ci` 묶음에 고정되어 있고, 올릴 때는 그 묶음만 바꾼다.
+- lint는 `ruff check agent_dev tests scripts`, 타입 검사는 `python scripts/pyright_baseline.py`(agent_dev 전체를 Linux·Darwin·Windows 플랫폼으로 각각 검사해 `tests/pyright_baseline.json` 기준선과 비교, 오류는 줄어들기만)를 실행한다. 줄면 `--update`로 기준선을 낮추고, 늘리는 손 편집은 PR에 이유를 적는다. 타입 억제 주석은 줄 끝 `# type: ignore[...]`·`# pyright: ignore[...]`만, 정해진 목록(tests/test_pyright_baseline.py)에 있는 것만 쓰고, `@typing.no_type_check`는 쓰지 않는다. 도구 버전은 `pyproject.toml`의 `ci` 묶음에 고정되어 있고, 올릴 때는 그 묶음만 바꾼다(pyright를 올리거나 기준선에 있는 파일을 옮기면 `--show` 출력으로 기준선을 바꾸고 PR에서 차이를 검토).
 - 파일·프로세스 입출력은 항상 `encoding="utf-8"`을 지정한다(Windows 기본 인코딩 때문). `tests/test_text_encoding.py`가 이를 검사한다.
 - CI는 Linux·macOS·Windows에서 돈다. 경로 구분자, 줄바꿈, 소켓 동작이 플랫폼마다 다를 수 있음을 고려한다.
 - 실행하지 못한 검증은 실행하지 못했다고 이유와 함께 적는다.

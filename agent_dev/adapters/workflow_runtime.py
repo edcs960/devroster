@@ -7,9 +7,10 @@ import time
 from contextlib import ExitStack
 from pathlib import Path
 
-from agent_dev.adapters import repository_trust
+from agent_dev.adapters import repository_trust, skill_lock, skill_references
 from agent_dev.adapters.artifacts import FilesystemArtifacts
 from agent_dev.adapters.cli_runner import CliRunnerAdapter
+from agent_dev.adapters.daily_spend import DailySpend
 from agent_dev.adapters.governance import GovernanceRepository
 from agent_dev.adapters.harness import parse_harness
 from agent_dev.adapters.phase_catalog import SnapshotPhaseCatalog
@@ -21,6 +22,7 @@ from agent_dev.adapters.verification import VerificationAdapter
 from agent_dev.adapters.wiki_knowledge import WikiKnowledge
 from agent_dev.adapters.workspace_locator import (
     configuration_root,
+    metadata,
     project_root,
     settings_root,
     workspace_locations,
@@ -29,6 +31,7 @@ from agent_dev.adapters.worktrees import WorktreeManager
 from agent_dev.application.workflow import WorkflowCoordinator
 from agent_dev.domain.contracts import ToolConnection
 from agent_dev.domain.errors import DomainError, ErrorCode
+from agent_dev.domain.usage_policy import without_daily_cap
 
 ROLE_OVERRIDE_DIR = ".agent-dev/roles"
 ROLE_OVERRIDE_LIMIT = 64 * 1024
@@ -107,6 +110,14 @@ PROFILE_KEYS = {
 }
 
 
+def _marker_project(root):
+    """The workspace marker's project (the one the settings screen edits), or None."""
+    try:
+        return (metadata(Path(root)) or {}).get("project_id")
+    except (DomainError, ValueError, OSError):
+        return None
+
+
 def merge(base, override):
     result = dict(base)
     for key, value in override.items():
@@ -175,30 +186,11 @@ def approved_skills(resolved):
     }
 
 
-def project_checks(resolved):
+def project_checks(resolved, store=None, root=None):
     """The approved verification commands, bound to the task worktrees, for check_server."""
-    bindings = resolved.get("repositories", {})
-    checks = []
-    for item in resolved.get("verification", {}).get("commands", []):
-        binding = bindings.get(item.get("repository"))
-        command = item.get("command")
-        if not binding or not isinstance(command, list) or not command:
-            continue
-        root = Path(binding["worktree"]).resolve()
-        cwd = (root / item.get("cwd", ".")).resolve()
-        if not cwd.is_relative_to(root):
-            continue
-        checks.append(
-            {
-                "name": item["name"],
-                "command": command,
-                "cwd": str(cwd),
-                "timeout": int(item.get("timeout_seconds", 900)),
-                # Names only: the values reach check_server through the runner's environment.
-                "environment_keys": list(resolved.get("environment_keys", [])),
-            }
-        )
-    return checks
+    from agent_dev.adapters.gate_sandbox import project_checks as checks
+
+    return checks(resolved, store, root)
 
 
 class WorkflowRuntime:
@@ -230,6 +222,8 @@ class WorkflowRuntime:
         self.store = WorkflowRepository(
             Database(db_path or self.locations.state_db), secrets=secrets
         )
+        self.store.spend_limit = DailySpend(self.store.db, self.locations.studio_db, _marker_project(self.root))
+        self.store.skill_lock = skill_lock.SkillLock(self.store, self.project_root)
         self.safety = ExecutionSafety(self.store)
         self.artifacts = FilesystemArtifacts(
             self.store, self.locations.output_root, cache_root=self.locations.cache_root
@@ -286,9 +280,11 @@ class WorkflowRuntime:
             raise DomainError(
                 ErrorCode.POLICY_VIOLATION, "approved_designs cannot be overridden per task."
             )
-        resolved = merge(
+        resolved = repository_trust.with_isolation(merge(
             {"schema_version": 1, "tools": [], "allowed_paths": []}, merge(profile, override)
-        )
+        ))  # fmt: skip
+        if "usage_policy" in resolved and (kept := without_daily_cap(resolved.pop("usage_policy"))) is not None:
+            resolved["usage_policy"] = kept  # the daily cap is read live, never frozen (T-72)
         # Profiles from the CLI are not checked field by field; a snapshot must not freeze a
         # test level a report cannot read.
         from agent_dev.domain.test_evidence import invalid_levels
@@ -525,15 +521,15 @@ class WorkflowRuntime:
         if role_sources:
             resolved["role_sources"] = role_sources
         resolved["operating_rules"] = defaults.operating_rules(domain)
+        # Each node gets its roles' built-in skills (T-68); skills load in three levels (T-75).
+        resolved.update(builtin_skills=defaults.role_skills(), skill_loading=1)
         # Project rules (.ai/rules) are frozen here, so a later edit only affects new tasks.
-        from agent_dev.adapters.ai_rules import snapshot_value
+        from agent_dev.adapters.ai_rules import skills_snapshot, snapshot_value
 
         project_rules = snapshot_value(self.project_root)
         if project_rules["items"]:
             resolved["project_rules"] = project_rules
-        from agent_dev.adapters.ai_rules import skills_snapshot
-
-        project_skills = skills_snapshot(self.project_root)
+        project_skills = skills_snapshot(self.project_root, self.store.secrets, skill_references.cache())
         if project_skills["items"]:
             resolved["project_skills"] = project_skills
         # Hooks (.ai/hooks) run only as approved by this user, exactly as reviewed.
@@ -568,6 +564,7 @@ class WorkflowRuntime:
         resolved["repositories"] = WorktreeManager(
             self.locations.worktree_root, self.safety
         ).prepare(task_id, repositories)
+        resolved["skill_lock"] = skill_lock.baseline(resolved, self.project_root)  # T-113
         design = self.store.db.rows(
             "SELECT content FROM design_documents WHERE id=? AND version=?",
             (plan["design_id"], plan["design_version"]),
@@ -703,6 +700,8 @@ class WorkflowRuntime:
                             item.get("config", {}),
                             process_env=process_env,
                             mask_secrets=outbound,
+                            skill_gate=lambda: skill_lock.stop_if_needed(self.store, task_id, outbound),  # T-113
+                            log_secrets=self.store.secrets,  # the live log's masks (T-38b)
                             # Approved design images are attached from the verified cache (4/4).
                             **(
                                 {"design_cache_root": str(self.locations.cache_root)}
@@ -719,20 +718,17 @@ class WorkflowRuntime:
                             process_env=process_env,
                             log_secrets=self.store.secrets,
                             mask_secrets=outbound,
+                            skill_gate=lambda: skill_lock.stop_if_needed(self.store, task_id, outbound),  # T-113
                             approved_add_dirs=[
                                 binding["worktree"]
                                 for binding in resolved["repositories"].values()
                                 if not execution_module and Path(binding["worktree"]) != workspace
                             ],
-                            skill_dirs=[
-                                item["path"]
-                                for item in resolved.get("approved_skills", {})
-                                .get("items", {})
-                                .values()
-                            ],
+                            skill_dirs=skill_lock.granted_dirs(self.store, resolved, task_id, outbound),
+                            skill_copies=skill_references.copies(resolved),
                             design_dirs=design_dirs,
                             design_root=delivery_root,
-                            project_checks=project_checks(resolved) if provider == "claude_cli" else [],
+                            project_checks=project_checks(resolved, self.store, self.root) if provider == "claude_cli" else [],
                             sensitive_locations=sensitive,
                         ),
                         workspace,
@@ -794,9 +790,10 @@ class WorkflowRuntime:
             pause = getattr(self.store, "budget_pause", None)
             # Records that could not be saved yet still cost money.
             pending = [call for calls in (unsaved or {}).values() for call in calls]
-            if pause and (pause(task_id, policy, pending) if pending else pause(task_id, policy))[0]:
+            paused = (pause(task_id, policy, pending) if pending else pause(task_id, policy))[0] if pause else False
+            if paused:
                 # Both coordinators turn this into a blocked task the user can resume.
-                raise DomainError(ErrorCode.POLICY_VIOLATION, "BUDGET_PAUSE")
+                raise DomainError(ErrorCode.POLICY_VIOLATION, paused if isinstance(paused, str) else "BUDGET_PAUSE")
 
         return gate
 
@@ -865,7 +862,11 @@ class WorkflowRuntime:
         bindings = list(resolved.get("repositories", {}).values())
         cwd = bindings[0]["worktree"] if bindings else bundle["root"]
         context = dict(context, task_id=task_id)
-        results = ai_hooks.run(event, bundle, bundle["root"], cwd, context, self.store.secrets, config_root=self.root)
+        from agent_dev.adapters.gate_sandbox import spec_maker
+
+        sandbox = spec_maker(self.store, self.root, resolved, resolved.get("repositories", {}), kind="hook")
+        results = ai_hooks.run(event, bundle, bundle["root"], cwd, context, self.store.secrets, config_root=self.root,
+                               sandbox=sandbox)  # fmt: skip
         if results:
             self.store.event(task_id, "HookRun", {"event": event, "results": results})
         return results

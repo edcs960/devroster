@@ -32,10 +32,10 @@ OPTIONS = {
         "--print": 0, "--verbose": 0, "--strict-mcp-config": 0,
         "--output-format": 1, "--permission-mode": 1, "--model": 1, "--effort": 1, "--resume": 1,
         "--add-dir": 1, "--mcp-config": 1, "--setting-sources": 1, "--settings": 1,
-        "--append-system-prompt": 1, "--tools": 1, "--allowedTools": 1,
+        "--append-system-prompt": 1, "--tools": 1, "--allowedTools": 1, "--disable-slash-commands": 0,
     },
     "codex_cli": {
-        "--skip-git-repo-check": 0, "--json": 0,
+        "--skip-git-repo-check": 0, "--json": 0, "--ignore-rules": 0,
         "-C": 1, "--sandbox": 1, "--output-last-message": 1, "--add-dir": 1, "--model": 1, "-c": 1,
     },
     "gemini_cli": {
@@ -133,7 +133,7 @@ def fake_cli(monkeypatch):
 
     def run(argv, **kwargs):
         help_calls.append(argv)
-        return SimpleNamespace(returncode=0, stdout="Usage: gemini --admin-policy", stderr="")
+        return SimpleNamespace(returncode=0, stdout="Usage: gemini --admin-policy | claude --disable-slash-commands", stderr="")
 
     fake_runner_processes(monkeypatch, run)
     return help_calls
@@ -178,6 +178,7 @@ ROUTED = {"model": "fixture-model", "effort": "high"}
 
 @pytest.mark.parametrize("member", ["planner", "developer"])
 @pytest.mark.parametrize("resume", ["", "S-1"])
+@pytest.mark.skill_probe
 def test_claude_role_argv(runtime, tmp_path, monkeypatch, fake_cli, member, resume):
     adapter_call(runtime, tmp_path, monkeypatch, "claude_cli", member, ROUTED, resume)
     seen, _, argv = check("claude_cli", Popen.calls[-1])
@@ -186,7 +187,8 @@ def test_claude_role_argv(runtime, tmp_path, monkeypatch, fake_cli, member, resu
     tools = "Read,Grep,Glob,Edit,Write" if member == "developer" else "Read,Grep,Glob"
     assert argv[argv.index("--tools") + 1] == tools
     assert (argv[argv.index("--resume") + 1] == resume) if resume else "--resume" not in argv
-    assert not fake_cli  # Claude never runs `claude --help`
+    # The only help check: does this Claude know --disable-slash-commands (T-104)? Then once.
+    assert {tuple(call[-1:]) for call in fake_cli} <= {("--help",)} and seen["--disable-slash-commands"] == 1
 
 
 def test_claude_check_tool_is_attached_after_tools_and_removed_again(runtime, tmp_path, monkeypatch, fake_cli):
@@ -208,7 +210,10 @@ def test_claude_check_tool_is_attached_after_tools_and_removed_again(runtime, tm
 @pytest.mark.parametrize("resume", ["", "S-1"])
 def test_codex_role_argv(runtime, tmp_path, monkeypatch, fake_cli, member, resume):
     from agent_dev.core.cli_home import isolated_environment
+    from agent_dev.runners import codex_skills
 
+    # This Codex knows --ignore-rules (T-104); the skill-off check itself is test_codex_skills.
+    monkeypatch.setattr(codex_skills, "ignore_rules_args", lambda command, env, *, resume: ["--ignore-rules"])
     private = Path(isolated_environment({"PATH": "/bin"})["CODEX_HOME"])
     (private / "config.toml").write_text(
         '[mcp_servers.one]\ncommand="unused"\n[mcp_servers.two]\ncommand="unused"\n', encoding="utf-8"
@@ -218,6 +223,8 @@ def test_codex_role_argv(runtime, tmp_path, monkeypatch, fake_cli, member, resum
     assert keys.count("approval_policy") == 1
     assert argv[argv.index('approval_policy="never"') - 1] == "-c"
     assert {"mcp_servers.one.enabled", "mcp_servers.two.enabled", "project_doc_max_bytes"} <= set(keys)
+    assert argv[argv.index("skills.include_instructions=false") - 1] == "-c"  # T-104, resume too
+    assert {"skills.include_instructions", "skills.bundled.enabled"} <= set(keys) and seen["--ignore-rules"] == 1
     for flag in ("-a", "--ask-for-approval", "--approve-for-me", "--dangerously-bypass-approvals-and-sandbox"):
         assert flag not in argv
     if resume:
@@ -225,7 +232,7 @@ def test_codex_role_argv(runtime, tmp_path, monkeypatch, fake_cli, member, resum
         assert "sandbox_workspace_write.writable_roots" in keys
     else:
         assert seen["--sandbox"] == 1 and "sandbox_mode" not in keys
-    assert not fake_cli  # Codex never runs `codex exec --help`
+    assert not fake_cli  # its help checks (skill-off, --ignore-rules) are test_codex_skills'
 
 
 @pytest.mark.parametrize("member", ["planner", "developer"])

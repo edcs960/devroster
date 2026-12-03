@@ -126,6 +126,8 @@
     }
   }
 
+  // A 0..1 ratio as a whole percent (cache hit rate, T-32).
+  const share = value => Math.round(value * 100) + '%';
   const PURPOSES = {cross_check: '교차 검토', repair: '형식 수리', fallback: '세션 실패 후 단계별 실행', drift: '드리프트 검사'};
   function renderUsage(data) {
     const totals = data.totals, cost = data.cost;
@@ -133,6 +135,9 @@
     const tiles = $('usage-tiles'); tiles.replaceChildren();
     tile(tiles, 'AI 호출', number(totals.calls), '작업 ' + number(totals.task_calls) + ' · Studio ' + number(totals.studio_calls) + (totals.unmeasured_calls ? ' · 토큰 기록 없음 ' + number(totals.unmeasured_calls) : ''));
     tile(tiles, '입력 토큰', compact(totals.input_tokens), totals.cached_input_tokens ? '캐시 ' + compact(totals.cached_input_tokens) : '');
+    // Only calls that reported their cached input count; CLI calls are in the total too, so the
+    // effect of API prompt caching is read per model below (T-32).
+    if (totals.cache_hit_rate != null) tile(tiles, '캐시 적중률', share(totals.cache_hit_rate), '입력 중 캐시에서 읽은 비율 · 캐시 사용량을 보고한 호출 ' + number(totals.cache_measured_calls) + '회 기준');
     tile(tiles, '출력 토큰', compact(totals.output_tokens));
     tile(tiles, '합계 토큰', compact(totals.total_tokens));
     tile(tiles, 'AI 실행 시간', duration(totals.runner_seconds || 0));
@@ -144,6 +149,19 @@
       if (kinds.previous) tile(tiles, '이전 계산 기준', money(kinds.previous), '구독형·종량제 구분 전에 승인한 작업과 기록');
     } else {
       tile(tiles, '예상 비용', money(totals.cost), counted);
+    }
+    const day = data.daily_cap;  // today against the workspace's daily cap (T-72): always today
+    if (day && day.state === 'set') {
+      const notes = ['이 컴퓨터 시간 자정부터 · 종량제만'];
+      if (day.unknown_calls) notes.push('비용 모름 ' + number(day.unknown_calls) + '회');
+      if (day.unconverted_calls) notes.push('환산 못 한 통화 ' + number(day.unconverted_calls) + '회');
+      if (day.unreadable_tasks) notes.push('읽지 못한 작업 ' + number(day.unreadable_tasks) + '개');
+      if (day.project_id) notes.push('상한: 프로젝트 ' + day.project_id);
+      tile(tiles, '오늘 종량제 / 하루 상한' + (day.reached ? ' (도달)' : ''), money({[day.currency]: day.spent}) + ' / ' + money({[day.currency]: day.cap}), notes.join(' · '), day.reached ? 'blocked' : '');
+    } else if (day && day.state === 'unreadable') {
+      tile(tiles, '하루 상한', '확인 못 함', '설정이나 사용량을 읽지 못해 새 AI 호출을 멈춥니다. 프로젝트 설정 → 예상 비용에서 다시 저장하세요.', 'blocked');
+    } else if (day && day.state === 'none') {
+      tile(tiles, '하루 상한', '없음', '프로젝트 설정 → 예상 비용에서 정할 수 있습니다', '');
     }
     const reasons = Object.entries(cost.reasons || {}).map(([key, count]) => (REASONS[key] || key) + ' ' + number(count) + '회');
     const hint = $('cost-hint'); hint.replaceChildren();
@@ -171,7 +189,11 @@
       const tr = node('tr');
       const name = cell(tr, PROVIDERS[row.provider] || row.provider || '알 수 없음');
       name.append(node('small', row.model || '모델 정보 없음'));
-      cell(tr, number(row.calls), 'num'); cell(tr, compact(row.input_tokens), 'num'); cell(tr, compact(row.output_tokens), 'num'); costCell(tr, row);
+      cell(tr, number(row.calls), 'num');
+      const input = cell(tr, compact(row.input_tokens), 'num');
+      // Gemini leaves its cached count out when nothing was read: say how many calls reported one.
+      if (row.cache_hit_rate != null) input.append(node('small', '캐시 적중 ' + share(row.cache_hit_rate) + (row.cache_measured_calls < row.calls ? ' (보고 ' + number(row.cache_measured_calls) + '/' + number(row.calls) + '회)' : '')));
+      cell(tr, compact(row.output_tokens), 'num'); costCell(tr, row);
       models.append(tr);
     }
     if (!data.by_model.length) emptyRow(models, 5, '기록 없음');
@@ -218,7 +240,6 @@
   // Reviewer scorecard (domain/review_scorecard.py): findings by how the owner decided them.
   function renderReviewers(card, days) {
     const rows = card?.rows || [], minimum = card?.min_decisions || 0;
-    const percent = value => Math.round(value * 100) + '%';
     $('reviewers-period').textContent = (days ? '최근 ' + days + '일' : '전체 기간') + '에 나온 지적 기준';
     $('reviewers-rule').textContent = '독립 검토(명세)와 드리프트 검사(코드)에서 각 AI가 낸 지적을 어떻게 처리했는지 셉니다. 맞음은 명세·코드에 반영했거나 위험을 수용한 지적, 틀림은 반박한 지적입니다. 적중률(맞음 ÷ 처리한 지적)은 처리한 지적이 ' + minimum + '건 이상일 때만 표시합니다. 독립 검토의 깊이를 줄이면 명세 검토 적중률(전체 기간)이 확인된 AI부터 씁니다.';
     $('reviewers-none').hidden = rows.length > 0;
@@ -232,12 +253,12 @@
         const more = node('details'); more.append(node('summary', '관점·유형별 ' + row.groups.length + '개'));
         for (const group of row.groups) {
           const label = (card.sources[group.source] || group.source) + ' · ' + ((card.groups[group.source] || {})[group.group] || group.group || '기타');
-          more.append(node('div', label + ': 지적 ' + number(group.found) + ' · 맞음 ' + number(group.confirmed) + ' · 틀림 ' + number(group.rebutted) + (group.precision == null ? '' : ' · 적중률 ' + percent(group.precision))));
+          more.append(node('div', label + ': 지적 ' + number(group.found) + ' · 맞음 ' + number(group.confirmed) + ' · 틀림 ' + number(group.rebutted) + (group.precision == null ? '' : ' · 적중률 ' + share(group.precision))));
         }
         name.append(more);
       }
       cell(tr, number(row.found), 'num'); cell(tr, number(row.confirmed), 'num'); cell(tr, number(row.rebutted), 'num'); cell(tr, number(row.open), 'num');
-      const rate = cell(tr, row.precision == null ? '—' : percent(row.precision), 'num');
+      const rate = cell(tr, row.precision == null ? '—' : share(row.precision), 'num');
       if (row.precision == null) rate.append(node('small', '처리 ' + number(row.decided) + '/' + minimum + '건'));
       body.append(tr);
     }

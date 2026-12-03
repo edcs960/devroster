@@ -12,6 +12,7 @@ from agent_dev.adapters.cli_registry import WEB_SERVERS, register_web_servers, w
 from agent_dev.adapters.state.sqlite.database import Database
 from agent_dev.adapters.workflow_runtime import WorkflowRuntime
 from agent_dev.domain.errors import DomainError, ErrorCode
+from agent_dev.domain.usage_policy import normalize_policy
 from agent_dev.migration.legacy import collect_sources, compare, import_sources
 from agent_dev.migration.operations import Operations
 
@@ -68,7 +69,7 @@ SUMMARIES = {
     "skills": "역할별 스킬 묶음 제안 · 설치 · 동기화",
     "rules": "프로젝트 AI 규칙·스킬·훅(.ai/) 보기 · 동기화 · 훅 승인",
     "settings": "설정 · DB 저장 위치 확인과 이전",
-    "worktree": "끝난 작업의 작업 폴더(워크트리) 확인 · 정리(--apply)",
+    "worktree": "끝난 작업의 작업 폴더(워크트리) 확인 · 정리(--apply), 격리 캐시 비우기(cache-clear)",
     "upgrade": "작업 공간 저장소 업그레이드",
     "studio": "기획 · 명세 · 화면 검토(Studio) 웹 화면",
     "dashboard": "개발 현황 웹 화면",
@@ -254,7 +255,7 @@ def parser():
         "messenger": {"listen": [], "status": [], "test": []},
         "skills": {"catalog": [], "suggest": [], "status": [], "sync": []},
         "rules": {"show": [], "sync": [], "check": [], "init": [], "hooks": [], "approve-hooks": ["digest"]},
-        "worktree": {"list": [], "prune": []},
+        "worktree": {"list": [], "prune": [], "cache-clear": []},
         "ai": {"show": [], "set": ["source"], "import": []},
         "changes": {
             "bootstrap": [],
@@ -292,6 +293,8 @@ def parser():
                 command.add_argument(
                     argument.rstrip("?"), nargs="?" if argument.endswith("?") else None
                 )
+            if (name, action) == ("skills", "sync"):
+                command.add_argument("--replace-modified", action="store_true")  # T-68 U1
             command.add_argument("--root", type=Path)
             if name not in {
                 "init",
@@ -653,7 +656,7 @@ def dispatch(args):
             )
         if action == "explain":
             return query.explain(args.task_id, args.limit)
-        return query.usage(args.task_id) if action == "usage" else query.show(args.task_id)
+        return query.usage(args.task_id, daily=True) if action == "usage" else query.show(args.task_id)
     if namespace == "project" and action == "show":
         if not db.is_file():
             return []
@@ -677,8 +680,10 @@ def dispatch(args):
     runtime = WorkflowRuntime(root, db)
     store, governance = runtime.store, runtime.governance
     if namespace == "worktree":
-        from agent_dev.adapters.worktrees import cleanup
+        from agent_dev.adapters.worktrees import cleanup, clear_sandbox_cache
 
+        if action == "cache-clear":  # the isolation cache (T-108): previews unless --apply is given
+            return clear_sandbox_cache(store, root, apply=args.apply)
         # list never changes anything; prune previews unless --apply is given.
         return cleanup(store, runtime.safety, args.task, apply=action == "prune" and args.apply)
     operations = Operations(store)
@@ -768,6 +773,7 @@ def dispatch(args):
             from agent_dev.adapters.repository_trust import check_profile
 
             check_profile(profile)  # D-32: absent or {"untrusted": true}
+            normalize_policy((profile if isinstance(profile, dict) else {}).get("usage_policy"))  # incl. a daily cap
         if action == "register":
             store.register_project(args.project_id, args.project_id, profile)
             return {"project_id": args.project_id}
@@ -824,9 +830,9 @@ def dispatch(args):
         # D-03: approval goes ahead; an API model without a price is only reported.
         from agent_dev.adapters import approval_prices, repository_trust
 
-        return repository_trust.annotate(approval_prices.annotate(
+        return approval_prices.with_sandbox(repository_trust.annotate(approval_prices.annotate(
             {"plan_id": args.plan_id, "snapshots": snapshots}, approval_prices.approved(store, ids)
-        ), repository_trust.approved_warning(store, ids))  # fmt: skip
+        ), repository_trust.approved_warning(store, ids)), store, ids)  # fmt: skip
     if namespace == "task":
         if action == "show":
             return asdict(store.task(args.task_id))
@@ -851,6 +857,7 @@ def dispatch(args):
             from agent_dev.adapters import repository_trust
 
             created = repository_trust.annotate(created, repository_trust.approved_warning(store, [created["task_id"]]))
+            created = approval_prices.with_sandbox(created, store, [created["task_id"]])  # T-103: reported only
             request_id = args.request_id or uuid.uuid4().hex
             run = runtime.execute(
                 created["task_id"],

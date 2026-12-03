@@ -34,6 +34,17 @@ class ClaudeUsageLimitError(RuntimeError):
     """Raised when Claude CLI reports a usage-limit condition."""
 
 
+class CliRunFailed(RuntimeError):
+    """A CLI run that exited non-zero. ``str()`` keeps the internal English text the usage-limit
+    and resume checks read; the adapter classifies it from these fields for the user (T-33)."""
+
+    def __init__(self, message, returncode, stdout, stderr):
+        super().__init__(message)
+        self.returncode = returncode
+        self.stdout = stdout
+        self.stderr = stderr
+
+
 class RunnerFailoverExhaustedError(RuntimeError):
     """Raised when every configured CLI runner has hit a usage limit."""
 

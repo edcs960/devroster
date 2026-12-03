@@ -117,6 +117,21 @@ def _drop_record(path):
             Path(path).unlink()
 
 
+def cpu_limit(seconds):
+    """preexec_fn setting RLIMIT_CPU for the command (inherited by its children; T-60, D-10).
+
+    Kept within an existing hard limit so a parent that already limits CPU time never makes the
+    command fail to start. This supervisor is single-threaded, so preexec_fn is safe here."""
+    import resource
+
+    def apply():
+        _, hard = resource.getrlimit(resource.RLIMIT_CPU)
+        new_hard = seconds + 5 if hard == resource.RLIM_INFINITY else min(seconds + 5, hard)
+        resource.setrlimit(resource.RLIMIT_CPU, (min(seconds, new_hard), new_hard))
+
+    return apply
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--parent", type=int, required=True)
@@ -126,6 +141,7 @@ def main():
     parser.add_argument("--token", type=int)
     parser.add_argument("--status-fd", type=int)
     parser.add_argument("--record")
+    parser.add_argument("--cpu-seconds", type=int)
     parser.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     lease = [args.db, args.resource, args.holder, args.token]
@@ -161,7 +177,9 @@ def main():
         _write_status(args.status_fd, "unavailable")
         return 125
     try:
-        child = subprocess.Popen(windows_command(command), start_new_session=True)
+        limit = cpu_limit(args.cpu_seconds) if args.cpu_seconds and os.name != "nt" else None
+        # Single-threaded supervisor: preexec_fn is safe here (see cpu_limit).
+        child = subprocess.Popen(windows_command(command), start_new_session=True, preexec_fn=limit)  # noqa: PLW1509
     except OSError as exc:
         _drop_record(args.record)
         _write_status(args.status_fd, f"err {exc.errno or 0}")

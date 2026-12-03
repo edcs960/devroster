@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import NoReturn
 
 from agent_dev.adapters.state.sqlite.store import identifier
+from agent_dev.core.io import replace_file
 from agent_dev.core.output_paths import slugify
 from agent_dev.domain.content import content_digest, digest, redact
 from agent_dev.domain.errors import DomainError, ErrorCode
@@ -902,7 +903,7 @@ def _write_atomic(path, text):
     try:
         with os.fdopen(handle, "w", encoding="utf-8") as stream:
             stream.write(text)
-        os.replace(temporary, path)
+        replace_file(temporary, path)
     except BaseException:
         Path(temporary).unlink(missing_ok=True)
         raise

@@ -4,11 +4,13 @@ import json
 import time
 from dataclasses import replace
 
+from agent_dev.domain import failure_repeat
 from agent_dev.domain.content import digest
 from agent_dev.domain.context_policy import profile as context_profile
 from agent_dev.domain.contracts import PhaseRequest
 from agent_dev.domain.errors import DomainError, ErrorCode
 from agent_dev.domain.execution_limits import limits, safe_usage
+from agent_dev.domain.findings import retry_fingerprint
 from agent_dev.domain.status import TaskStatus
 from agent_dev.domain.transitions import TransitionContext
 from agent_dev.domain.usage_record import valid as valid_detail
@@ -64,7 +66,7 @@ class WorkflowCoordinator:
         budget_pause = getattr(self.store, "budget_pause", None)
         if task.state == TaskStatus.BLOCKED and budget_pause:
             due, summary = budget_pause(task_id, policy)
-            if due:
+            if due and due != "DAILY_CAP":  # a daily cap is never approved past (T-72, U3)
                 approve = getattr(self.store, "approve_budget_pause", None)
                 if approve:
                     approve(task_id, summary)  # Resuming is the approval.
@@ -84,6 +86,7 @@ class WorkflowCoordinator:
         index = 0
         while index < len(phases):
             phase_id, capabilities = phases[index]
+            repeat_items, repeat_source = None, ""  # set when an after_edit hook failed (T-45)
             if self.store.passed_attempt(task_id, phase_id, generation):
                 index += 1
                 continue
@@ -120,11 +123,13 @@ class WorkflowCoordinator:
                     task_id, TaskStatus.BLOCKED, TransitionContext(expected_version=current.version), lease
                 )
                 return {"task_id": task_id, "state": "blocked", "error": exc.code.value, "reason": str(exc)}
-            if budget_pause and budget_pause(task_id, policy)[0]:
+            paused = budget_pause(task_id, policy)[0] if budget_pause else False
+            if paused:
+                reason = paused if isinstance(paused, str) else "BUDGET_PAUSE"  # DAILY_CAP, skills (T-113)
                 self.store.event(
                     task_id,
                     "ExecutionBlocked",
-                    {"code": ErrorCode.POLICY_VIOLATION.value, "reason": "BUDGET_PAUSE"},
+                    {"code": ErrorCode.POLICY_VIOLATION.value, "reason": reason},
                 )
                 current = self.store.task(task_id)
                 self.store.transition(
@@ -137,7 +142,7 @@ class WorkflowCoordinator:
                     "task_id": task_id,
                     "state": "blocked",
                     "error": ErrorCode.POLICY_VIOLATION.value,
-                    "reason": "BUDGET_PAUSE",
+                    "reason": reason,
                 }
             key = digest([task_id, phase_id, snapshot["digest"], generation])
             attempt = self.store.begin_attempt(task_id, phase_id, key, lease)
@@ -209,7 +214,13 @@ class WorkflowCoordinator:
                         (r for r in self.hooks(task_id, "after_edit", {"phase": phase_id}) if not r["ok"]),
                         None,
                     )
+                    reset = getattr(self.store, "reset_repeat", None)
+                    if not failed and reset:  # passing hooks end their streak (T-45)
+                        reset(task_id, phase_id, lease)
                     if failed:
+                        places = failure_repeat.work_folders(snapshot["resolved"])
+                        repeat_items = failure_repeat.hook_items(failed, places)
+                        repeat_source = getattr(self.catalog, "source_state", lambda _t: "")(task_id)
                         decision = {
                             "handoff_status": "issue",
                             "issue_type": "implementation",
@@ -303,12 +314,25 @@ class WorkflowCoordinator:
                     "reason": "OPERATOR_ACTION_REQUIRED",
                 }
             reentry_index = next(i for i, phase in enumerate(phases) if phase[0] == owner)
-            fingerprint = digest(
-                [task_id, owner, decision.get("issue_type"), decision.get("root_cause")]
-            )
+            # Keyed by what repeats (the phase that raised it, the target, the issue category),
+            # never by the wording: the root cause is only recorded (T-34, audit #8).
+            fingerprint = retry_fingerprint(task_id, phase_id, owner, decision.get("issue_type"))
             self.store.event(
                 task_id, "FindingDetected", {"fingerprint": fingerprint, "decision": decision}
             )
+            guard = None
+            if repeat_items:  # a deterministic check failed: the same failure again? (T-45)
+                kept = (getattr(self.store, "finding", lambda *_: None)(task_id, fingerprint) or {}).get("evidence")
+                guard = failure_repeat.decide(kept, fingerprint, phase_id, repeat_items, repeat_source,
+                                              limits(snapshot["resolved"].get("execution_limits"))["same_failure_limit"])  # fmt: skip
+                if guard["verdict"] == "stop":  # otherwise store.reenter records it with its outcome
+                    self.store.event(task_id, "FailureRepeatChecked", dict(guard["event"], outcome="stopped"))
+                    self.store.event(task_id, "ExecutionBlocked", {"phase_id": phase_id, "code": ErrorCode.VERIFICATION_FAILED.value,
+                                                                   "reason": guard["reason"]})  # fmt: skip
+                    current = self.store.task(task_id)
+                    self.store.transition(task_id, TaskStatus.BLOCKED, TransitionContext(expected_version=current.version), lease)
+                    return {"task_id": task_id, "state": "blocked", "error": ErrorCode.VERIFICATION_FAILED.value,
+                            "reason": guard["reason"]}  # fmt: skip
             try:
                 generation = self.store.reenter(
                     task_id,
@@ -316,6 +340,7 @@ class WorkflowCoordinator:
                     fingerprint,
                     max_reentries,
                     lease,
+                    **failure_repeat.reentry(guard),
                 )
             except DomainError:
                 current = self.store.task(task_id)

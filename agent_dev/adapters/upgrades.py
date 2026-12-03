@@ -14,6 +14,7 @@ from agent_dev.adapters.secrets import registered_secrets
 from agent_dev.adapters.state.sqlite.database import Database
 from agent_dev.adapters.state.sqlite.store import WorkflowRepository
 from agent_dev.adapters.workspace import configuration_root, metadata
+from agent_dev.core.io import replace_file
 from agent_dev.domain.content import canonical, content_digest, digest
 from agent_dev.domain.errors import DomainError, ErrorCode
 from agent_dev.domain.execution_limits import limits
@@ -49,7 +50,7 @@ def atomic(path, payload):
         stream.flush()
         os.fsync(stream.fileno())
     try:
-        temporary.replace(path)
+        replace_file(temporary, path)
     finally:
         temporary.unlink(missing_ok=True)
 

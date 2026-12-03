@@ -2,6 +2,7 @@
 
 import hmac
 import json
+import logging
 import secrets
 import sqlite3
 from importlib.resources import files
@@ -209,7 +210,7 @@ class SetupWeb:
             elif parsed.path == "/api/setup/skills/sync":
                 from agent_dev.adapters.skill_cli import sync
 
-                result = sync(service.config)
+                result = sync(service.config, replace_modified=payload.get("replace_modified") is True)
             elif parsed.path in {
                 "/api/setup/rules",
                 "/api/setup/rules/attach",
@@ -280,6 +281,7 @@ class SetupWeb:
         except (ValueError, TypeError, KeyError, AttributeError, RecursionError):
             self.send(handler, {"error": "입력 형식과 폴더 경로를 확인해주세요."}, status=400)
         except (OSError, sqlite3.Error):
+            logging.getLogger(__name__).exception("Storage error while handling %s", urlparse(handler.path).path)
             self.send(
                 handler,
                 {"error": "설정을 읽거나 저장하지 못했습니다. 폴더 접근 권한을 확인해주세요."},

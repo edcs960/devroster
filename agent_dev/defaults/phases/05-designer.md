@@ -14,7 +14,7 @@ UX/UI 설계를 시각적 계층, 레이아웃, 컴포넌트 스타일, 반응�
 - `AGENTS.md`
 - `agent/designer.md`
 - 필요 시 `agent/design.md`
-- 필요 시 `AGENTS.md` 6절 디자인 참고 자료 규칙
+- 필요 시 `design-reference` 기본 역할 스킬(디자인 참고 자료 규칙)
 
 ## 입력
 

@@ -7,6 +7,7 @@ RESUME_OMITTED = (
     "operating_rules",
     "project_rules",
     "output_language_rule",
+    "issue_type_rule",
     "commit_message_rule",
     "project_rules_rule",
     "project_skills_rule",
@@ -18,6 +19,9 @@ RESUME_OMITTED = (
     "wiki_item_ids",
     "skills_rule",
     "approved_skills",
+    "builtin_skills_rule",
+    "builtin_skills",
+    "wiki_check_rule",
 )
 
 START = "<<<NODE {}>>>"

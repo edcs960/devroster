@@ -117,14 +117,17 @@ def _rule(tools, decision: str, priority: int, pattern: str | None = None, messa
     return "\n".join(lines) + "\n"
 
 
-def policy_rules(tools, roots, *, nt: bool | None = None) -> list[dict]:
+def policy_rules(tools, roots, *, nt: bool | None = None, read_roots=()) -> list[dict]:
     """The rules as data (toolName, decision, priority, argsPattern, denyMessage). Raises
-    RootTooLong for a work folder path that could push a deny rule over Gemini's size limit."""
+    RootTooLong for a work folder path that could push a deny rule over Gemini's size limit.
+
+    ``read_roots`` (approved skill and design folders) allow reading by path only, never edits."""
     nt = os.name == "nt" if nt is None else nt
     flags = "(?i)" if _case_insensitive_fs(nt) else ""
     by_path = [tool for tool in PATH_TOOLS if tool in tools]
     listing = [tool for tool in tools if tool not in PATH_TOOLS]
     root_patterns = [_root_pattern(root, nt) for root in roots] if by_path else []
+    read_patterns = [_root_pattern(root, nt) for root in read_roots] if "read_file" in by_path else []
     rules: list[dict] = [{"toolName": "*", "decision": "deny", "priority": DENY_ALL}]
     if listing:
         rules.append({"toolName": listing, "decision": "allow", "priority": ALLOW})
@@ -132,6 +135,11 @@ def policy_rules(tools, roots, *, nt: bool | None = None) -> list[dict]:
         # 0: reading and editing by path only for an absolute path under a work root.
         rules.append({
             "toolName": by_path, "decision": "allow", "priority": ALLOW,
+            "argsPattern": flags + r'\x00"file_path":"' + root + _SEP,
+        })
+    for root in read_patterns:
+        rules.append({
+            "toolName": ["read_file"], "decision": "allow", "priority": ALLOW,
             "argsPattern": flags + r'\x00"file_path":"' + root + _SEP,
         })
     if by_path:
@@ -174,7 +182,7 @@ def policy_rules(tools, roots, *, nt: bool | None = None) -> list[dict]:
         rules.append({"toolName": listing, "decision": "deny", "priority": DENY,
                       "argsPattern": r'"respect_(?:git|gemini)_ignore":false', "denyMessage": _SECRET})
     # 3: a secret folder anywhere below a work root (reads and edits; one rule per root).
-    for root in root_patterns:
+    for root in root_patterns + read_patterns:
         rules.append({
             "toolName": by_path, "decision": "deny", "priority": DENY, "denyMessage": _SECRET,
             "argsPattern": flags + r'\x00"file_path":"' + root + _SEP + _START_OR_SEP
@@ -185,10 +193,10 @@ def policy_rules(tools, roots, *, nt: bool | None = None) -> list[dict]:
     return rules
 
 
-def policy_text(tools, roots, *, nt: bool | None = None) -> str:
+def policy_text(tools, roots, *, nt: bool | None = None, read_roots=()) -> str:
     return "\n".join(
         _rule(r["toolName"], r["decision"], r["priority"], r.get("argsPattern"), r.get("denyMessage"))
-        for r in policy_rules(tools, roots, nt=nt)
+        for r in policy_rules(tools, roots, nt=nt, read_roots=read_roots)
     )
 
 

@@ -193,9 +193,11 @@ def test_blocked_task_shows_the_file_on_every_surface(tmp_path):
     reasons = TaskQueries(runtime.root).explain("T")["reasons"]
     row = next(r for r in reasons if r["code"] == "POLICY_VIOLATION")
     assert row["message"] == result["reason"]
+    # The explain action (CLI, messenger) is the same neutral sentence as the screen (T-33).
+    assert row["action"] == "위 사유의 안내를 따르세요. 이어서 실행할 수 있으면: devroster task resume T"
     shown = next(r for r in execution_view.view(runtime.root, "T")["next_actions"] if r["code"] == "POLICY_VIOLATION")
     assert shown["message"] == result["reason"]
-    assert shown["action"] == "위 안내를 확인한 뒤 이어서 실행하세요. (devroster task resume T)"
+    assert shown["action"] == "위 사유의 안내를 따르세요. 이어서 실행할 수 있으면: devroster task resume T"
 
 
 def test_publish_scope_error_names_the_files(tmp_path):

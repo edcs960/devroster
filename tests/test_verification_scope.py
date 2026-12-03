@@ -6,6 +6,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from process_helpers import outside_repos
 
 from agent_dev.adapters.project_setup import ProjectSetup
 from agent_dev.adapters.workflow_runtime import WorkflowRuntime
@@ -40,7 +41,7 @@ def gate(name, repo, marker):
 
 def prepared(tmp_path, scope):
     source, other = repository(tmp_path / "source"), repository(tmp_path / "other")
-    marker = tmp_path / "ran.txt"
+    marker = outside_repos(tmp_path) / "ran.txt"
     root = tmp_path / "app"
     (root / "config").mkdir(parents=True)
     (root / "config/runtime.json").write_text(

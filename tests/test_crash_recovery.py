@@ -2,8 +2,8 @@
 and restarted here. Leases and fencing recover the work after the lease TTL without redoing what
 finished, and a stalled process that wakes up cannot overwrite the restart.
 
-Stage 1: the harness and the scenarios the current code passes. Stage 2 (task-specs/T-54-plan.md
-§12.3, D14) adds the product fixes for the restart blockers with their own tests.
+Stage 1: the harness and the scenarios the current code passes. Stage 2 adds the product fixes
+for the restart blockers with their own tests.
 """
 
 import json
@@ -297,7 +297,9 @@ def counting_gate(tmp_path):
     """A passing gate that appends one line per run (how many times it ran, across processes)."""
     import sys
 
-    log = tmp_path / "gate-runs.log"
+    from process_helpers import outside_repos
+
+    log = outside_repos(tmp_path) / "gate-runs.log"
     return log, [sys.executable, "-c", f"import pathlib; p=pathlib.Path({str(log)!r}); p.open('a').write('run\\n')"]
 
 
@@ -548,6 +550,8 @@ def test_a_local_publish_killed_mid_way_makes_one_commit_and_one_record(tmp_path
     assert commits_since_base(binding) == 1 and first["commit_sha"] == git(Path(binding["worktree"]), "rev-parse", "HEAD").stdout.strip()
     assert kinds(later, task).count("LocalCommitCreated") == 1
     assert git(Path(binding["worktree"]), "status", "--porcelain").stdout.strip() == ""
+    # T-103: DevRoster's own commit is never reported as someone else's, even across the crash.
+    assert first["foreign_commits"]["count"] == 0 and again["foreign_commits"]["count"] == 0
 
 
 @pytest.mark.parametrize(("point", "match"), [("run_git", {"git": "push"}), ("gh", {})], ids=["after-push", "after-pr-create"])
@@ -566,6 +570,7 @@ def test_a_github_publish_killed_mid_way_makes_one_pull_request(tmp_path, point,
     assert len(records(later, task)) == 1 and str(record["pr_number"]) == "1"
     remote = git(tmp_path / "remote.git", "rev-parse", binding["branch"]).stdout.strip()
     assert remote == record["commit_sha"]
+    assert record["foreign_commits"]["count"] == 0  # T-103
 
 
 @pytest.mark.parametrize("point", ["fast_forward", "user_approval"], ids=["after-fast-forward", "after-user-review"])
@@ -674,6 +679,9 @@ def test_a_snapshot_killed_after_the_worktree_was_added_reuses_it(tmp_path):
 
 HANGING_CLI = """#!{python}
 import pathlib, subprocess, sys, time
+if sys.argv[1:] == ["--help"]:  # the runner's option check (T-104): answer, never hang
+    print("Usage: claude [options]")
+    sys.exit(0)
 sys.stdin.read()
 exec({cli!r})
 subprocess.Popen([sys.executable, "-c", {grand!r} + "; import time; time.sleep(60)"])

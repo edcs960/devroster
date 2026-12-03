@@ -472,7 +472,7 @@ def test_a_plan_approval_reply_carries_the_price_warning(workspace, monkeypatch)
     messenger.save_settings(workspace, settings)
     envelopes = {
         "PLAN-1": {"status": "completed", "result": {"price_warning": "비용을 추정할 수 없는 종량제 AI 모델: exaone_api · K-EXAONE."}},
-        "PLAN-2": {"status": "completed", "result": {}},
+        "PLAN-2": {"status": "completed", "result": {"sandbox_warning": "검증 격리: 끔(권장하지 않음)", "sandbox_note": "안내만"}},
         "PLAN-3": {"status": "rejected", "error": {"message": "없음"}, "result": {"price_warning": "x"}},
     }
     idle = {"status": "completed", "result": {"tasks": []}}
@@ -486,7 +486,7 @@ def test_a_plan_approval_reply_carries_the_price_warning(workspace, monkeypatch)
     app.poll_once()
     replies = dict(slack.posts)
     assert replies["1001.0"] == "✅ 계획 *PLAN-1* 승인 완료\n⚠️ 비용을 추정할 수 없는 종량제 AI 모델: exaone_api · K-EXAONE."
-    assert replies["1002.0"] == "✅ 계획 *PLAN-2* 승인 완료"
+    assert replies["1002.0"] == "✅ 계획 *PLAN-2* 승인 완료\n⚠️ 검증 격리: 끔(권장하지 않음)"  # T-103: no note
     assert replies["1003.0"].startswith("❌") and "⚠️" not in replies["1003.0"]
 
 
@@ -511,3 +511,155 @@ def test_a_refused_studio_request_is_answered_and_polling_goes_on(workspace):
     slack.messages = [{"ts": "1002.0", "user": USER, "text": "도움말"}]
     app.poll_once()  # the listener still answers
     assert slack.posts[-1][0] == "1002.0"
+
+
+# --- T-102: Windows refuses to replace a file another handle has open -------------------------
+
+
+def _windows_io(monkeypatch, replace):
+    """Make core.io behave as on Windows: os.name 'nt' and a scripted replace. Off Windows its
+    msvcrt byte locks stand on flock, so core.io's Windows lock path keeps real exclusion."""
+    import os
+    import sys
+    import types
+
+    import agent_dev.core.io as core_io
+
+    if os.name != "nt":
+        import fcntl
+
+        def locking(descriptor, mode, _size):
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_UN if mode == 0 else fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise OSError(13, "locked") from exc
+
+        fake = types.SimpleNamespace(LK_LOCK=1, LK_NBLCK=2, LK_UNLCK=0, locking=locking)
+        monkeypatch.setitem(sys.modules, "msvcrt", fake)
+
+    class WindowsOs:
+        name = "nt"
+
+        def __getattr__(self, attribute):
+            return getattr(os, attribute)
+
+        def replace(self, source, target):
+            replace(source, target)
+            os.replace(source, target)
+
+    monkeypatch.setattr(core_io, "os", WindowsOs())
+
+
+def _sharing_violation():
+    error = PermissionError(13, "Access is denied")
+    error.winerror = 5
+    return error
+
+
+def _settings_server(workspace):
+    from agent_dev import app
+
+    server = app.make_server(workspace, 0)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{server.server_port}"
+    with urllib.request.urlopen(base + "/api/messengers/bootstrap", timeout=5) as response:
+        token = json.loads(response.read())["token"]
+
+    def post(path, payload):
+        request = urllib.request.Request(
+            base + path,
+            data=json.dumps(payload).encode(),
+            headers={"Content-Type": "application/json", "X-Local-Token": token},
+            method="POST",
+        )
+        with urllib.request.urlopen(request, timeout=10) as response:
+            return json.loads(response.read())
+
+    return server, post
+
+
+def _close(server):
+    server.shutdown()
+    server.studio.close()
+    server.server_close()
+
+
+def test_second_token_save_survives_the_status_check_holding_the_file(monkeypatch, workspace):
+    """The public Windows CI failure: the second save's replace meets the secrets-status reader."""
+    from pathlib import Path
+
+    from agent_dev.adapters import credential_store
+
+    holding, refused = threading.Event(), threading.Event()
+    seen = {"replaces": 0, "held": 0, "unmet": False}
+    original_read = credential_store._read_shared
+
+    def read_shared(connection_id, directory=None):
+        if (
+            threading.current_thread().name == "secrets-status"
+            and connection_id == messenger.CONNECTION
+            and seen["replaces"] in (1, 2)  # after the bot token, around the app token
+            and not seen["held"]
+        ):
+            seen["held"] += 1
+            holding.set()  # the reader has the file open
+            refused.wait(2)
+            holding.clear()
+        return original_read(connection_id, directory)
+
+    def replace(_source, target):
+        if Path(target).name != messenger.CONNECTION + ".json":
+            return
+        seen["replaces"] += 1
+        if seen["replaces"] == 2 and not holding.wait(2):
+            seen["unmet"] = True  # the status check never opened the file: the race did not happen
+        if holding.is_set():
+            refused.set()
+            raise _sharing_violation()
+
+    monkeypatch.setattr(credential_store, "_read_shared", read_shared)
+    _windows_io(monkeypatch, replace)
+    server, post = _settings_server(workspace)
+    try:
+        assert post("/api/messengers/token", {"value": "xoxb-page-secret"})["token_saved"] is True
+        assert post("/api/messengers/app-token", {"value": "xapp-page-secret"})["app_token_saved"] is True
+        assert post("/api/messengers/app-token", {"delete": True})["app_token_saved"] is False
+    finally:
+        refused.set()  # never leave the status thread waiting
+        _close(server)
+    assert seen["unmet"] is False and seen["held"] == 1 and refused.is_set()
+
+
+def test_a_save_that_stays_refused_answers_503_and_logs_the_cause(monkeypatch, workspace, caplog):
+    from pathlib import Path
+
+    from agent_dev.adapters import credential_store
+
+    saves = []
+
+    def replace(_source, target):
+        if Path(target).name == messenger.CONNECTION + ".json":
+            saves.append(1)
+            if len(saves) > 1:
+                raise _sharing_violation()
+
+    _windows_io(monkeypatch, replace)
+    server, post = _settings_server(workspace)
+    try:
+        assert post("/api/messengers/token", {"value": "xoxb-page-secret"})["token_saved"] is True
+        with pytest.raises(urllib.error.HTTPError) as error:
+            post("/api/messengers/app-token?code=query-secret", {"value": "xapp-page-secret"})
+        assert error.value.code == 503
+        assert json.loads(error.value.read()) == {"error": "파일/서버 접근에 실패했습니다."}
+        assert messenger.status(workspace)["token_saved"] is True
+        assert messenger.status(workspace)["app_token_saved"] is False
+    finally:
+        _close(server)
+    folder = credential_store.shared_directory()
+    assert sorted(path.name for path in folder.iterdir()) == [messenger.CONNECTION + ".json"]
+    logged = [record for record in caplog.records if record.name == "agent_dev.ui.local_web"]
+    assert logged and logged[0].exc_info and logged[0].exc_info[0] is PermissionError
+    assert "/api/messengers/app-token" in logged[0].getMessage()
+    text = caplog.text
+    assert "xapp-page-secret" not in text and "xoxb-page-secret" not in text
+    assert "query-secret" not in text  # an OAuth callback carries its code in the query

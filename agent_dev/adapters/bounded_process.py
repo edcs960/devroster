@@ -97,19 +97,20 @@ def _status(fd, deadline):
 
 
 def run_bounded(command, *, cwd, env, timeout, limit, tail=None, stderr=subprocess.STDOUT,
-                watch_parent=False, record_dir=None):  # fmt: skip
+                watch_parent=False, record_dir=None, cpu_seconds=None):  # fmt: skip
     """Keep a prefix, or a tail, and terminate on deadline or total byte limit.
 
     ``watch_parent`` (POSIX): the command runs under a supervisor that ends it when this process
     dies, so a check or the final gate never outlives DevRoster or the check server (T-39).
     ``record_dir``: a wait entry there exists until the command group is gone (D22).
+    ``cpu_seconds`` (POSIX, supervised only): RLIMIT_CPU for the command (T-60).
     """
     if os.name != "nt":
         wait_options()  # Fail before spawning if safe group pinning is unavailable.
     deadline = time.monotonic() + timeout
     supervised = watch_parent and os.name != "nt"
     if supervised:
-        process, job = _supervised(command, cwd, env, stderr, deadline, timeout, record_dir)
+        process, job = _supervised(command, cwd, env, stderr, deadline, timeout, record_dir, cpu_seconds)
     else:
         process, job = spawn(
             command, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
@@ -203,13 +204,14 @@ def run_bounded(command, *, cwd, env, timeout, limit, tail=None, stderr=subproce
     )
 
 
-def _supervised(command, cwd, env, stderr, deadline, timeout, record_dir):
+def _supervised(command, cwd, env, stderr, deadline, timeout, record_dir, cpu_seconds=None):
     """Start ``command`` under process_guard's parent mode and wait for its start status."""
     entry = _wait_entry(record_dir) if record_dir else None
     read_end, write_end = os.pipe()
     guard = [
         sys.executable, "-E", "-s", str(SUPERVISOR), "--parent", str(os.getpid()),
-        "--status-fd", str(write_end), *(["--record", str(entry)] if entry else []), "--", *command,
+        "--status-fd", str(write_end), *(["--record", str(entry)] if entry else []),
+        *(["--cpu-seconds", str(int(cpu_seconds))] if cpu_seconds else []), "--", *command,
     ]  # fmt: skip
     try:
         process, job = spawn(

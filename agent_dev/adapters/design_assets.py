@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import NoReturn
 from urllib.parse import urlsplit
 
+from agent_dev.core.io import replace_file
 from agent_dev.domain.content import redact
 from agent_dev.domain.design_reference import (
     ASSET_HOSTS,
@@ -93,7 +94,7 @@ def save(cache_root, data, kind, *, masks=(), source_host=""):
                 output.flush()
                 os.fsync(output.fileno())
             Path(name).chmod(0o600)
-            os.replace(name, path)
+            replace_file(name, path)
         finally:
             Path(name).unlink(missing_ok=True)
     return {

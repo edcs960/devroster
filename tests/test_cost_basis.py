@@ -183,7 +183,10 @@ def test_the_usage_page_shows_the_kinds_apart(tmp_path):
     class Mixed(Runner):  # The first answer comes from a pay-per-use API, the rest from the CLI.
         def execute(self, request):
             result = super().execute(request)
-            return replace(result, provider="openai_api") if len(self.calls) == 1 else result
+            if len(self.calls) != 1:
+                return result
+            # It also reports cached input (inside its input count): the cache hit rate tile (T-32).
+            return replace(result, provider="openai_api", usage=dict(result.usage, cached_input_tokens=150_000))
 
     runtime.execute("T", "run-1", runner=Mixed())
     web = UsageWeb(runtime.root)
@@ -271,3 +274,19 @@ def test_the_dashboard_reads_the_stored_parts(tmp_path, monkeypatch):
     assert result["totals"]["kinds"] == {"subscription": {"USD": 63.0}}
     rows = {(r["provider"], r["model"]): r["cost"] for r in result["by_model"]}
     assert rows[("claude_cli", "claude-x")] == {"USD": 63.0} and rows[("claude_cli", "mystery")] == {}
+
+
+def test_studio_keeps_the_rate_a_cost_in_another_currency_was_priced_with(tmp_path):
+    from agent_dev.adapters.studio_generation import record_usage
+    from agent_dev.adapters.studio_store import StudioStore
+
+    store = StudioStore(tmp_path)
+    with store.transaction() as db:
+        db.execute("INSERT INTO projects(id,title,brief,created) VALUES('S','t','b',0)")
+    won = with_auto_prices(normalize_policy({"currency": "KRW", "exchange_rate": 1400}), LIST)
+    record_usage(store, "J", "S", "specs", [("claude_cli", "claude-x", {"input_tokens": 1})], 1.0, won, ())
+    record_usage(store, "K", "S", "specs", [("claude_cli", "claude-x", {"input_tokens": 1})], 1.0, policy(), ())
+    with store.transaction() as db:
+        events = [json.loads(row[0]) for row in db.execute("SELECT payload FROM events WHERE kind='job.usage' ORDER BY id")]
+    assert events[0]["currency"] == "KRW" and events[0]["exchange_rate"] == 1400.0  # a daily cap in USD converts it (T-72)
+    assert "exchange_rate" not in events[1]  # a USD record stays as it was

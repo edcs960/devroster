@@ -7,6 +7,7 @@ import json
 
 import pytest
 from crash_harness import Child, no_way_out, restarted, state  # noqa: F401 - no_way_out is an autouse fixture
+from process_helpers import outside_repos
 from test_budget_pause import runtime_with
 from test_crash_recovery import counting_gate, runs
 from test_interrupted_changes import PHASES, POLICY
@@ -85,7 +86,7 @@ def test_a_stored_failure_is_returned_as_a_failure(tmp_path):
     from crash_harness import Runner
 
     (tmp_path / "crash").mkdir()
-    log = tmp_path / "gate-runs.log"
+    log = outside_repos(tmp_path) / "gate-runs.log"
     gate = [sys.executable, "-c", f"import pathlib,sys; pathlib.Path({str(log)!r}).open('a').write('run\\n'); sys.exit(1)"]
     runtime = runtime_with(tmp_path, POLICY, None, PHASES, gate)
     assert runtime.execute("T", "run-1", runner=Runner(tmp_path / "crash"))["state"] == "verifying"

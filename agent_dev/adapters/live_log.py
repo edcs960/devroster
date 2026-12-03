@@ -8,6 +8,7 @@ move to <worktree root>/.logs/<task> and stay there for RETENTION_DAYS more.
 """
 
 import contextlib
+import json
 import os
 import threading
 import time
@@ -82,6 +83,27 @@ def archive(attempts_dir, clock=time.time):
     return moved
 
 
+def for_attempt(provider, bindings, attempt_id, secrets=None):
+    """The attempt's live log, or None when it cannot be written (the run goes on without).
+
+    ``secrets`` is the mask list the run checked (D-20); without it (a caller that has none)
+    the process-wide project's list is used as before."""
+    if not bindings or not attempt_id:
+        return None
+    if secrets is None:
+        try:
+            from agent_dev.adapters.secrets import registered_secrets
+            from agent_dev.core.paths import PROJECT_ROOT
+
+            secrets = registered_secrets(PROJECT_ROOT)
+        except Exception:  # noqa: BLE001 - masking falls back to the generic secret patterns
+            secrets = ()
+    try:
+        return LiveLog(log_path(bindings, attempt_id), provider, secrets)
+    except OSError:
+        return None
+
+
 class LiveLog:
     """Thread-safe line sink: ``write(stream, raw_line)`` is called by the output readers."""
 
@@ -99,9 +121,34 @@ class LiveLog:
         sweep_archive(archive_dir(self.path.parent).parent, self.clock)
 
     def write(self, stream, raw_line):
-        line = summarize(self.provider, stream, raw_line)
-        if line is None:
-            return
+        line = summarize(self.provider, stream, self._masked(raw_line))
+        if line is not None:
+            self._append(line)
+
+    def _masked(self, raw_line):
+        """The line with registered values masked before summarize cuts it (a cut secret no longer
+        matches its mask, T-33). A JSON event is masked value by value: masking its text could
+        turn a short value ("true", "3000") into "****" and break the JSON, which summarize would
+        then show unparsed — file contents and reasoning it otherwise hides."""
+        text = raw_line.strip() if isinstance(raw_line, str) else ""
+        if text.startswith("{"):
+            try:
+                event = json.loads(text)
+            except ValueError:
+                event = None
+            if isinstance(event, dict):
+                return json.dumps(redact(event, self.secrets), ensure_ascii=False)
+        return redact(raw_line, self.secrets)
+
+    def note(self, text):
+        """A line DevRoster writes itself (an API call's progress, T-38b): masked and capped like
+        the rest, never raising (a log that cannot be written never stops the call)."""
+        try:
+            self._append(str(text))
+        except OSError:
+            pass
+
+    def _append(self, line):
         text = redact(line, self.secrets)
         stamp = time.strftime("%H:%M:%S", time.localtime(self.clock()))
         entry = "".join(f"{stamp} {part}\n" for part in str(text).splitlines())

@@ -46,7 +46,7 @@ class WorkspaceSessions:
             created = server is None
             thread = None
             try:
-                if created:
+                if server is None:
                     server = self.factory(configuration, port=0)
                     self.bind(server)
                     thread = threading.Thread(target=server.serve_forever, daemon=True)

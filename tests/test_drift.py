@@ -321,3 +321,18 @@ def test_a_reviewer_failure_blocks_only_in_block_mode_and_never_fails_verificati
     # A task without linked requirements has nothing to compare: the gate does not apply.
     monkeypatch.setattr(drift_check, "requirements", lambda db, task_id: [])
     assert drift_check.require_clear(runtime.store.db, "G")["state"] == "not_applicable"
+
+
+def test_the_daily_cap_stops_a_drift_check_before_its_call(workspace, monkeypatch):
+    from agent_dev.adapters.daily_spend import REACHED, DailyCapReached
+
+    root, repo, task_id = handed_off_task(workspace)
+    calls = []
+
+    def reached():
+        raise DailyCapReached()
+
+    monkeypatch.setattr(drift_check, "reviewer", lambda config_root, developer, trust=None: ("codex_cli", "m", {}))
+    monkeypatch.setattr(drift_check, "studio_gate", lambda config_root: reached)
+    result = drift_check.start(root, repo.db, task_id, generator=lambda *args: calls.append(args), wait=True)
+    assert calls == [] and result["failure"] == REACHED and result["latest"] is None  # T-72
