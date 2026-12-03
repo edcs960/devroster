@@ -4,11 +4,13 @@ import json
 import time
 from dataclasses import replace as with_fields
 
+from agent_dev.domain import failure_repeat as repeat_guard
 from agent_dev.domain.content import digest
 from agent_dev.domain.context_policy import profile as context_profile
 from agent_dev.domain.contracts import PhaseRequest, PhaseResult
 from agent_dev.domain.errors import DomainError, ErrorCode
 from agent_dev.domain.execution_limits import limits, safe_usage
+from agent_dev.domain.findings import retry_fingerprint
 from agent_dev.domain.role_policy import session_policy
 from agent_dev.domain.session_ids import PROVIDERS as SESSION_PROVIDERS
 from agent_dev.domain.session_ids import split as split_session
@@ -129,6 +131,19 @@ class DagExecution:
         if method:
             method(task_id, lease, reason)
 
+    def reset_session(self):
+        """Later session sections were written before a reentry; rerun them."""
+        for kept in (self.session_results, self.session_fallback, self.session_cross, self.session_changes):
+            kept.clear()
+
+    def repeat(self, task_id, fingerprint, node_id, items, source, budget):
+        """T-45: the same check failing again or a retry that changed nothing (rules only)."""
+        kept = (getattr(self.store, "finding", lambda *_: None)(task_id, fingerprint) or {}).get("evidence")
+        guard = repeat_guard.decide(kept, fingerprint, node_id, items, source, budget["same_failure_limit"])
+        if guard["verdict"] == "stop":  # otherwise store.reenter records it with its outcome
+            self.store.event(task_id, "FailureRepeatChecked", dict(guard["event"], outcome="stopped"))
+        return guard
+
     def block(self, task_id, lease, reason, code=ErrorCode.POLICY_VIOLATION):
         current = self.store.task(task_id)
         target = (
@@ -157,6 +172,7 @@ class DagExecution:
         resolved = snapshot["resolved"]
         graph = resolved["workflow_graph"]
         metadata = resolved.get("workflow_metadata", task.definition)
+        places = repeat_guard.work_folders(resolved)  # as check outputs print them (T-45)
         budget = limits(resolved.get("execution_limits"))
         maximum = (
             budget["max_reentries"]
@@ -198,7 +214,7 @@ class DagExecution:
         budget_pause = getattr(self.store, "budget_pause", None)
         if task.state == TaskStatus.BLOCKED and budget_pause:
             due, summary = budget_pause(task_id, self.store.snapshot(task_id)["resolved"].get("usage_policy"))
-            if due:
+            if due and due != "DAILY_CAP":  # a daily cap is never approved past (T-72, U3)
                 approve = getattr(self.store, "approve_budget_pause", None)
                 if approve:
                     approve(task_id, summary)  # Resuming is the approval.
@@ -288,8 +304,12 @@ class DagExecution:
                         "root_cause": "개발 전에 테스트가 이미 모두 통과합니다. 수용 기준을 실제로 확인해 "
                         "지금은 실패하는 테스트를 써야 합니다.",
                     }
-                    fingerprint = digest([task_id, node_id, target, "red-check"])
+                    fingerprint = retry_fingerprint(task_id, node_id, target, decision["issue_type"])
                     self.store.event(task_id, "FindingDetected", {"fingerprint": fingerprint, "decision": decision})
+                    items = repeat_guard.gate_items(results.get("gates", []), places, required_only=False)
+                    guard = self.repeat(task_id, fingerprint, node_id, items, results.get("source_state"), budget)
+                    if guard["verdict"] == "stop":
+                        return self.block(task_id, lease, guard["reason"], ErrorCode.VERIFICATION_FAILED)
                     try:
                         self.store.reenter(
                             task_id,
@@ -297,6 +317,7 @@ class DagExecution:
                             fingerprint,
                             maximum,
                             lease,
+                            **repeat_guard.reentry(guard),
                         )
                     except DomainError:
                         return self.block(task_id, lease, "RED_CHECK_PASSED", ErrorCode.VERIFICATION_FAILED)
@@ -329,12 +350,12 @@ class DagExecution:
                                 str(g.get("gate")): str(g.get("evidence", ""))[-4000:] for g in failed
                             },
                         }
-                        fingerprint = digest([task_id, node_id, target, "verification"])
-                        self.store.event(
-                            task_id,
-                            "FindingDetected",
-                            {"fingerprint": fingerprint, "decision": decision},
-                        )
+                        fingerprint = retry_fingerprint(task_id, node_id, target, decision["issue_type"])
+                        self.store.event(task_id, "FindingDetected", {"fingerprint": fingerprint, "decision": decision})
+                        items = repeat_guard.gate_items(results.get("gates", []), places)
+                        guard = self.repeat(task_id, fingerprint, node_id, items, results.get("source_state"), budget)
+                        if guard["verdict"] == "stop":
+                            return self.block(task_id, lease, guard["reason"], ErrorCode.VERIFICATION_FAILED)
                         try:
                             self.store.reenter(
                                 task_id,
@@ -342,6 +363,7 @@ class DagExecution:
                                 fingerprint,
                                 maximum,
                                 lease,
+                                **repeat_guard.reentry(guard),
                             )
                         except DomainError:  # retry budget spent: still a verification failure
                             return self.block(
@@ -350,13 +372,12 @@ class DagExecution:
                                 "WORKFLOW_VERIFICATION_FAILED",
                                 ErrorCode.VERIFICATION_FAILED,
                             )
-                        self.session_results.clear()
-                        self.session_fallback.clear()
-                        self.session_cross.clear()
-                        self.session_changes.clear()
+                        self.reset_session()
                         self.checkpoint(task_id, lease, "reentry: " + target)
                         continue
                     record("passed", results)
+                    if hasattr(self.store, "reset_repeat"):  # a pass ends the streak (T-45)
+                        self.store.reset_repeat(task_id, node_id, lease)
                 elif kind == "tool":
                     result = self.tool(node, resolved, task_id)
                     # An optional tool that could not run is recorded as passed with its skip
@@ -377,31 +398,24 @@ class DagExecution:
                         # The retry budget is keyed by what repeats, not by the model's wording:
                         # a rephrased root cause must not reset it. The full decision is
                         # still recorded in the FindingDetected event.
-                        fingerprint = digest(
-                            [
-                                task_id,
-                                node_id,
-                                target,
-                                str(decision.get("issue_type") or "").strip().lower(),
-                            ]
-                        )
-                        self.store.event(
-                            task_id,
-                            "FindingDetected",
-                            {"fingerprint": fingerprint, "decision": decision},
-                        )
+                        fingerprint = retry_fingerprint(task_id, node_id, target, decision.get("issue_type"))
+                        self.store.event(task_id, "FindingDetected", {"fingerprint": fingerprint, "decision": decision})
+                        guard = None
+                        if result.get("repeat_items"):  # an after_edit hook failed: a deterministic check
+                            guard = self.repeat(task_id, fingerprint, node_id, result["repeat_items"],
+                                                result.get("repeat_source"), budget)  # fmt: skip
+                            if guard["verdict"] == "stop":
+                                return self.block(task_id, lease, guard["reason"], ErrorCode.VERIFICATION_FAILED)
                         self.store.reenter(
                             task_id,
                             [target] + sorted(affected - {target}),
                             fingerprint,
                             maximum,
                             lease,
+                            **repeat_guard.reentry(guard),
                         )
                         # Later session sections were written before this issue; rerun them.
-                        self.session_results.clear()
-                        self.session_fallback.clear()
-                        self.session_cross.clear()
-                        self.session_changes.clear()
+                        self.reset_session()
                         self.checkpoint(task_id, lease, "reentry: " + target)
                         continue
             except DomainError as exc:
@@ -499,8 +513,9 @@ class DagExecution:
         if usage["attempts"] >= budget["max_attempts"] or remaining < 1:
             raise DomainError(ErrorCode.POLICY_VIOLATION, "EXECUTION_LIMIT_REACHED")
         budget_pause = getattr(self.store, "budget_pause", None)
-        if budget_pause and budget_pause(task_id, snapshot["resolved"].get("usage_policy"))[0]:
-            raise DomainError(ErrorCode.POLICY_VIOLATION, "BUDGET_PAUSE")
+        paused = budget_pause(task_id, snapshot["resolved"].get("usage_policy"))[0] if budget_pause else False
+        if paused:
+            raise DomainError(ErrorCode.POLICY_VIOLATION, paused if isinstance(paused, str) else "BUDGET_PAUSE")
         recover = getattr(self.c.catalog, "recover_interrupted", None)
         if recover:
             recover(task_id, node_id)  # A crashed attempt's leftovers are checked before rerunning.
@@ -627,12 +642,14 @@ class DagExecution:
                     method(task_id, node_id, result.output, before, lease, generation)
                 else:
                     method(task_id, node_id, "", before, lease, generation)
-            hook_results = []
+            hook_results, failed = [], None
             hooks = getattr(self.c, "hooks", None)
             if hooks and decision["handoff_status"] == "pass" and "code.write" in request.capabilities:
                 # after_edit hooks (lint, format checks): a failure sends the node back to fix it.
                 hook_results = hooks(task_id, "after_edit", {"phase": node_id})
                 failed = next((r for r in hook_results if not r["ok"]), None)
+                if not failed and hasattr(self.store, "reset_repeat"):  # passing hooks end their streak (T-45)
+                    self.store.reset_repeat(task_id, node_id, lease)
                 if failed:
                     decision = {
                         "handoff_status": "issue",
@@ -658,6 +675,9 @@ class DagExecution:
                 evidence["session_changes"] = self.session_changes.pop(node_id)
             if hook_results:
                 evidence["hooks"] = [{k: r[k] for k in ("name", "ok", "exit_code")} for r in hook_results]
+                if failed:  # hashes only (T-45): which check failed, how, and where the folder stood
+                    evidence["repeat_items"] = repeat_guard.hook_items(failed, repeat_guard.work_folders(snapshot["resolved"]))
+                    evidence["repeat_source"] = getattr(self.c.catalog, "source_state", lambda _t: "")(task_id)
             self.store.finish_attempt(
                 attempt["id"], "passed" if decision["handoff_status"] == "pass" else "failed", lease,
                 evidence=evidence,
@@ -778,11 +798,14 @@ class DagExecution:
             )
             if row["phase_id"] in span
         }
+        dropped = self.store.db.rows("SELECT MAX(version) AS v FROM events WHERE aggregate_id=? AND kind='SkillsDropped'", (task_id,))
         for row in self.store.db.rows(
-            "SELECT payload_json FROM events WHERE aggregate_id=? AND kind='WorkflowRoleResult' ORDER BY version DESC",
+            "SELECT version,payload_json FROM events WHERE aggregate_id=? AND kind='WorkflowRoleResult' ORDER BY version DESC",
             (task_id,),
         ):
             payload = json.loads(row["payload_json"])
+            if dict(row).get("version", 0) < ((dict(dropped[0]).get("v") if dropped else 0) or 0):
+                return ""  # that conversation had skills a resume chose to go on without (T-113)
             if payload.get("attempt_id") in attempts and payload["result"].get("resume_session"):
                 stored = payload["result"]["resume_session"]
                 if split_session(stored)[1]:

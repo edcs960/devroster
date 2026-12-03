@@ -39,7 +39,7 @@ QA가 식별한 테스트 후보와 수용 기준을 실제 자동화 테스트 
 2. 프론트/백엔드 저장소의 기존 테스트 위치와 패턴을 확인한다.
 3. 우선순위가 높은 후보부터 테스트를 구현한다.
 4. 테스트를 실행하고 결과를 기록한다 (실행 명령과 통과/실패 수).
-5. 실패가 프로덕션 결함이면 handoff_status를 issue로, owning_agent_id를 해당 developer로 설정한다. 기록 위치는 `output/<주제>/<TASK-ID>/latest-checkpoint.md`의 Harness Control JSON이다(양식: `dev-pipeline` 스킬의 `handoff-checkpoint.md`).
+5. 실패가 프로덕션 결함이면 handoff_status를 issue로, owning_agent_id를 해당 developer로 설정한다. 기록 위치는 응답 본문의 Harness Control JSON이다(체크포인트 파일은 DevRoster가 기록한다. 대화형으로 쓸 때만 `dev-pipeline` 스킬의 `handoff-checkpoint.md` 양식으로 `latest-checkpoint.md`에 남긴다).
 6. 구현한 테스트 목록과 수용 기준 매핑 표를 산출물에 남긴다.
 
 ---

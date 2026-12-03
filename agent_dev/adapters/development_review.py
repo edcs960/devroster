@@ -18,6 +18,7 @@ import subprocess
 from pathlib import Path, PurePosixPath
 from typing import NoReturn
 
+from agent_dev.adapters import own_commits
 from agent_dev.adapters.bounded_process import run_bounded
 from agent_dev.adapters.source_explorer import forbidden
 from agent_dev.adapters.state.sqlite.store import WorkflowRepository, identifier
@@ -450,9 +451,9 @@ def bootstrap(context: ReviewContext):
 
 def _foreign(context):
     """Modules whose task branch holds commits DevRoster did not make (warning only)."""
-    found = {}
+    found, own = {}, own_commits.shas(context.db, context.task_id)
     for module in sorted(context.bindings):
-        result = foreign_commits(context.bindings[module], context.task_id, context.secrets)
+        result = foreign_commits(context.bindings[module], context.task_id, context.secrets, own=own)
         if result["count"] or result.get("error"):
             found[module] = dict(result, commits=[dict(c, subject=context.public(c["subject"])) for c in result["commits"]])
     return found

@@ -40,7 +40,7 @@
 3. 사용자 입력이 저장/출력되는 경로를 따라가며 검증/인코딩 누락을 찾는다.
 4. `.env`, 설정 파일, 코드에서 시크릿 하드코딩 여부를 확인한다.
 5. 심각도별 발견 사항, 재현 시나리오, 수정 지시를 작성한다.
-6. Critical/High가 있으면 handoff_status를 issue로, owning_agent_id를 해당 developer로 설정한다. 기록 위치는 `output/<주제>/<TASK-ID>/latest-checkpoint.md`의 Harness Control JSON이다(양식: `dev-pipeline` 스킬의 `handoff-checkpoint.md`).
+6. Critical/High가 있으면 handoff_status를 issue로, owning_agent_id를 해당 developer로 설정한다. 기록 위치는 응답 본문의 Harness Control JSON이다(체크포인트 파일은 DevRoster가 기록한다. 대화형으로 쓸 때만 `dev-pipeline` 스킬의 `handoff-checkpoint.md` 양식으로 `latest-checkpoint.md`에 남긴다).
 
 ---
 

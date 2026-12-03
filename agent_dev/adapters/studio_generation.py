@@ -1,5 +1,6 @@
 """Bounded, cancellable CLI generation for grounded specifications and safe mocks."""
 
+import os
 import sqlite3
 import subprocess
 import threading
@@ -8,9 +9,18 @@ from typing import Any, NoReturn
 
 from agent_dev.adapters import repository_trust
 from agent_dev.adapters.cli_runner import CliRunnerAdapter
+from agent_dev.adapters.daily_spend import DailyCapReached, studio_gate
 from agent_dev.adapters.gemini_login import is_login_message
 from agent_dev.adapters.studio_store import live_jobs
-from agent_dev.domain.content import digest, redact
+from agent_dev.adapters.studio_usage import (
+    AUTH_KEYS,
+    credential_values,
+    masking_values,
+    record_usage,
+    report_usage,
+)
+from agent_dev.domain import runner_failure
+from agent_dev.domain.content import digest
 from agent_dev.domain.contracts import PhaseRequest, TaskRecord
 from agent_dev.domain.errors import DomainError, ErrorCode
 from agent_dev.domain.prompt_cache import CALL_SECTION
@@ -41,6 +51,7 @@ from agent_dev.domain.studio import (
 )
 from agent_dev.runners.common import (
     ClaudeUsageLimitError,
+    CliRunFailed,
     CodexUsageLimitError,
     GeminiUsageLimitError,
 )
@@ -495,16 +506,22 @@ def staged_specs(data, call, progress=lambda message: None):
     core = {k: core.get(k) for k in ("requirements", "screens", "questions")}
     core["questions"] = core["questions"] or []
     validate_core(core, data["brief"])
-    documents, failed = {}, []
+    documents, failed, capped = {}, [], False
     for index, (label, names) in enumerate(groups, start=2):
         progress(f"문서 작성 중 ({index}/{total}): {label}")
-        written = write_documents(call, data, core, names, absent=skipped)
+        written = None
+        if not capped:  # after the daily cap, the rest is marked failed without a call (T-72, U4)
+            try:
+                written = write_documents(call, data, core, names, absent=skipped)
+            except DailyCapReached:
+                capped = True
         if written is None:
             failed.extend(names)
             written = {n: failed_document(n, _ids(core) if n == TRACE_DOCUMENT else ()) for n in names}
         documents.update(written)
     documents.update({n: skipped_document(n) for n in skipped})
-    return dict(core, documents=documents, failed_documents=failed, skipped_documents=skipped)
+    result = dict(core, documents=documents, failed_documents=failed, skipped_documents=skipped)
+    return dict(result, daily_cap=True) if capped else result
 
 
 def regenerate_documents(data, current, names, note, call):
@@ -523,22 +540,6 @@ def regenerate_documents(data, current, names, note, call):
     if "skipped_documents" in current:
         payload["skipped_documents"] = absent
     return payload
-
-
-def report_usage(sink, provider, model, usage, detail, failed=False):
-    """Call a usage sink once per AI call, with the keywords it accepts (older sinks take three)."""
-    if not sink:
-        return
-    import inspect
-
-    for keywords in ({"detail": detail, "failed": failed}, {"detail": detail}, {}):
-        try:
-            inspect.signature(sink).bind(provider, model, usage, **keywords)
-        except (TypeError, ValueError):
-            continue
-        sink(provider, model, usage, **keywords)
-        return
-    sink(provider, model, usage)
 
 
 def cli_generate(kind, data, provider, model, workspace, grant):
@@ -630,7 +631,9 @@ def cli_generate(kind, data, provider, model, workspace, grant):
         output = runner.runner.run(Task.from_dict(task.definition), agent, step, prompt)
         failed = False
     except (ClaudeUsageLimitError, CodexUsageLimitError, GeminiUsageLimitError):
-        raise DomainError(ErrorCode.CAPACITY_EXHAUSTED, "Runner quota exhausted.") from None
+        raise runner_failure.quota(provider) from None
+    except CliRunFailed as exc:  # its cause from the exit and the CLI's error output, never raw text (T-33)
+        raise runner_failure.classify_cli(provider, returncode=exc.returncode, stdout=exc.stdout, stderr=exc.stderr, log=False, supervised=bool(getattr(runner.runner, "lease_config", None)), posix=os.name != "nt") from None
     finally:
         # One report per call that really started, also when it failed (T-26). A runner without
         # the start marker (an older fake) reports after success only, as before.
@@ -649,21 +652,6 @@ def cli_generate(kind, data, provider, model, workspace, grant):
                 failed,
             ), None)  # fmt: skip
     return decode_output(output)
-
-
-AUTH_KEYS = frozenset({"OPENAI_API_KEY", "CODEX_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY"})
-
-
-def credential_values(config):
-    """The credential values a queued job resolved: masked in its records for as long as it runs,
-    even if the shared settings stop naming them as credentials meanwhile (T-27)."""
-    env = (config or {}).get("process_env") or {}
-    keys = AUTH_KEYS | {(config or {}).get("credential_ref") or ""}
-    values = {env[key] for key in keys if key and isinstance(env.get(key), str) and env[key]}
-    # What Gemini CLI may read from the app's own Gemini home .env (masking more is harmless).
-    from agent_dev.adapters.gemini_login import app_home_secrets
-
-    return values | app_home_secrets()
 
 
 def runner_config(config_root, ai, provider, model=None, effort=None):
@@ -705,98 +693,6 @@ def runner_config(config_root, ai, provider, model=None, effort=None):
             if value:
                 config["process_env"] = {**config["process_env"], wanted: value}
     return config
-
-
-def masking_values(config_root):
-    """Registered secret values for masking a usage record; None when they cannot be read."""
-    if not config_root:
-        return ()
-    try:
-        from agent_dev.adapters.secrets import registered_secrets
-
-        return registered_secrets(config_root)
-    except Exception:  # noqa: BLE001 -- A usage record is never lost because masking data is missing.
-        return None
-
-
-def record_usage(store, job_id, project_id, step, reports, seconds, policy=None, secrets=(), config=None):
-    """One job.usage event per AI call, kept even when the job later fails.
-
-    Studio jobs are not workflow tasks, so this is the only record of what planning
-    cost; the usage dashboard links it to the tasks a handoff of this project made.
-    The cost is computed now with the price book captured when the job was queued,
-    like a task's approved snapshot, so later price edits never reprice it.
-    """
-    if not reports:
-        return
-    # The credential values the job resolved when it was queued are masked whether or not the
-    # current list could be read (T-27): the job keeps sending them after the settings change.
-    pinned = credential_values(config)
-    if secrets is not None:
-        secrets = tuple({*secrets, *pinned})
-    from agent_dev.domain.execution_limits import safe_usage
-    from agent_dev.domain.usage_policy import billing_kind, price_call
-    from agent_dev.domain.usage_record import valid as valid_detail
-
-    now = time.time()
-    with store.transaction() as db:
-        for used_provider, used_model, usage, *rest in reports:
-            clean = safe_usage(usage)
-            # Provider metadata (model names, session ids) is stored masked like other Studio text;
-            # without the list of registered values (secrets is None) only the legacy counters are kept.
-            detail = redact(valid_detail(rest[0]), secrets) if rest and secrets is not None else {}
-            failed = bool(rest[1]) if len(rest) > 1 else False
-            # Cost basis 2 (T-16): the detailed record priced part by part, CLIs at their vendor's
-            # API prices; the billing kind is frozen with it, so later settings never reclassify it.
-            parts = (
-                price_call(
-                    policy,
-                    {"provider": used_provider, "model": used_model or "", "usage": clean, "created_at": now,
-                     "usage_detail": detail},
-                    2,
-                )
-                if policy
-                else []
-            )  # fmt: skip
-            known = [p["cost"] for p in parts if p["cost"] is not None]
-            cost = sum(known) if parts and len(known) == len(parts) else None
-            reason = (
-                "price_book_missing" if not parts
-                else next((p["reason"] for p in parts if p["cost"] is None), parts[0]["reason"])
-            )  # fmt: skip
-            db.execute(
-                "INSERT INTO events(project_id,kind,payload,created) VALUES(?,?,?,?)",
-                (
-                    project_id,
-                    "job.usage",
-                    serialize(
-                        # Every string (model names included) masked before it is stored; numbers
-                        # and the structure stay. Without the registered list, patterns still apply.
-                        redact({
-                            "id": job_id,
-                            "step": step,
-                            "provider": used_provider,
-                            "model": str(used_model or "")[:200],
-                            "usage": clean,
-                            "runner_seconds": round(seconds / len(reports), 3),
-                            "cost": None if cost is None else round(cost, 6),
-                            "currency": policy["currency"] if policy else None,
-                            "cost_reason": reason,
-                            "failed": failed,
-                            "cost_basis": 2,
-                            "billing": billing_kind(policy, used_provider),
-                            # Each priced part, so a partly unknown call keeps its known share.
-                            "parts": [
-                                {k: p[k] for k in ("kind", "provider", "model", "reason", "flags")}
-                                | {"cost": None if p["cost"] is None else round(p["cost"], 9)}
-                                for p in parts  # bounded by the record (calls x parts)
-                            ],
-                            **({"usage_detail": detail} if detail else {}),
-                        }, secrets if secrets is not None else tuple(pinned))
-                    ),
-                    now,
-                ),
-            )
 
 
 def uses_shared_ai(config_root):
@@ -860,28 +756,23 @@ def failure_message(exc, shared_ai):
     """What a failed generation tells the user: never raw provider output or credentials."""
     from agent_dev.adapters.repository_trust import RepositoryTrustRefused
 
-    if isinstance(exc, (OutboundRefused, RepositoryTrustRefused)):
+    settings = "AI 도구 메뉴" if shared_ai else "AI·환경 설정"
+    if isinstance(exc, (OutboundRefused, RepositoryTrustRefused, DailyCapReached)):
         message = str(exc)  # fixed text, or key names only (never a value)
     elif isinstance(exc, StudioError):
-        message = (
-            "생성 결과의 형식을 검증하지 못했습니다. 입력을 확인한 뒤 다시 생성해주세요."
-        )
+        message = "생성 결과의 형식을 검증하지 못했습니다. 입력을 확인한 뒤 다시 생성해주세요."
+    elif isinstance(exc, runner_failure.RunnerFailure) and runner_failure.studio_message(exc, settings):
+        message = runner_failure.studio_message(exc, settings)  # Studio's own actions (T-33)
     elif isinstance(exc, DomainError) and exc.code == ErrorCode.CAPACITY_EXHAUSTED:
         message = "AI 사용량 한도에 도달했습니다. 한도 복구 후 다시 시도해주세요."
     elif isinstance(exc, DomainError) and exc.code == ErrorCode.AUTH_REQUIRED and is_login_message(str(exc)):
         message = str(exc)  # Gemini login wording (fixed Korean text, no provider output)
     elif isinstance(exc, subprocess.TimeoutExpired):
         # A timeout is not a login problem (17 minutes then "check your login").
-        message = (
-            f"AI 생성이 제한 시간({round(exc.timeout or 0) // 60}분)을 넘겨 중단되었습니다. "
-            "다시 시도하거나, 기획서를 나눠 범위를 줄여주세요."
-        )
+        message = (f"AI 생성이 제한 시간({round(exc.timeout or 0) // 60}분)을 넘겨 중단되었습니다. "
+                   "다시 시도하거나, 기획서를 나눠 범위를 줄여주세요.")  # fmt: skip
     else:
-        message = (
-            "AI 생성에 실패했습니다. "
-            + ("AI 도구 메뉴" if shared_ai else "AI·환경 설정")
-            + "에서 CLI 로그인 또는 API 인증 키·모델·주소·출력 상한을 확인해주세요."
-        )
+        message = f"AI 생성에 실패했습니다. {settings}에서 CLI 로그인 또는 API 인증 키·모델·주소·출력 상한을 확인해주세요."
     return message
 
 
@@ -990,7 +881,8 @@ class StudioJobs:
         """The same check before a job is queued: the request is answered 409, no job starts."""
         try:
             outbound_guard(self.config_root, data, config)
-        except OutboundRefused as exc:
+            self._spend_gate()  # today's cap already reached: no job is queued (T-72)
+        except (OutboundRefused, DailyCapReached) as exc:
             raise StudioError(str(exc), 409) from None
 
     def start_review(self, project_id, version, lenses=None, reviewers=None, depth=None):
@@ -1080,7 +972,7 @@ class StudioJobs:
         from agent_dev.adapters.repository_trust import SKIPPED_REVIEWER, RepositoryTrustRefused
         from agent_dev.domain import spec_review
 
-        results, failed, refused, revision = [], 0, 0, None
+        results, failed, refused, revision, capped = [], 0, 0, None, 0
         calls = [(lens, member) for lens in data["lenses"] for member in data["team"]]
         for index, (lens, member) in enumerate(calls, 1):
             progress(f"독립 검토 중 ({index}/{len(calls)}): {spec_review.LENSES[lens]['label']} · {member['provider']}")
@@ -1095,6 +987,7 @@ class StudioJobs:
                 reports.append((used_provider, used_model, usage, detail, failed))
 
             try:
+                self._spend_gate()
                 output = self.generator(
                     "review",
                     outbound_guard(self.config_root, source["data"], member["config"]),
@@ -1114,6 +1007,11 @@ class StudioJobs:
                 )
             except RepositoryTrustRefused:
                 refused += 1  # marked untrusted after queueing: the other reviewers still count
+            except DailyCapReached:
+                if not results:
+                    raise
+                capped = len(calls)  # the rest is not called; what came back is kept (T-72)
+                break
             except (DomainError, StudioError, OSError, ValueError, subprocess.SubprocessError):
                 failed += 1  # One reviewer failing does not discard the others.
             finally:
@@ -1135,6 +1033,8 @@ class StudioJobs:
             review_id = self.studio.record_review(db, project_id, revision, data["lenses"], results, failed)
             message = "독립 검토가 끝났습니다. 지적을 확인해주세요." + (f" (실패한 검토 호출 {failed}건)" if failed else "")
             message += (" " + SKIPPED_REVIEWER) if refused else ""
+            if capped:
+                message = f"하루 상한에 도달해 검토 {capped}개 중 {len(results)}개만 했습니다. 지적을 확인해주세요."
             db.execute("UPDATE jobs SET state='done',message=? WHERE id=?", (message, job_id))
             db.execute("UPDATE leases SET expires_at=0 WHERE resource=?", ("studio:" + job_id,))
             store.bump(db, project_id, "job.completed", {"id": job_id, "review": review_id})
@@ -1154,6 +1054,11 @@ class StudioJobs:
 
     def _shared_ai(self):
         return uses_shared_ai(self.config_root)
+
+    def _spend_gate(self):
+        """Right before each AI call: DailyCapReached when today's cap is reached (T-72)."""
+        if self.config_root:
+            studio_gate(self.config_root)()
 
     def _record_usage(self, job_id, project_id, step, reports, seconds, policy=None, config=None):
         record_usage(
@@ -1191,6 +1096,7 @@ class StudioJobs:
                     reports.append((used_provider, used_model, usage, detail, failed))
 
                 try:
+                    self._spend_gate()
                     return self.generator(
                         step_kind, outbound_guard(self.config_root, step_data, runner_config), provider, model,
                         workspace, dict(grant, usage_sink=report, trust_scope=self._trust()),
@@ -1209,8 +1115,10 @@ class StudioJobs:
                 self._review(job_id, project_id, data, workspace, grant, policy, progress)
                 return
             payload: Any
+            capped = False
             if kind == "specs":
                 payload = staged_specs(data, call, progress)
+                capped = payload.pop("daily_cap", False)
             elif kind == "spec_documents":
                 progress("선택한 문서를 다시 쓰는 중")
                 payload = regenerate_documents(data, data["current"], data["regenerate"], data.get("note", ""), call)
@@ -1270,10 +1178,9 @@ class StudioJobs:
                     )
                     if previous:
                         self.studio.carry_comments(db, project_id, previous, revision, payload)
-                db.execute(
-                    "UPDATE jobs SET state='done',message=? WHERE id=?",
-                    ("생성이 완료되었습니다. 내용을 검토해주세요.", job_id),
-                )
+                done = (f"하루 상한에 도달해 문서 {len(payload.get('failed_documents') or [])}개를 쓰지 못했습니다. "
+                        "상한을 올리거나 내일 '다시 생성'하세요.") if capped else "생성이 완료되었습니다. 내용을 검토해주세요."
+                db.execute("UPDATE jobs SET state='done',message=? WHERE id=?", (done, job_id))
                 db.execute("UPDATE leases SET expires_at=0 WHERE resource=?", ("studio:" + job_id,))
                 store.bump(db, project_id, "job.completed", {"id": job_id, "revision": revision})
         except Exception as exc:  # noqa: BLE001 -- Public status never includes raw provider output or credentials.

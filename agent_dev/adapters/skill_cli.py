@@ -123,13 +123,56 @@ def _plan(root):
     return project_id, version, repositories, plan, data, settings
 
 
+TEXT_SUFFIXES = (".md", ".mdx", ".mdc", ".markdown", ".txt", ".text", ".rst", ".adoc", ".prompt", ".yaml", ".yml",
+                 ".html", "")  # fmt: skip
+
+
+def _instruction_like(relative: str) -> bool:
+    """A skill file an agent could be told to read as instructions (the tool knows SKILL.md)."""
+    name = relative.rsplit("/", 1)[-1]
+    if relative == "SKILL.md":
+        return False  # the tool reads it by its own name
+    stem = name.lstrip(".")  # .guide.md is text too; ignore files are left out by scan_staging
+    if stem != name and "." not in stem:
+        return False  # a dot file with no suffix (.npmrc, .editorconfig) is settings, not prose
+    suffix = stem[stem.rfind("."):].lower() if "." in stem else ""
+    return suffix in TEXT_SUFFIXES
+
+
+def scans(store, names, root=None) -> dict:
+    """safe-anything warnings per catalog skill already in the verified cache (T-63 1b): warnings
+    only, kept per tree digest; a skill not downloaded yet is not fetched for a scan."""
+    from agent_dev.adapters import scan_staging, security_scan
+
+    locations, forbidden = security_scan.boundary(root) if root is not None else (None, ())
+    found = {}
+    for name in sorted(set(names)):
+        try:
+            folder, digest = store.cached(name), store.expected_digest(name)
+        except (DomainError, OSError, ValueError, KeyError):
+            found[name] = security_scan.failed_result("스킬 캐시를 확인하지 못해 검사하지 않았습니다.")
+            continue
+        if folder is None:
+            found[name] = security_scan.not_run_result("검증된 캐시에 없는 스킬(아직 받지 않았거나 바뀜)이라 검사하지 않았습니다.")
+            continue
+        found[name] = security_scan.cached_scan(
+            "catalog", "skill", name, digest,
+            lambda staged, folder=folder, name=name: scan_staging.add_tree(
+                staged, folder, name, instructions=_instruction_like),
+            locations=locations, forbidden=forbidden,
+        )  # fmt: skip
+    return found
+
+
 def status(root):
     project_id, version, repositories, plan, data, settings = _plan(root)
     store = SkillStore(cache_root(), data)
     cached = {}
+    names = {name for path in repositories.values() for name in _union(repositories, plan, path)}
     return {
         "project_id": project_id,
         "profile_version": version,
+        "scans": scans(store, names, root),
         "repositories": {
             module: {
                 "path": str(path),
@@ -169,8 +212,9 @@ def _union(repositories, plan, path):
     return list(dict.fromkeys(n for m, p in repositories.items() if p == path for n in plan[m]))
 
 
-def sync(root, *, dry_run=False):
-    """Install each repository's selected skills; managed skills no longer selected are removed."""
+def sync(root, *, dry_run=False, replace_modified=False):
+    """Install each repository's selected skills; managed skills no longer selected are removed.
+    Copies the user edited are kept unless ``replace_modified`` (T-68 U1)."""
     project_id, version, repositories, plan, data, _ = _plan(root)
     if dry_run:
         return {"project_id": project_id, "profile_version": version, "plan": plan}
@@ -182,7 +226,7 @@ def sync(root, *, dry_run=False):
             continue  # Two modules can share one repository folder; install the union once.
         seen.add(path)
         names = _union(repositories, plan, path)
-        reports[module] = dict(store.sync_repository(path, names), path=str(path))
+        reports[module] = dict(store.sync_repository(path, names, replace_modified=replace_modified), path=str(path))
     setup = ProjectSetup(root)
     from agent_dev.adapters.state.sqlite.database import Database
     from agent_dev.adapters.state.sqlite.store import WorkflowRepository
@@ -195,14 +239,15 @@ def sync(root, *, dry_run=False):
                 "profile_version": version,
                 "repositories": {
                     module: {
-                        k: report[k] for k in ("installed", "unchanged", "removed", "conflicts")
+                        k: report[k] for k in ("installed", "unchanged", "removed", "conflicts", "kept")
                     }
                     | {"failed": sorted(report["failed"])}
                     for module, report in reports.items()
                 },
             },
         )
-    return {"project_id": project_id, "profile_version": version, "repositories": reports}
+    names = {name for path in repositories.values() for name in _union(repositories, plan, path)}
+    return {"project_id": project_id, "profile_version": version, "repositories": reports, "scans": scans(store, names, root)}
 
 
 def run(args):
@@ -213,4 +258,4 @@ def run(args):
         return suggestions(root)
     if args.action == "status":
         return status(root)
-    return sync(root, dry_run=args.dry_run)
+    return sync(root, dry_run=args.dry_run, replace_modified=getattr(args, "replace_modified", False))

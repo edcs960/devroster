@@ -26,8 +26,8 @@ def test_generic_rules_carry_no_domain_instructions():
 
 def test_fmea_pack_keeps_its_rules_and_role_texts():
     rules = defaults.agents_text("fmea")
-    assert "## 12. 도메인 규칙: AIAG-VDA FMEA" in rules
-    assert "반드시 FMEA Expert 역할을 포함한다" in rules and "`agent/fmea-expert.md`" in rules
+    assert "## 5. 도메인 규칙: AIAG-VDA FMEA" in rules
+    assert "반드시 FMEA Expert 역할을 포함한다" in rules and "`fmea-expert`" in rules
     assert "AIAG-VDA FMEA 시스템의 Frontend" in defaults.role_text("agent/developer-frontend.md", domain="fmea")
     assert "AIAG-VDA FMEA" not in defaults.role_text("agent/developer-frontend.md")
     # Roles without a domain copy fall back to the generic text.
@@ -44,11 +44,11 @@ def test_unknown_or_unsafe_domains_are_generic():
 
 
 def test_phase_prompts_drop_interactive_sections_but_keep_the_domain_section():
-    (label, text), *_ = defaults.global_rules("qa", domain="fmea")
-    assert label == "AGENTS.md" and "## 12. 도메인 규칙" in text
-    assert "### 7.1 도구 인벤토리" not in text
-    assert "## 12. 도메인 규칙" in defaults.operating_rules("fmea")
-    assert "## 12. 도메인 규칙" not in defaults.operating_rules()
+    (label, text), *_ = defaults.global_rules(domain="fmea")
+    assert label == "AGENTS.md" and "## 5. 도메인 규칙" in text
+    assert "§" not in text and "agent/" not in text  # no stale section or path references (T-68)
+    assert "## 5. 도메인 규칙" in defaults.operating_rules("fmea")
+    assert "## 5. 도메인 규칙" not in defaults.operating_rules()
 
 
 def test_snapshot_domain_follows_roster_or_fmea_expert_node():
@@ -71,7 +71,7 @@ def test_sync_composes_the_requested_domain(tmp_path):
     sync = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(sync)
     assert sync.main(["--root", str(tmp_path), "--domain", "fmea"]) == 0
-    assert "## 12. 도메인 규칙" in (tmp_path / "AGENTS.md").read_text(encoding="utf-8")
+    assert "## 5. 도메인 규칙" in (tmp_path / "AGENTS.md").read_text(encoding="utf-8")
     assert "AIAG-VDA FMEA" in (tmp_path / "agent/dba.md").read_text(encoding="utf-8") or "FMEA" in (tmp_path / "agent/dba.md").read_text(encoding="utf-8")
     assert sync.main(["--root", str(tmp_path), "--domain", "fmea", "--check"]) == 0
     # The generic composition differs, so a generic check reports drift.

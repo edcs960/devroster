@@ -23,6 +23,8 @@ class IntegrationWeb(LocalWeb):
             return self._shared()
         if action == "launch":
             return self.service.launch(query["id"])
+        if action == "launch-scan":  # warnings for the confirmation, read separately (T-63 1b)
+            return self.service.launch_scan(query["id"])
         if action == "catalog":
             return self.service.catalog()
         if action == "list":

@@ -21,11 +21,15 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - run: python -m pip install -e '.[dev,ci]'
+      - name: Verification isolation tool (bubblewrap, T-60)
+        run: sudo apt-get update && sudo apt-get install -y bubblewrap && bwrap --die-with-parent --new-session --unshare-pid --unshare-net --dev-bind / / --proc /proc -- true
       - name: Domain, application and adapter lint
         run: ruff check agent_dev tests scripts
-      - name: Changed architecture typing
-        run: pyright agent_dev/domain agent_dev/ports agent_dev/application agent_dev/adapters agent_dev/migration agent_dev/entrypoints.py agent_dev/ui/dashboard.py agent_dev/ui/studio_server.py agent_dev/ui/setup_server.py agent_dev/ui/setup_web.py agent_dev/ui/responses.py agent_dev/ui/dashboard_queries.py agent_dev/ui/source_server.py agent_dev/ui/feature_routes.py agent_dev/ui/workflow_server.py agent_dev/ui/review_server.py
+      - name: Typing baseline (pyright, Linux, macOS and Windows branches)
+        run: python scripts/pyright_baseline.py
       - name: Unit, regression, crash, security, migration and rollback
+        env:
+          DEVROSTER_SANDBOX_TESTS: required  # isolation tests fail instead of skipping (T-60)
         run: python -m pytest -q -n auto --dist loadgroup --cov --cov-report= --junitxml=test-results.xml
       - name: Coverage floors (total and security-boundary modules)
         run: python scripts/coverage_floor.py
@@ -55,9 +59,14 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - run: python -m pip install -e '.[dev,ci]'
+      - name: Verification isolation tool (bubblewrap, T-60)
+        if: ${{ matrix.os == 'ubuntu-latest' }}
+        run: sudo apt-get update && sudo apt-get install -y bubblewrap
       - name: Portable locking, workspace, upgrades, budgets and HTTP
+        env:
+          DEVROSTER_SANDBOX_TESTS: ${{ matrix.os != 'windows-latest' && 'required' || '' }}
         timeout-minutes: 20
-        run: python -m pytest -v -o faulthandler_timeout=240 tests/test_core_io.py tests/test_reusable_workspace.py tests/test_reuse_next.py tests/test_workflow_sqlite.py tests/test_studio.py tests/test_project_setup.py tests/test_model_routing.py tests/test_multi_ai.py tests/test_mcp_client.py tests/test_mcp_modern.py tests/test_integrated_backup.py tests/test_platform_web.py tests/test_windows_launch.py tests/test_worktree_windows.py tests/test_source_windows_reads.py tests/test_interrupted_changes.py tests/test_worktree_cleanup.py tests/test_coverage_floor.py tests/test_cli_argv_uniqueness.py tests/test_cli_help_cache.py tests/test_gemini_login.py tests/test_sensitive_paths.py tests/test_project_roots.py tests/test_untrusted_repository.py tests/test_cli_process_lifecycle.py tests/test_process_group_fallback.py tests/test_process_registry.py tests/test_cli_lifecycle_integration.py tests/test_ignored_changes.py tests/test_unchecked_attempts.py tests/test_unchecked_sessions.py tests/test_folder_identity.py tests/test_gemini_policy.py tests/test_workspace_trust.py tests/test_trust_pinning.py tests/test_gemini_env.py tests/test_dotenv_format.py tests/test_env_names.py tests/test_messenger.py tests/test_messenger_trust.py tests/test_ai_import_trust.py tests/test_runner_trust_invariants.py tests/test_trust_followups.py tests/test_ai_hooks.py tests/test_prompt_injection.py tests/test_prompt_injection_paths.py tests/test_prompt_injection_runs.py --junitxml=portable-results.xml
+        run: python -m pytest -v -o faulthandler_timeout=240 tests/test_core_io.py tests/test_reusable_workspace.py tests/test_reuse_next.py tests/test_workflow_sqlite.py tests/test_studio.py tests/test_project_setup.py tests/test_model_routing.py tests/test_multi_ai.py tests/test_mcp_client.py tests/test_mcp_modern.py tests/test_integrated_backup.py tests/test_platform_web.py tests/test_windows_launch.py tests/test_worktree_windows.py tests/test_source_windows_reads.py tests/test_interrupted_changes.py tests/test_worktree_cleanup.py tests/test_coverage_floor.py tests/test_cli_argv_uniqueness.py tests/test_cli_help_cache.py tests/test_gemini_login.py tests/test_sensitive_paths.py tests/test_project_roots.py tests/test_untrusted_repository.py tests/test_cli_process_lifecycle.py tests/test_process_group_fallback.py tests/test_process_registry.py tests/test_cli_lifecycle_integration.py tests/test_ignored_changes.py tests/test_unchecked_attempts.py tests/test_unchecked_sessions.py tests/test_gate_sandbox.py tests/test_gate_sandbox_os.py tests/test_gate_sandbox_hooks.py tests/test_folder_identity.py tests/test_gemini_policy.py tests/test_workspace_trust.py tests/test_trust_pinning.py tests/test_gemini_env.py tests/test_dotenv_format.py tests/test_env_names.py tests/test_messenger.py tests/test_messenger_trust.py tests/test_ai_import_trust.py tests/test_runner_trust_invariants.py tests/test_trust_followups.py tests/test_ai_hooks.py tests/test_prompt_injection.py tests/test_prompt_injection_paths.py tests/test_prompt_injection_runs.py tests/test_skill_loading.py tests/test_skill_lock.py tests/test_launch_approval.py --junitxml=portable-results.xml
       - name: Crash injection (T-54) — Linux runs it in the main job
         if: ${{ !cancelled() && matrix.os != 'ubuntu-latest' }}
         timeout-minutes: 15
@@ -74,3 +83,39 @@ jobs:
             portable-results.xml
             crash-results.xml
             dist/*.whl
+  sandbox-probe:
+    # Real toolchains inside the verification isolation (T-110 follow-up): JVM notices, Mockito's
+    # inline mock maker, Chromium's start-up socket. Results are recorded, never a failed build.
+    if: ${{ !github.event.repository.private }}
+    runs-on: ${{ matrix.os }}
+    continue-on-error: true
+    # samples are bounded at 5 to 8 minutes each and the report is rewritten after every one
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest]
+    env:
+      PLAYWRIGHT_BROWSERS_PATH: ${{ github.workspace }}/../pw-browsers
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: python -m pip install -e .
+      - name: Verification isolation tool (bubblewrap, T-60)
+        if: ${{ matrix.os == 'ubuntu-latest' }}
+        run: sudo apt-get update && sudo apt-get install -y bubblewrap
+      - name: Playwright and Chromium, outside the isolation
+        shell: bash
+        run: |
+          npm install --prefix "$RUNNER_TEMP/pw" playwright@1.49.1
+          npx --prefix "$RUNNER_TEMP/pw" playwright install ${{ matrix.os == 'ubuntu-latest' && '--with-deps' || '' }} chromium
+      - name: Sample commands inside the isolation
+        shell: bash
+        run: python scripts/sandbox_probe.py --network --playwright-module "$RUNNER_TEMP/pw/node_modules/playwright" --out "sandbox-probe-${{ matrix.os }}.json"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sandbox-probe-${{ matrix.os }}
+          path: sandbox-probe-*.json

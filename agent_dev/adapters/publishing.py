@@ -5,6 +5,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+from agent_dev.adapters import own_commits
 from agent_dev.adapters.external_tools import ProcessOperation
 from agent_dev.adapters.state.sqlite.store import identifier
 from agent_dev.adapters.worktrees import WorktreeManager, evidence_digest, foreign_commits, git
@@ -224,7 +225,7 @@ class PublishAdapter:
         return "\n".join(lines) + "\n"
 
     def _foreign(self, binding, task_id):
-        return foreign_commits(binding, task_id, self.store.secrets)
+        return foreign_commits(binding, task_id, self.store.secrets, own=own_commits.shas(self.store.db, task_id))
 
     def publish(self, task_id, repository_name, request_id, *, dry_run=False):
         self.store.assert_change_allowed(task_id)
@@ -369,19 +370,18 @@ class PublishAdapter:
                 rows = self.store.db.rows(
                     "SELECT * FROM publish_records WHERE idempotency_key=?", (key,)
                 )
+
+                def commit_step():
+                    return _publish_or_lock_notice(
+                        target=target, task_id=task_id, commit=True, push=False,
+                        branch=binding["branch"], message=message, dry_run=False,
+                    )  # fmt: skip
+
                 if local:
                     # Local completion: commit the verified changes on the task branch only.
                     if rows:
                         return dict(rows[0], foreign_commits=self._foreign(binding, task_id))
-                    _publish_or_lock_notice(
-                        target=target,
-                        task_id=task_id,
-                        commit=True,
-                        push=False,
-                        branch=binding["branch"],
-                        message=message,
-                        dry_run=False,
-                    )
+                    own_commits.commit(self.store, lease, task_id, repository_name, target.path, commit_step)
                     publish_id, sha = identifier(), git(target.path, "rev-parse", "HEAD")
                     with self.store.db.transaction() as sql:
                         self.store.assert_change_allowed(task_id, sql)
@@ -416,10 +416,13 @@ class PublishAdapter:
                     )
                 )
                 if not existing:
+                    # Commit, record it, then push (D3): the record exists before the branch or the
+                    # pull request body can show DevRoster's own commit as someone else's.
+                    own_commits.commit(self.store, lease, task_id, repository_name, target.path, commit_step)
                     _publish_or_lock_notice(
                         target=target,
                         task_id=task_id,
-                        commit=True,
+                        commit=False,
                         push=True,
                         branch=binding["branch"],
                         message=message,

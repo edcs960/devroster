@@ -201,7 +201,7 @@ def _windows_identity(pid):
     kernel.CloseHandle.argtypes = [wintypes.HANDLE]
     handle = kernel.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
     if not handle:
-        return GONE if ctypes.get_last_error() in (5, 87) else None  # access denied / no such PID
+        return GONE if ctypes.get_last_error() in (5, 87) else None  # pyright: ignore[reportAttributeAccessIssue]  # Windows-only API; access denied / no such PID
     try:
         times = [ctypes.c_ulonglong() for _ in range(4)]
         if not kernel.GetProcessTimes(handle, *[ctypes.byref(t) for t in times]):

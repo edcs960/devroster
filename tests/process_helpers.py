@@ -109,3 +109,11 @@ def _windows_kill_if_same(pid, created):
             kernel.TerminateProcess(handle, 1)
     finally:
         kernel.CloseHandle(handle)
+
+
+def outside_repos(tmp_path):
+    """A folder for files a test's gates and hooks write, not beside its repositories: an isolated
+    command may not write next to a repository outside the home (T-108)."""
+    folder = tmp_path.parent / f"{tmp_path.name}-outside"
+    folder.mkdir(exist_ok=True)
+    return folder

@@ -232,10 +232,12 @@ def test_attempt_budget_survives_resume_without_extra_provider_call(workspace):
 
 
 def test_timeout_budget_and_usage_unknown_remain_explicit(workspace):
-    runtime = approved_budget(workspace, phase_timeout_seconds=4, max_runner_seconds=3)
+    # the runner budget, smaller than the phase timeout, caps every call; 30 seconds leave room for
+    # DevRoster's own work between calls on a slow runner (the budget counts wall time)
+    runtime = approved_budget(workspace, phase_timeout_seconds=40, max_runner_seconds=30)
     runner = CountingRunner()
     assert runtime.execute("T", "first", runner=runner)["state"] == "verifying"
-    assert all(1 <= request.timeout_seconds <= 3 for request in runner.requests)
+    assert all(1 <= request.timeout_seconds <= 30 for request in runner.requests)
     report = TaskQueries(workspace).usage("T")
     assert report["usage"]["measurements"][0]["value"] == 9
     assert report["usage"]["measurements"][2]["value"] is None

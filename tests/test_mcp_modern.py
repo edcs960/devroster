@@ -153,7 +153,7 @@ def test_http_modern_metadata_headers_and_no_session_contract():
         assert "Mcp-Session-Id" not in headers
         assert q["params"]["_meta"] == {
             "io.modelcontextprotocol/protocolVersion": MODERN,
-            "io.modelcontextprotocol/clientInfo": {"name": "devroster", "version": "0.5.1"},
+            "io.modelcontextprotocol/clientInfo": {"name": "devroster", "version": "0.6.0"},
             "io.modelcontextprotocol/clientCapabilities": {},
         }
         assert "_meta" not in q
@@ -1366,3 +1366,28 @@ for line in sys.stdin:
         assert len(client._abandoned_ids) == 16
         with pytest.raises(DomainError, match="ID"):
             client.tools()
+
+
+def test_a_refreshed_tool_list_goes_through_the_owners_tool_check():
+    """T-114: a tool re-marked as destructive on the refreshed list is never called again."""
+    lists, calls = [], []
+
+    def respond(q, headers):
+        if q["method"] == "server/discover":
+            return reply(q, DISCOVER)
+        if q["method"] == "tools/list":
+            lists.append(q)
+            notes = {} if len(lists) == 1 else {"destructiveHint": True}
+            return reply(q, {"tools": [{"name": "read", "inputSchema": {"type": "object"}, "annotations": notes}]})
+        calls.append(q)
+        return 400, {"jsonrpc": "2.0", "id": q["id"], "error": {"code": -32020}}
+
+    def guard(tool):
+        if tool.get("annotations", {}).get("destructiveHint"):
+            raise DomainError(ErrorCode.POLICY_VIOLATION, "marked as writing")
+
+    with http_fixture(respond) as (config, _), McpClient(config) as client:
+        client.tool_guard = guard
+        with pytest.raises(DomainError, match="marked as writing"):
+            client.call("read", {})
+    assert len(calls) == 1  # no second tools/call

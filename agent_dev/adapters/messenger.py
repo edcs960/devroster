@@ -20,6 +20,7 @@ from agent_dev.domain.errors import DomainError, ErrorCode
 from agent_dev.domain.studio import StudioError
 
 CONNECTION = "messenger-slack"
+APPROVAL_WARNINGS = ("price_warning", "trust_warning", "sandbox_warning")  # shown under an approval reply
 TOKEN_KEY = "SLACK_BOT_TOKEN"
 APP_TOKEN_KEY = "SLACK_APP_TOKEN"  # Socket Mode only (connections:write)
 SAFETY_POLL = 300  # With Socket Mode connected, history is still read this often.
@@ -659,8 +660,8 @@ class MessengerListener:
             envelope = self._cli("plan", "approve", command["id"], "--actor", actor, request_id=request_id)
             reply = _outcome(f"계획 *{esc(command['id'])}* 승인", envelope)
             result = (envelope.get("result") or {}) if not _failure(envelope) else {}
-            warnings = [w for w in (result.get("price_warning"), result.get("trust_warning")) if w]
-            return reply + "".join(f"\n⚠️ {esc(w)}" for w in warnings)  # D-03·D-32: reported, not blocking.
+            warnings = [result.get(key) for key in APPROVAL_WARNINGS if result.get(key)]
+            return reply + "".join(f"\n⚠️ {esc(w)}" for w in warnings)  # D-03·D-32·T-103: reported, not blocking.
         from agent_dev.adapters.workflow_services import definitions
 
         nodes = definitions(self.root).execution_state(command["task_id"])["nodes"]

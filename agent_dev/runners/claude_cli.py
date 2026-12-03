@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import subprocess
 from copy import deepcopy
 from pathlib import Path
 
-from agent_dev.core.cli_home import RUNNER_NOTE, claude_settings_file
+from agent_dev.core.cli_home import RUNNER_NOTE, claude_settings_file, isolated_environment
 from agent_dev.core.models import AgentConfig, PipelineStep, Task
 from agent_dev.core.paths import PROJECT_ROOT
 from agent_dev.domain.errors import DomainError, ErrorCode
@@ -13,6 +14,7 @@ from agent_dev.domain.model_routing import select_model
 from agent_dev.domain.session_ids import valid as valid_session
 from agent_dev.runners.common import (
     ClaudeUsageLimitError,
+    CliRunFailed,
     ensure_mcp_servers,
     is_usage_limit_message,
     load_cli_env_files,
@@ -23,7 +25,9 @@ from agent_dev.runners.common import (
 # applies on its own). Always passed, exactly once; not configurable.
 SETTING_SOURCES = ""
 # Isolation options only the runner sets; extra_args may not repeat or override them.
-RUNNER_ONLY_OPTIONS = frozenset({"--setting-sources", "--strict-mcp-config", "--settings", "--append-system-prompt"})
+RUNNER_ONLY_OPTIONS = frozenset(
+    {"--setting-sources", "--strict-mcp-config", "--settings", "--append-system-prompt", "--disable-slash-commands"}
+)
 
 
 class ClaudeResumeUnavailableError(RuntimeError):
@@ -91,7 +95,22 @@ class ClaudeCliRunner:
                 RUNNER_NOTE,
             ]
         )
-        return args
+        # Project skills are already off (no project settings source); this is depth (T-104).
+        return args + self._no_skills()
+
+    def _no_skills(self) -> list[str]:
+        """``--disable-slash-commands`` ("Disable all skills") when this Claude Code knows it."""
+        from agent_dev.runners.common import cli_help
+        from agent_dev.runners.process import pin_executable
+
+        env = isolated_environment(self.process_env)
+        try:
+            # The same absolute file the run starts (D14): never one found in the work folder.
+            pinned = pin_executable([self.command], env)[0]
+            found = cli_help(pinned, ["--help"], env=env, timeout=10)
+        except (DomainError, OSError, subprocess.TimeoutExpired):
+            return []  # the run itself reports a missing CLI
+        return ["--disable-slash-commands"] if found.returncode == 0 and "--disable-slash-commands" in found.stdout else []
 
     def check_extra_args(self) -> None:
         """The isolation options appear once, from isolation_args(); extra_args (changed by
@@ -159,7 +178,7 @@ class ClaudeCliRunner:
                 raise ClaudeUsageLimitError(message)
             if self.resume_session_id and "No conversation found" in message:
                 raise ClaudeResumeUnavailableError(message)
-            raise RuntimeError(message)
+            raise CliRunFailed(message, run.returncode, stdout, stderr)
         if self.collect_usage:
             from agent_dev.runners.usage import claude_detail, claude_result, claude_session
 

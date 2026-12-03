@@ -1,10 +1,10 @@
 """Reproduce the quality job of .github/workflows/refactor-quality.yml on this machine.
 
 GitHub Actions does not run for this repository, so pull requests are checked
-locally. The lint and typing scopes are read from the workflow file itself, so the two
-cannot drift apart. Steps, in workflow order:
+locally. The lint scope is read from the workflow file itself, and the typing and test
+commands are compared with it by tests, so the two cannot drift apart. Steps, in workflow order:
 
-    ruff (CI scope) -> pyright --pythonplatform Linux -> pytest under coverage -> coverage floors
+    ruff (CI scope) -> pyright baseline (Linux, Darwin, Windows) -> pytest under coverage -> coverage floors
     -> wheel build -> scripts/smoke_wheel.py
 
 Usage:
@@ -13,7 +13,8 @@ Usage:
     python scripts/ci_local.py --step lint --step typing
 
 The ubuntu/macos/windows ``portable`` job is not reproduced; record
-it as Not Tested unless it was run on those platforms.
+it as Not Tested unless it was run on those platforms. The ``sandbox-probe``
+job only records results (``scripts/sandbox_probe.py``) and is not reproduced.
 """
 
 import argparse
@@ -64,6 +65,15 @@ def test_commands(python):
     ]
 
 
+def typing_commands(python):
+    """The typing step: pyright over all of agent_dev for each platform against its baseline (T-41).
+
+    Kept equal to the quality job's typing line (tests/test_pyright_baseline.py compares them),
+    apart from the interpreter path.
+    """
+    return [[str(python), "scripts/pyright_baseline.py"]]
+
+
 def environment_python(requested, workdir):
     if not requested:
         return Path(sys.executable)
@@ -110,9 +120,7 @@ def main(argv=None):
         dist = workdir / "dist"
         plan = {
             "lint": [tool(python, "ruff") + ["check", *scope(commands, "ruff")]],
-            "typing": [
-                tool(python, "pyright") + ["--pythonplatform", "Linux", *scope(commands, "pyright")]
-            ],
+            "typing": typing_commands(python),
             "tests": test_commands(python),
             "wheel": [[str(python), "-m", "build", "--wheel", "--outdir", str(dist)]],
         }

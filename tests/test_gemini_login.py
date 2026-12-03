@@ -294,13 +294,13 @@ def test_failed_run_names_the_login_problem(tmp_path, monkeypatch, setup, enviro
 
 
 def test_other_failures_keep_the_generic_message_and_limits_come_first(tmp_path, monkeypatch):
-    from agent_dev.domain.errors import DomainError, ErrorCode
-    from agent_dev.runners.common import GeminiUsageLimitError
+    from agent_dev.runners.common import CliRunFailed, GeminiUsageLimitError
 
+    # Not a login failure: the runner hands the exit to the adapter to classify (T-33).
     runner, _ = _runner(tmp_path, monkeypatch, {"GEMINI_API_KEY": SECRET})
-    with pytest.raises(DomainError) as raised:
+    with pytest.raises(CliRunFailed) as raised:
         _run(runner)
-    assert raised.value.code == ErrorCode.POLICY_VIOLATION
+    assert raised.value.returncode != 0 and SECRET not in str(raised.value)
     folder = _app_home_settings(auth("oauth-personal"))
     (folder / "oauth_creds.json").write_text("{}", encoding="utf-8")
     runner, _ = _runner(tmp_path, monkeypatch, {}, stderr="Quota exceeded for quota metric")

@@ -2,11 +2,6 @@
   "_comment": "T-35: English user-facing error messages still to translate (T-33). Shrinks only: remove an entry when its message is translated; a new English message fails the test.",
   "messages": [
     [
-      "agent_dev/adapters/api_runner.py",
-      "DomainError",
-      "Unsupported API provider."
-    ],
-    [
       "agent_dev/adapters/artifacts.py",
       "DomainError",
       "Artifact attempt lost its lease."
@@ -487,56 +482,6 @@
       "Backup capture stalled without progress."
     ],
     [
-      "agent_dev/adapters/cli_runner.py",
-      "DomainError",
-      "Additional repositories must be approved task worktrees."
-    ],
-    [
-      "agent_dev/adapters/cli_runner.py",
-      "DomainError",
-      "Configured model is unsupported by this CLI account. Select a supported model in the project profile and approve a new task."
-    ],
-    [
-      "agent_dev/adapters/cli_runner.py",
-      "DomainError",
-      "Design folders must be this task's delivery folder."
-    ],
-    [
-      "agent_dev/adapters/cli_runner.py",
-      "DomainError",
-      "Runner execution failed; inspect restricted local evidence."
-    ],
-    [
-      "agent_dev/adapters/cli_runner.py",
-      "DomainError",
-      "Runner quota exhausted."
-    ],
-    [
-      "agent_dev/adapters/cli_runner.py",
-      "DomainError",
-      "Runner requires authentication."
-    ],
-    [
-      "agent_dev/adapters/cli_runner.py",
-      "DomainError",
-      "Runner response exceeds evidence limit."
-    ],
-    [
-      "agent_dev/adapters/cli_runner.py",
-      "DomainError",
-      "Runner timed out."
-    ],
-    [
-      "agent_dev/adapters/cli_runner.py",
-      "DomainError",
-      "Skill folders must come from the verified cache."
-    ],
-    [
-      "agent_dev/adapters/cli_runner.py",
-      "DomainError",
-      "Unknown runner adapter."
-    ],
-    [
       "agent_dev/adapters/command_line.py",
       "DomainError",
       "Choose --recover or --apply."
@@ -605,71 +550,6 @@
       "agent_dev/adapters/design_references.py",
       "DomainError",
       "Unknown project."
-    ],
-    [
-      "agent_dev/adapters/external_tools.py",
-      "DomainError",
-      "Browser evidence must stay in its worktree."
-    ],
-    [
-      "agent_dev/adapters/external_tools.py",
-      "DomainError",
-      "Credential reference unavailable."
-    ],
-    [
-      "agent_dev/adapters/external_tools.py",
-      "DomainError",
-      "Design response exceeds evidence limit."
-    ],
-    [
-      "agent_dev/adapters/external_tools.py",
-      "DomainError",
-      "Design service request failed."
-    ],
-    [
-      "agent_dev/adapters/external_tools.py",
-      "DomainError",
-      "Design service unavailable."
-    ],
-    [
-      "agent_dev/adapters/external_tools.py",
-      "DomainError",
-      "External tool failed; restricted local evidence required."
-    ],
-    [
-      "agent_dev/adapters/external_tools.py",
-      "DomainError",
-      "Invalid Figma file key."
-    ],
-    [
-      "agent_dev/adapters/external_tools.py",
-      "DomainError",
-      "Security rules file unavailable."
-    ],
-    [
-      "agent_dev/adapters/external_tools.py",
-      "DomainError",
-      "Semgrep needs a registered local rules file."
-    ],
-    [
-      "agent_dev/adapters/external_tools.py",
-      "DomainError",
-      "Tool executable unavailable."
-    ],
-    [
-      "agent_dev/adapters/external_tools.py",
-      "DomainError",
-      "Tool execution cancelled or timed out."
-    ],
-    [
-      "agent_dev/adapters/external_tools.py",
-      "DomainError",
-      "Tool response exceeds evidence limit."
-    ],
-    [
-      "agent_dev/adapters/external_tools.py",
-      "DomainError",
-      "Unsupported GitHub query."
     ],
     [
       "agent_dev/adapters/governance.py",
@@ -885,31 +765,6 @@
       "agent_dev/adapters/role_execution.py",
       "DomainError",
       "Worktree contains an escaping symlink."
-    ],
-    [
-      "agent_dev/adapters/runner_registry.py",
-      "DomainError",
-      "All eligible runners are on cooldown."
-    ],
-    [
-      "agent_dev/adapters/runner_registry.py",
-      "DomainError",
-      "Eligible runner requires authentication."
-    ],
-    [
-      "agent_dev/adapters/runner_registry.py",
-      "DomainError",
-      "Required independent registered reviewer unavailable."
-    ],
-    [
-      "agent_dev/adapters/runner_registry.py",
-      "DomainError",
-      "Required independent review did not pass."
-    ],
-    [
-      "agent_dev/adapters/runner_registry.py",
-      "DomainError",
-      "Required runner capabilities unavailable."
     ],
     [
       "agent_dev/adapters/state/sqlite/database.py",
@@ -1135,11 +990,6 @@
       "agent_dev/adapters/state/sqlite/store.py",
       "DomainError",
       "Workflow node changed."
-    ],
-    [
-      "agent_dev/adapters/studio_generation.py",
-      "DomainError",
-      "Runner quota exhausted."
     ],
     [
       "agent_dev/adapters/task_queries.py",

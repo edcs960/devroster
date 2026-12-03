@@ -133,6 +133,23 @@ const base=process.argv[4];
   const tool=(await (await page.request.get(base+'/api/settings/ai')).json()).values.tools[provider];
   assert.equal(tool.routing.mode,'auto');assert.equal(tool.routing.max_effort,'medium');
   assert.deepEqual(['simple','standard','complex'].map(t=>tool.routing.profiles[t].model),['model-s','model-m','model-l']);
+  // T-72 / D-31: a first budget turns pausing on, clearing it turns it off, a touched box stays;
+  // the daily cap is saved only when set, and a KRW cap needs the exchange rate.
+  await page.goto(base+'/setup#development');await page.waitForFunction(()=>document.getElementById('cost-budget'));
+  assert.equal(await page.isChecked('#cost-pause'),false);
+  await page.fill('#cost-budget','5');assert.equal(await page.isChecked('#cost-pause'),true);
+  await page.fill('#cost-budget','');assert.equal(await page.isChecked('#cost-pause'),false);
+  await page.fill('#cost-budget','5');await page.uncheck('#cost-pause');await page.fill('#cost-budget','6');
+  assert.equal(await page.isChecked('#cost-pause'),false,'a box the user touched is theirs');
+  await page.fill('#cost-daily-cap','3');
+  const costSave=page.waitForResponse(r=>r.url().endsWith('/api/setup/save'));
+  await page.locator('#development-actions [data-step-save]').click();assert.equal((await costSave).status(),200);
+  const policy=(await saved()).usage_policy;
+  assert.equal(policy.daily_cap,3);assert.equal(policy.estimated_budget,6);assert.equal(policy.pause_at_budget,false);
+  await page.selectOption('#cost-currency','KRW');let capPosts=0;
+  page.on('request',r=>{if(r.method()==='POST'&&r.url().endsWith('/api/setup/save'))capPosts++;});
+  await page.locator('#development-actions [data-step-save]').click();await page.waitForTimeout(200);
+  assert.equal(capPosts,0);assert.match(await page.locator('#notice').textContent(),/환율/);
   assert.deepEqual(errors,[]);
  }finally{await browser.close();}
 })().catch(error=>{console.error(error);process.exit(1);});

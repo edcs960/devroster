@@ -5,19 +5,29 @@ import base64
 import http.client
 import json
 import os
+import random
+import threading
+import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable
+from types import SimpleNamespace
 from typing import Any
 from urllib.parse import quote
 
+from agent_dev.adapters import live_log, skill_references
+from agent_dev.adapters.ai_calls import call_record, check_gate, deliver
 from agent_dev.adapters.ai_providers import API_PROVIDERS, endpoint, normalize
+from agent_dev.domain import api_retry, runner_failure
 from agent_dev.domain.contracts import PhaseResult
 from agent_dev.domain.errors import DomainError, ErrorCode
 from agent_dev.domain.model_routing import select_model
-from agent_dev.domain.prompt_cache import stable_length
+from agent_dev.domain.prompt_cache import cacheable, stable_length
 
 LIMIT = 2_000_000
+ERROR_BODY = 65_536  # read of a refused response's body: only for the provider's retry hints
+# A refused send: the request did not fully reach the server, so sending it again cannot bill twice.
+UNSENT = (ConnectionRefusedError, ConnectionResetError, ConnectionAbortedError, BrokenPipeError, TimeoutError)
 
 
 def _detail(usage, key):
@@ -26,26 +36,101 @@ def _detail(usage, key):
     return detail.get("cached_tokens") if isinstance(detail, dict) else None
 
 
+def _error_body(exc, clock, deadline):
+    """A 429 body, bounded in size and by the call's deadline (a server trickling it cannot hold
+    the call), for retry hints only (never shown or logged)."""
+    try:
+        read = getattr(exc, "read1", None) or exc.read
+        parts, size = [], 0
+        while size < ERROR_BODY:
+            if clock() > deadline:
+                return None
+            part = read(ERROR_BODY - size)
+            if not part:
+                break
+            parts.append(part)
+            size += len(part)
+        return json.loads(b"".join(parts) or b"null")
+    except (OSError, ValueError, RecursionError, http.client.HTTPException):
+        return None
+
+
+_STOPS = {"status": "다시 보낼 수 있는 오류가 아님", "provider": "제공자가 다시 보내지 말라고 함",
+          "quota": "크레딧이 남아 있지 않음", "hint": "제공자 대기 시간이 상한(60초)보다 김",
+          "time": "남은 시간 부족"}  # fmt: skip
+
+
+def _note(log, text):
+    if log is not None:
+        log.note(text)
+
+
+class _Heartbeat:
+    """While one send waits for its answer, a line every ``seconds`` in the live log."""
+
+    def __init__(self, log, seconds, clock, started, deadline):
+        self.log, self.seconds, self.clock, self.started, self.deadline = log, seconds, clock, started, deadline
+        self.stop = threading.Event()
+        self.thread = None
+
+    def __enter__(self):
+        if self.log is not None:
+            self.thread = threading.Thread(target=self._beat, name="devroster-api-heartbeat", daemon=True)
+            self.thread.start()
+        return self
+
+    def _beat(self):
+        while not self.stop.wait(self.seconds):
+            now = self.clock()
+            _note(self.log, f"AI API 응답 기다리는 중 ({now - self.started:.0f}초 경과, 남은 시간 {max(0.0, self.deadline - now):.0f}초)")
+
+    def __exit__(self, *exc):
+        self.stop.set()
+        if self.thread is not None:
+            self.thread.join(timeout=1)
+        return False
+
+
+def _given_up(status, tries):
+    if status == 429:
+        return f"AI API 사용 한도에 걸렸습니다(HTTP 429, {tries}회 시도). 사용 한도를 확인하거나 잠시 뒤 다시 시도해주세요."
+    if status == api_retry.CONNECTION:
+        return f"AI API 연결에 실패했습니다({tries}회 시도). 네트워크와 주소를 확인해주세요."
+    return f"AI API가 일시 오류를 계속 돌려주었습니다(HTTP {status}, {tries}회 시도). 잠시 뒤 다시 시도해주세요."
+
+
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
 
 
 class ApiRunnerAdapter:
+    # The API retries inside one call (T-38): the runner registry does not call it again.
+    retries_itself = True
+    call_gate: Callable[[object], object] | None = None  # set by the run: the budget pause check
+    heartbeat_seconds = 15  # a waiting line in the live log this often (T-38b)
+    clock = staticmethod(time.monotonic)
+    pause = staticmethod(time.sleep)
+    jitter = staticmethod(random.random)
+
     def __init__(self, provider, config):
         if provider not in API_PROVIDERS:
-            raise DomainError(ErrorCode.CAPABILITY_UNAVAILABLE, "Unsupported API provider.")
+            raise DomainError(ErrorCode.CAPABILITY_UNAVAILABLE, "지원하지 않는 AI API 제공자입니다. 프로젝트 설정에서 제공자를 다시 고른 뒤 새로 승인하세요.")
         self.provider = provider
         self.environment = dict(config.get("process_env", os.environ))
         # The run's boundary list (T-27 2/2): masks the prompt right before it is sent; the task
         # definition is only used here to choose the model and stays as approved.
         self._masks = config.get("mask_secrets", ())
+        self.skill_gate = config.get("skill_gate")  # the skill lock, before every call (T-113)
         # Where approved design images are read from (T-28 4/4); set only when the run delivers
         # approved designs. Kept out of the provider settings, which accept known keys only.
         self._design_cache = config.get("design_cache_root") or None
+        # The run's checked mask list for the live log (D-20); never sent anywhere.
+        self.log_secrets = tuple(config.get("log_secrets", ())) or None
         public = {
-            k: v for k, v in config.items() if k not in {"process_env", "mask_secrets", "design_cache_root"}
-        }
+            k: v for k, v in config.items()
+            if k not in {"process_env", "mask_secrets", "design_cache_root", "log_secrets", "skill_gate"}
+        }  # fmt: skip
         self.config = normalize(provider, dict(public, enabled=True))
 
     @property
@@ -55,9 +140,15 @@ class ApiRunnerAdapter:
         masks: Any = self._masks() if callable(self._masks) else self._masks
         return tuple(str(mask) for mask in masks or ())
 
-    def generate(self, prompt, task, phase, timeout=900, *, purpose="phase", attempt_id="", images=None):
+    def generate(self, prompt, task, phase, timeout=900, *, purpose="phase", attempt_id="", images=None, tries=1,
+                 log=None):
         """``images``: ``{"note": text, "items": [(media type, bytes)]}`` when approved designs
-        go with this call (T-28 4/4); None keeps the request exactly as before."""
+        go with this call (T-28 4/4); None keeps the request exactly as before. ``tries``: sends
+        allowed for a request the server refused as temporary (T-38); 1 for callers that cannot
+        stop a wait when the user cancels (Studio, drafts, drift checks), so they never pay for a
+        request sent after a cancel."""
+        if getattr(self, "skill_gate", None):
+            self.skill_gate()  # the skill lock, before every call (T-113)
         selection = dict(select_model(self.config, task, phase), provider=self.provider)
         model, effort = selection["model"], selection["effort"]
         key_name = self.config["credential_ref"]
@@ -158,33 +249,72 @@ class ApiRunnerAdapter:
         if len(raw) > LIMIT and images is not None and images["items"]:
             # Too large with the images: leave them out from the end, saying so in the note.
             return self.generate(
-                prompt, task, phase, timeout, purpose=purpose, attempt_id=attempt_id, images=images["fewer"]()
+                prompt, task, phase, timeout, purpose=purpose, attempt_id=attempt_id, images=images["fewer"](),
+                tries=tries, log=log,
             )
         if len(raw) > LIMIT:
             raise DomainError(ErrorCode.INVALID_INPUT, "AI 요청 크기를 줄여주세요.")
         request = urllib.request.Request(url, data=raw, headers=headers, method="POST")
-        import time as clock
+        deadline = self.clock() + max(1, min(timeout, 900))  # the whole call, retries included
+        for number in range(1, max(1, min(tries, api_retry.MAX_TRIES)) + 1):
+            if number > 1:  # a paused budget stops a fresh send, like a call made again (D-16)
+                check_gate(self.call_gate, SimpleNamespace(purpose=purpose))
+                if getattr(self, "skill_gate", None):
+                    self.skill_gate()  # every send, reviews and repairs included (T-113)
+            # Per-call state, never on the adapter: one adapter may serve calls at the same time
+            # (a cross-check beside the main call).
+            started = self.clock()
+            state = {"payload": None, "failed": True, "retry": None, "sent": True}
+            _note(log, f"AI API 요청 보냄 ({self.provider}, 모델 {selection.get('model', '')}, {number}/{tries}회)")
+            try:
+                with _Heartbeat(log, self.heartbeat_seconds, self.clock, started, deadline):
+                    result = self._send(request, selection, max(1.0, deadline - started), state, deadline)
+                _note(log, "AI API 응답 받음")
+                return result
+            except DomainError as exc:
+                retry = state["retry"]
+                if retry is None:
+                    _note(log, "AI API 요청 실패: 다시 보내지 않음")
+                    raise
+                delay, why = api_retry.plan(
+                    retry["status"], number, retry["hint"], self.clock(), deadline, unit=self.jitter(),
+                    should_retry=retry["should_retry"], quota=retry["quota"],
+                )  # fmt: skip
+                if delay is None or number >= tries:
+                    _note(log, "다시 보내지 않음: " + (_STOPS.get(why) or f"{number}회 모두 실패"))
+                    if number == 1:
+                        raise
+                    raise DomainError(exc.code, _given_up(retry["status"], number)) from None
+            finally:
+                if state["sent"]:  # one record per request that reached the server (D-16)
+                    self._record(state["payload"], selection, state["failed"], self.clock() - started,
+                                 phase, purpose, attempt_id)  # fmt: skip
+            told = "제공자가 알려준 대기 시간" if retry["hint"] else "대기"
+            status = "연결 실패" if retry["status"] == api_retry.CONNECTION else f"HTTP {retry['status']}"
+            _note(log, f"AI API 일시 오류({status}) — {told} {delay:.1f}초 뒤 다시 시도 ({number + 1}/{tries})")
+            self.pause(delay)
+        raise AssertionError("unreachable: the last try returns or raises")  # pragma: no cover
 
-        # Per-call state, never on the adapter: one adapter may serve calls at the same time
-        # (a cross-check beside the main call).
-        started, state = clock.monotonic(), {"payload": None, "failed": True}
-        try:
-            return self._send(request, selection, timeout, state)
-        finally:
-            # The request went out (every failure below this point happens after sending).
-            self._record(state["payload"], selection, state["failed"], clock.monotonic() - started, phase, purpose, attempt_id)
-
-    def _send(self, request, selection, timeout, state):
+    def _send(self, request, selection, timeout, state, deadline=None):
         try:
             # No ambient proxy or redirects may receive project credentials.
             opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
             with opener.open(request, timeout=max(1, min(timeout, 900))) as response:
-                result = response.read(LIMIT + 1)
+                result = self._read(response, deadline)
             if len(result) > LIMIT:
                 raise DomainError(ErrorCode.INVALID_INPUT, "AI 응답 크기가 제한을 초과했습니다.")
             payload = json.loads(result)
             state["payload"] = payload
         except urllib.error.HTTPError as exc:
+            # Only a 429 body carries hints (Gemini RetryInfo, OpenAI insufficient_quota); any
+            # other refused answer is closed unread, as before.
+            hint_body = _error_body(exc, self.clock, deadline if deadline is not None else self.clock() + timeout) if exc.code == 429 else None
+            if api_retry.retryable_status(exc.code):
+                state["retry"] = {
+                    "status": exc.code, "should_retry": api_retry.header(exc.headers, "x-should-retry"),
+                    "hint": api_retry.hint_seconds(exc.code, exc.headers, hint_body, time.time()),
+                    "quota": api_retry.quota_spent(exc.code, hint_body),
+                }  # fmt: skip
             code = {
                 401: ErrorCode.AUTH_REQUIRED,
                 403: ErrorCode.AUTH_REQUIRED,
@@ -192,16 +322,27 @@ class ApiRunnerAdapter:
             }.get(exc.code)
             code = code or (
                 ErrorCode.EXTERNAL_TRANSIENT
-                if exc.code >= 500
+                if exc.code >= 500 or api_retry.retryable_status(exc.code)
                 else ErrorCode.CAPABILITY_UNAVAILABLE
             )
+            quota = bool((state["retry"] or {}).get("quota"))
             exc.close()
+            raise DomainError(code, runner_failure.api_message(exc.code, quota_spent=quota)) from None
+        except urllib.error.URLError as exc:
+            # urllib wraps only errors of connecting and sending: the server never got the whole
+            # request, so it is not a call (D-16) and may be sent again when it was refused.
+            state["sent"] = False
+            if isinstance(exc.reason, UNSENT):
+                state["retry"] = {"status": api_retry.CONNECTION, "should_retry": None, "hint": None, "quota": False}
             raise DomainError(
-                code, "AI API 요청에 실패했습니다. 인증·모델·지원 옵션·사용 한도를 확인해주세요."
+                ErrorCode.EXTERNAL_TRANSIENT,
+                "AI API 서버에 연결하지 못했습니다. 네트워크와 API 주소를 확인한 뒤 이어서 실행하세요.",
             ) from None
-        except (TimeoutError, OSError, urllib.error.URLError, http.client.HTTPException):
+        except (TimeoutError, OSError, http.client.HTTPException):
+            # After sending (no answer, a dropped connection): it may be billed, never sent again.
             raise DomainError(
-                ErrorCode.EXTERNAL_TRANSIENT, "AI API 연결에 실패하거나 제한시간을 초과했습니다."
+                ErrorCode.EXTERNAL_TRANSIENT,
+                "AI API 응답을 받지 못했습니다(연결이 끊기거나 제한시간을 넘김). 네트워크를 확인한 뒤 이어서 실행하세요.",
             ) from None
         except (ValueError, UnicodeError):
             raise DomainError(
@@ -214,9 +355,22 @@ class ApiRunnerAdapter:
     # Set by the owner (workflow runtime, Studio): receives one record per request sent.
     usage_sink: Callable[[dict], object] | None = None
 
-    def _record(self, payload, selection, failed, seconds, phase, purpose, attempt_id):
-        from agent_dev.adapters.ai_calls import call_record, deliver
+    def _read(self, response, deadline):
+        """The body, one system call at a time, checking the call's deadline between them (a
+        server trickling bytes cannot stretch one read past it)."""
+        read = getattr(response, "read1", None) or response.read
+        parts, size = [], 0
+        while size <= LIMIT:
+            if deadline is not None and self.clock() > deadline:
+                raise TimeoutError
+            part = read(65_536)
+            if not part:
+                break
+            parts.append(part)
+            size += len(part)
+        return b"".join(parts)
 
+    def _record(self, payload, selection, failed, seconds, phase, purpose, attempt_id):
         try:
             usage = self.reported_usage(payload)
             detail = self.detail(payload, selection) if isinstance(payload, dict) else {}
@@ -400,7 +554,11 @@ class ApiRunnerAdapter:
         from agent_dev.domain.content import OutboundCollision, outbound_text
 
         try:
-            prompt = outbound_text(request.context, self.mask_secrets)
+            # Split first so Anthropic can cache the repeated part (T-32); masking stays the last
+            # step before sending, on the final text, so the cached part is masked too.
+            # Project skills' reference files go inline: this runner cannot open files (T-75).
+            context = skill_references.inline_for_api(request.context, skill_references.cache())
+            prompt = outbound_text(cacheable(context), self.mask_secrets)
         except OutboundCollision:
             raise DomainError(
                 ErrorCode.POLICY_VIOLATION, "비밀값을 가리면 보낼 내용의 항목 이름이 겹쳐 AI에 보내지 않았습니다."
@@ -408,8 +566,18 @@ class ApiRunnerAdapter:
         return self.generate(
             prompt, request.task.definition, request.phase_id, request.timeout_seconds,
             purpose=getattr(request, "purpose", "phase"), attempt_id=getattr(request, "attempt_id", ""),
-            images=self.design_images(request.context),
+            images=self.design_images(request.context), tries=api_retry.MAX_TRIES, log=self._live_log(request),
         )
+
+    def _live_log(self, request):
+        """The attempt's live log when the request belongs to a task's work folders (T-38b); a
+        cross-check or a Studio call has none. One per call: an adapter may serve two at once."""
+        try:
+            bindings = json.loads(request.context).get("repositories")
+        except (TypeError, ValueError, AttributeError):
+            return None
+        attempt = getattr(request, "attempt_id", "")
+        return live_log.for_attempt(self.provider, bindings, attempt, self.log_secrets) if bindings and attempt else None
 
     def design_images(self, context):
         """Approved design images for this call (T-28 4/4), or None when it carries no approved

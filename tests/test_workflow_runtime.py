@@ -468,6 +468,7 @@ def test_phase_context_starts_with_project_stable_keys(runtime):
         "rule",
         "context_policy",
         "output_language_rule",
+        "issue_type_rule",
         "commit_message_rule",
         "approved_design",
         "knowledge_verified_data",

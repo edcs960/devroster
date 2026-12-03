@@ -267,6 +267,28 @@ def test_rephrased_root_cause_does_not_reset_the_retry_budget(runtime):
     assert runner.reports == 2
 
 
+class Renaming(SessionRunner):
+    """QA keeps reporting the same problem under a new issue type each time (T-34)."""
+
+    def __init__(self):
+        super().__init__()
+        self.reports = 0
+
+    def execute(self, request):
+        if "qa" in request.node_ids:
+            self.reports += 1
+            self.issue["qa"] = dict(ISSUE, issue_type=["code", "code-quality", "bug", "style"][self.reports - 1])
+        return super().execute(request)
+
+
+def test_a_new_issue_type_word_does_not_reset_the_retry_budget(runtime):
+    prepare(runtime, graph())
+    runner = Renaming()
+    result = runtime.execute("DAG", "run", runner=runner)
+    assert result["state"] == "blocked" and "retry budget" in result["reason"]
+    assert runner.calls.count(("developer",)) == 2 and runner.reports == 2
+
+
 class Merging(SessionRunner):
     """Answers the analysis session with one merged JSON instead of node sections, as Codex
     did in a real run; the format repair in the same conversation may fix it."""

@@ -13,7 +13,7 @@
 
 - `AGENTS.md`
 - `agent/ux-ui.md`
-- 필요 시 `AGENTS.md` 6절 디자인 참고 자료 규칙
+- 필요 시 `design-reference` 기본 역할 스킬(디자인 참고 자료 규칙)
 
 ## 입력
 

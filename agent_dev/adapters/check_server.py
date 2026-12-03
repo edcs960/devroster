@@ -48,35 +48,60 @@ def tool_definition(checks):
 
 
 def run_check(check):
+    # The code role wrote what this runs: only system, toolchain and the project's approved
+    # variables reach it, never the rest of the user's shell (cloud keys, tokens).
+    from agent_dev.adapters import gate_sandbox
     from agent_dev.adapters.bounded_process import run_bounded
     from agent_dev.adapters.process_launcher import environment
     from agent_dev.domain.content import redact
 
-    # The code role wrote what this runs: only system, toolchain and the project's approved
-    # variables reach it, never the rest of the user's shell (cloud keys, tokens).
     env = environment("check", allowed=check.get("environment_keys", []))
+    spec = gate_sandbox.Spec.from_json(check.get("sandbox"))  # none: approved before T-60 (off)
+    isolation = None
     try:
+        wrapped = gate_sandbox.wrap(check["command"], spec, env=env, cwd=check["cwd"])
+        isolation = wrapped.isolation
         process = run_bounded(
-            check["command"], cwd=check["cwd"], env=env, timeout=max(1, int(check.get("timeout", 900))),
-            limit=2_000_000, tail=OUTPUT_TAIL,
+            wrapped.argv, cwd=check["cwd"], env=env, timeout=max(1, int(check.get("timeout", 900))),
+            limit=2_000_000, tail=OUTPUT_TAIL, cpu_seconds=spec.cpu_seconds,
             # The check ends with this server, however it dies; the runner waits for the entry in
             # record_dir to disappear before it inspects the role's changes (T-39, D10·D22).
             watch_parent=True, record_dir=check.get("record_dir"),
         )
         code = 125 if process.overflow else process.returncode
-        output = process.output.decode("utf-8", errors="replace")
+        output = gate_sandbox.with_evidence(process.output.decode("utf-8", errors="replace"), isolation, code != 0)
     except subprocess.TimeoutExpired:
         code, output = 124, "제한 시간을 넘겨 중단했습니다."
     except OSError:
         code, output = 127, "검증 명령을 실행할 수 없습니다."
     except DomainError as exc:
-        if exc.code != ErrorCode.CAPABILITY_UNAVAILABLE:
-            raise
+        if isinstance(exc, gate_sandbox.SandboxUnavailable) or exc.code != ErrorCode.CAPABILITY_UNAVAILABLE:
+            raise  # handle() answers it without counting the call (T-60)
         code, output = 126, "검증 명령의 프로세스 정리를 확인할 수 없어 실행하지 않았습니다."
     # The AI reads this output: mask the approved values the check itself received too
     # (the run that started this server already refused if any registered value was unreadable).
     received = tuple(value for key, value in env.items() if key in check.get("environment_keys", []) and value)
     return f"gate: {check['name']}\nexit code: {code}\n\n{redact(output, received)}"
+
+
+def _isolation_refused(check) -> str:
+    """Why this check may not run under its isolation ("" when it may), in the words shown."""
+    from agent_dev.adapters import gate_sandbox
+
+    spec = gate_sandbox.Spec.from_json(check.get("sandbox"))
+    try:
+        gate_sandbox.require_available(spec)
+    except gate_sandbox.SandboxUnavailable as exc:
+        # A changed worktree or cache says why (and what to do); no isolation tool: the step note.
+        return str(exc) if spec.refused else _CHECK_REFUSED(check)
+    return ""
+
+
+def _CHECK_REFUSED(check=None) -> str:
+    from agent_dev.adapters.gate_sandbox import CHECK_REFUSED, REFUSED, Spec
+
+    refused = Spec.from_json((check or {}).get("sandbox")).refused  # a worktree that changed (T-108)
+    return REFUSED.format(reason=refused) if refused else CHECK_REFUSED
 
 
 def handle(message, checks, state):
@@ -98,9 +123,18 @@ def handle(message, checks, state):
             text, error = "승인된 검증 명령 이름을 지정해주세요: " + ", ".join(sorted(checks)), True
         elif state["calls"] >= state["max_calls"]:
             text, error = "이 단계에서 검증 도구를 쓸 수 있는 횟수를 모두 썼습니다.", True
+        elif refused := _isolation_refused(checks[gate]):
+            text, error = refused, True  # not counted: nothing ran (T-60)
         else:
-            state["calls"] += 1
-            text, error = run_check(checks[gate]), False
+            try:
+                text, error = run_check(checks[gate]), False
+                state["calls"] += 1
+            except DomainError as exc:  # isolation vanished between the check above and the run
+                from agent_dev.adapters.gate_sandbox import SandboxUnavailable
+
+                if not isinstance(exc, SandboxUnavailable):
+                    raise
+                text, error = str(exc) or _CHECK_REFUSED(checks[gate]), True  # why (cache, worktree…)
         result = {"content": [{"type": "text", "text": text}], "isError": error}
     else:
         return {"jsonrpc": "2.0", "id": ident, "error": {"code": -32601, "message": "Method not found"}}

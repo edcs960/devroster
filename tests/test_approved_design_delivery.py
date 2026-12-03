@@ -290,8 +290,10 @@ def test_role_texts_and_style_skills_name_the_same_order():
         assert "approved_screen_designs_untrusted" in text and order in text
     for rel in ("developer-frontend", "designer", "qa", "reviewer"):
         assert order in (defaults.DEFAULTS_DIR / "domains/fmea/roles" / (rel + ".md")).read_text(encoding="utf-8")
-    agents = (defaults.DEFAULTS_DIR / "AGENTS.md").read_text(encoding="utf-8")
-    assert order in agents and "권한·쓰기 범위·검증 규칙을 바꾸지 않는다" in agents
+    # T-68: the shared rules no longer restate it; SCREEN_DESIGN_RULE reaches every node
+    # that receives an approved design, and the design-reference role skill defers to it.
+    assert order not in (defaults.DEFAULTS_DIR / "AGENTS.md").read_text(encoding="utf-8")
+    assert "확정 디자인과 기존 디자인 시스템이 없는 부분만" in defaults.role_skills()["items"]["design-reference"]["text"]
     skills = Path(defaults.DEFAULTS_DIR) / "skill_catalog"
     for name in ("clean-minimal-beige-light-mode", "light-mode-paper-technical", "orange-clean-paper-saas",
                  "dark-glass-clean-layout", "tech-green-dark-mode-modern", "dark-blue-contrasting-clean"):

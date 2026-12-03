@@ -438,33 +438,49 @@ def forget(database) -> None:
 
 def command_approval(config_root, name: str) -> str:
     """The launch digest the user confirmed for one stdio connection here, or ''."""
+    return command_approval_item(config_root, name).get("digest", "")
+
+
+def command_approval_item(config_root, name: str) -> dict:
+    """The stored confirmation of one stdio connection ({digest, base, ...}), or {}."""
     try:
         database = locations_for(config_root).state_db
     except (DomainError, OSError, ValueError):
-        return ""
+        return {}
     row = _read().get("commands", {}).get(_key(database))
     if not _matches(row, database):
-        return ""
+        return {}
     item = row.get("items", {}).get(name)
-    return item.get("digest", "") if isinstance(item, dict) else ""
+    return item if isinstance(item, dict) else {}
 
 
-def record_command_approval(database, name: str, digest_value: str, actor: str) -> None:
+def record_command_approval(database, name: str, digest_value: str, actor: str, base: str = "", expected: str | None = None) -> bool:
     """Store that the user confirmed this launch digest for one stdio connection of ``database``.
 
     The DB must exist already (trust_approvals.approve_command creates it first, which records it
     as created; recording the approval before that would be wiped by the creation record).
+    ``base`` is the digest without file contents (to tell "only the contents changed"). With
+    ``expected`` (moving a T-114 earlier confirmation forward, U2) the item is replaced only when
+    it still holds that digest or already holds this one; returns whether it now holds this one.
     """
     key = _key(database)
+    done = []
 
     def change(value):
         row = value["commands"].get(key)
         if not _matches(row, database):
+            if expected is not None:
+                return
             row = _entry("commands", database, items={})  # another file: earlier answers do not carry over
-        row.setdefault("items", {})[name] = {"digest": digest_value, "actor": str(actor)[:80], "at": time.time()}
+        current = (row.get("items", {}).get(name) or {}).get("digest")
+        if expected is not None and current not in (expected, digest_value):
+            return
+        row.setdefault("items", {})[name] = {"digest": digest_value, "base": base, "actor": str(actor)[:80], "at": time.time()}
         value["commands"][key] = row
+        done.append(True)
 
     _update(change)
+    return bool(done)
 
 
 def hook_approval(config_root) -> str:

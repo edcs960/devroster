@@ -174,6 +174,15 @@ def start(context: PreviewContext, payload, agent_port, owner):
         safety = ExecutionSafety(context.store)
         lease = safety.acquire(f"preview:{context.task_id}:{service['id']}", session_id, LEASE_TTL)
         try:
+            from agent_dev.adapters import gate_sandbox
+
+            env = _environment(context, service)
+            # The service's files are isolated like a gate's (network on: the browser connects);
+            # the supervisor itself stays outside (it reads the lease from the state DB). T-60.
+            resolved = context.store.snapshot(context.task_id)["resolved"]
+            spec = gate_sandbox.spec_maker(context.store, context.config_root, resolved,
+                                           resolved.get("repositories", {}), kind="preview")(True, 0)  # fmt: skip
+            argv = gate_sandbox.wrap(service["argv"], spec, env=env, cwd=cwd).argv
             guard = subprocess.Popen(
                 [
                     sys.executable,
@@ -189,10 +198,10 @@ def start(context: PreviewContext, payload, agent_port, owner):
                     "--token",
                     str(lease["token"]),
                     "--",
-                    *service["argv"],
+                    *argv,
                 ],
                 cwd=cwd,
-                env=_environment(context, service),
+                env=env,
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,

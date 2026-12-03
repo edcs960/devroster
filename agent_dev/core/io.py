@@ -157,6 +157,37 @@ def read_json(path: Path) -> Any:
         raise
 
 
+REPLACE_PATIENCE = 1.0  # seconds a Windows replace keeps retrying a file someone else has open
+_SHARING = (5, 32)  # ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION
+
+
+def replace_file(source, target) -> None:
+    """``os.replace`` that waits out a reader on Windows.
+
+    Windows cannot replace a file another handle has open without delete sharing (Python's
+    ``open`` never grants it), so an atomic save fails while a background check, an antivirus scan
+    or an indexer is reading the target. Only those two errors are retried, for up to a second; the
+    last original error is raised after that. POSIX renames over open files, so it never waits."""
+    import time
+
+    deadline = None
+    pause = 0.01
+    while True:
+        try:
+            os.replace(source, target)
+            return
+        except OSError as exc:
+            if os.name != "nt" or getattr(exc, "winerror", None) not in _SHARING:
+                raise
+            now = time.monotonic()
+            if deadline is None:
+                deadline = now + REPLACE_PATIENCE
+            if now >= deadline:
+                raise
+            time.sleep(min(pause, deadline - now))
+            pause = min(pause * 2, 0.2)
+
+
 def write_json(path: Path, data: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.exists():
@@ -169,7 +200,7 @@ def write_json(path: Path, data: Any) -> None:
     with tmp_path.open("w", encoding="utf-8") as file:
         json.dump(data, file, ensure_ascii=False, indent=2)
         file.write("\n")
-    os.replace(tmp_path, path)
+    replace_file(tmp_path, path)
 
 
 def read_text(path: Path, limit_chars: int | None = None) -> str:
@@ -183,7 +214,7 @@ def write_text(path: Path, content: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = path.with_suffix(path.suffix + ".tmp")
     tmp_path.write_text(content, encoding="utf-8")
-    os.replace(tmp_path, path)
+    replace_file(tmp_path, path)
 
 
 def private_directory(path) -> None:
@@ -209,6 +240,6 @@ def atomic_json(path: Path, value: Any) -> None:
             output.flush()
             os.fsync(output.fileno())
         Path(name).chmod(0o600)
-        os.replace(name, path)
+        replace_file(name, path)
     finally:
         Path(name).unlink(missing_ok=True)

@@ -146,7 +146,9 @@ def test_failing_before_verify_fails_verification(workspace):  # noqa: F811
 
 
 def test_record_only_hooks_follow_task_events(workspace, tmp_path):  # noqa: F811
-    marker = tmp_path / "phases.txt"
+    from process_helpers import outside_repos
+
+    marker = outside_repos(tmp_path) / "phases.txt"
     write_hooks(workspace, {"phase_end": [{"run": py(
         f"import os; open({str(marker)!r}, 'a', encoding='utf-8').write(os.environ['DEVROSTER_PHASE'] + '\\n')"
     )}]})

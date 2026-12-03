@@ -1,6 +1,7 @@
 """Canonical workflow repository. State, events and notification intents commit together."""
 
 import json
+import logging
 import time
 import uuid
 from dataclasses import replace
@@ -59,6 +60,8 @@ class WorkflowRepository:
         self.db, self.clock, self.secrets = db, clock, secrets
         # Project hook observer (ai_hooks.HookObserver); None when the project has no hooks.
         self.hook_observer: Any = None
+        self.spend_limit: Any = None  # today's spend against the workspace's daily cap (T-72)
+        self.skill_lock: Any = None  # the approved skills still in place (T-113)
 
     def _json(self, content) -> str:
         return canonical(redact(content, self.secrets))
@@ -632,18 +635,33 @@ class WorkflowRepository:
         from agent_dev.domain.usage_policy import budget_pause_due, estimate
 
         policy = price_catalog.resolve(policy)
-        if policy is None or not policy.get("pause_at_budget"):
-            return False, None
-        calls = usage_calls(self.db, task_id) + pending_calls(task_id, pending)
-        summary = estimate(policy, calls, self._cost_basis(task_id))
-        approved = self.db.rows(
-            "SELECT payload_json FROM events WHERE aggregate_id=? AND kind='BudgetPauseApproved' ORDER BY version DESC LIMIT 1",
-            (task_id,),
-        )
-        payload = json.loads(approved[0]["payload_json"]) if approved else {}
-        # The amount a resume accepted, in the same budget measure (basis 1 events: known_cost).
-        approved_cost = payload.get("budget_cost", payload.get("known_cost")) if approved else None
-        return budget_pause_due(policy, summary, approved_cost), summary
+        if policy is not None and policy.get("pause_at_budget"):
+            calls = usage_calls(self.db, task_id) + pending_calls(task_id, pending)
+            summary = estimate(policy, calls, self._cost_basis(task_id))
+            approved = self.db.rows(
+                "SELECT payload_json FROM events WHERE aggregate_id=? AND kind='BudgetPauseApproved' ORDER BY version DESC LIMIT 1",
+                (task_id,),
+            )
+            payload = json.loads(approved[0]["payload_json"]) if approved else {}
+            # The amount a resume accepted, in the same budget measure (basis 1 events: known_cost).
+            approved_cost = payload.get("budget_cost", payload.get("known_cost")) if approved else None
+            if budget_pause_due(policy, summary, approved_cost):
+                return True, summary
+        return self._daily_cap(task_id, pending)
+
+    def _daily_cap(self, task_id, pending):
+        """("DAILY_CAP", today) when the workspace's daily cap is reached or cannot be read (T-72);
+        the task's own budget is checked first. A resume never approves past it (U3)."""
+        if self.spend_limit is None:
+            return self.skill_lock.check(task_id) if self.skill_lock else (False, None)
+        try:
+            day = self.spend_limit.today(task_id, pending)
+        except Exception:
+            logging.getLogger(__name__).exception("The daily cap could not be checked")
+            return "DAILY_CAP", None
+        if day is not None and day["reached"]:
+            return "DAILY_CAP", day
+        return self.skill_lock.check(task_id) if self.skill_lock else (False, None)  # T-113
 
     def _cost_basis(self, task_id):
         from agent_dev.domain.usage_policy import cost_basis
@@ -655,18 +673,14 @@ class WorkflowRepository:
         return cost_basis(resolved)
 
     def approve_budget_pause(self, task_id, summary):
-        """A resume after a budget pause: the cost so far is accepted, one more budget may run."""
-        self.event(
-            task_id,
-            "BudgetPauseApproved",
-            {
-                "known_cost": summary["known_cost"],
-                "budget_cost": summary.get("budget_cost", summary["known_cost"]),
-                "cost_basis": summary.get("cost_basis", 1),
-                "budget": summary["budget"],
-                "currency": summary["currency"],
-            },
-        )
+        """A resume after a budget pause: the cost so far is accepted, one more budget may run.
+        After a skill check stop it accepts what that check saw instead (T-113)."""
+        if summary.get("skill_check"):
+            return self.skill_lock.accept(task_id, summary)
+        self.event(task_id, "BudgetPauseApproved", {
+            "known_cost": summary["known_cost"], "budget_cost": summary.get("budget_cost", summary["known_cost"]),
+            "cost_basis": summary.get("cost_basis", 1), "budget": summary["budget"], "currency": summary["currency"],
+        })  # fmt: skip
 
     def assert_change_allowed(self, task_id, connection=None):
         from agent_dev.adapters.change_guard import execution_guard, guard_in_transaction
@@ -875,10 +889,38 @@ class WorkflowRepository:
         )
         return rows[0] if rows else None
 
-    def reenter(
-        self, task_id: str, phase_ids: list[str], fingerprint: str, max_reentries: int, lease: dict
-    ) -> int:
+    def finding(self, task_id: str, fingerprint: str) -> dict | None:
+        """The open finding of ``fingerprint`` (retries and the T-45 repeat state), or None."""
+        rows = self.db.rows(
+            "SELECT retries, evidence FROM findings WHERE task_id=? AND fingerprint=? AND state='open'",
+            (task_id, fingerprint),
+        )
+        return dict(rows[0]) if rows else None
+
+    def reset_repeat(self, task_id: str, node_id: str, lease: dict) -> None:
+        """A verification node passed: its open findings start a new streak (T-45)."""
         self._task_lease(task_id, lease)
+        with self.db.transaction() as connection:
+            self.assert_lease(connection, lease)
+            connection.execute(
+                "UPDATE findings SET evidence='' WHERE task_id=? AND state='open' AND evidence LIKE '{%' "
+                "AND json_valid(evidence) AND json_extract(evidence, '$.check')=?",
+                (task_id, node_id),
+            )
+
+    def reenter(
+        self, task_id: str, phase_ids: list[str], fingerprint: str, max_reentries: int, lease: dict,
+        evidence: str | None = None, note: bool = False, repeat_event: dict | None = None,
+    ) -> int:
+        """``evidence``: the T-45 repeat state kept with the finding (None leaves it as it is);
+        ``note``: this retry carries the fixed "another approach" note; ``repeat_event``: the
+        FailureRepeatChecked record, written with the outcome (reentered or budget_exhausted)."""
+        self._task_lease(task_id, lease)
+        rows = self.db.rows("SELECT retries FROM findings WHERE task_id=? AND fingerprint=? AND state='open'",
+                            (task_id, fingerprint))  # fmt: skip
+        if repeat_event and rows and rows[0]["retries"] >= max_reentries:
+            # Spent: recorded as such, and the state is not updated (the check below raises).
+            self.event(task_id, "FailureRepeatChecked", dict(repeat_event, outcome="budget_exhausted"))
         with self.db.transaction() as connection:
             self.assert_lease(connection, lease)
             row = connection.execute(
@@ -889,11 +931,12 @@ class WorkflowRepository:
             if retries >= max_reentries:
                 raise DomainError(ErrorCode.POLICY_VIOLATION, "Finding retry budget exhausted.")
             if row:
-                connection.execute("UPDATE findings SET retries=retries+1 WHERE id=?", (row["id"],))
+                connection.execute("UPDATE findings SET retries=retries+1, evidence=COALESCE(?, evidence) WHERE id=?",
+                                   (evidence, row["id"]))  # fmt: skip
             else:
                 connection.execute(
-                    "INSERT INTO findings VALUES(?,?,?,'high',?,'open','',1)",
-                    (identifier(), task_id, fingerprint, phase_ids[0]),
+                    "INSERT INTO findings VALUES(?,?,?,'high',?,'open',?,1)",
+                    (identifier(), task_id, fingerprint, phase_ids[0], evidence or ""),
                 )
             generation = connection.execute(
                 "SELECT generation+1 FROM tasks WHERE id=?", (task_id,)
@@ -940,8 +983,11 @@ class WorkflowRepository:
                 connection,
                 task_id,
                 "FindingReentry",
-                {"fingerprint": fingerprint, "generation": generation, "phases": phase_ids},
+                {"fingerprint": fingerprint, "generation": generation, "phases": phase_ids,
+                 **({"repeat_note": True} if note else {})},
             )
+            if repeat_event:
+                self._event(connection, task_id, "FailureRepeatChecked", dict(repeat_event, outcome="reentered"))
             return generation
 
     def resolve_findings(self, task_id: str, lease: dict) -> None:

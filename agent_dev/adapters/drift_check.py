@@ -20,6 +20,7 @@ import threading
 import time
 from pathlib import Path
 
+from agent_dev.adapters.daily_spend import DailyCapReached, studio_gate
 from agent_dev.adapters.development_review import ReviewContext, collect
 from agent_dev.adapters.state.sqlite.store import identifier
 from agent_dev.adapters.worktrees import evidence_digest
@@ -346,7 +347,8 @@ def start(config_root, db, task_id, secrets=(), language="Korean", generator=Non
     criteria = {c["id"] for r in reqs for c in r["acceptance"]}
     worker = threading.Thread(
         target=_run,
-        args=(context, task_id, check_id, data, provider, model, config, {r["id"] for r in reqs}, criteria, files, truncated, generator, checked, trust),
+        args=(context, task_id, check_id, data, provider, model, config, {r["id"] for r in reqs}, criteria, files, truncated, generator, checked, trust,
+              studio_gate(config_root)),
         name="devroster-drift",
         daemon=True,
     )
@@ -356,7 +358,8 @@ def start(config_root, db, task_id, secrets=(), language="Korean", generator=Non
     return status(db, task_id)
 
 
-def _run(context, task_id, check_id, data, provider, model, config, req_ids, criteria, files, truncated, generator, checked="", trust=None):
+def _run(context, task_id, check_id, data, provider, model, config, req_ids, criteria, files, truncated, generator, checked="", trust=None,
+         spend_gate=None):
     from agent_dev.adapters.state.sqlite.safety import ExecutionSafety
     from agent_dev.adapters.studio_generation import cli_generate
     from agent_dev.domain.execution_limits import safe_usage
@@ -375,7 +378,8 @@ def _run(context, task_id, check_id, data, provider, model, config, req_ids, cri
         )))  # fmt: skip
 
     def failed(exc):
-        message = str(exc) if isinstance(exc, DomainError) else "드리프트 검사에 실패했습니다. AI 도구 로그인·키를 확인해주세요."
+        known = isinstance(exc, (DomainError, DailyCapReached))  # the daily cap says why (T-72)
+        message = str(exc) if known else "드리프트 검사에 실패했습니다. AI 도구 로그인·키를 확인해주세요."
         return "DriftFailed", {"id": check_id, "message": message[:500], "cause": type(exc).__name__}
 
     acquired = False
@@ -390,6 +394,8 @@ def _run(context, task_id, check_id, data, provider, model, config, req_ids, cri
                 trust_scope=trust,
             )  # fmt: skip
             try:
+                if spend_gate:
+                    spend_gate()  # today's cap reached: DriftFailed, so a blocking gate holds publishing
                 output = (generator or cli_generate)("drift", data, provider, model, workspace, grant)
                 findings = drift.parse(output, req_ids, criteria, set(files))
                 kind, payload = "DriftChecked", {

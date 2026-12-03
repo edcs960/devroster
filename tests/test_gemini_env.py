@@ -249,6 +249,10 @@ def test_runner_starts_gemini_with_the_prepared_environment(tmp_path, monkeypatc
     assert env["GEMINI_CLI_TRUST_WORKSPACE"] == "true" and Path(kwargs["cwd"]).resolve() == (tmp_path / "work").resolve()
     assert settings["telemetry"] == {"enabled": False, "logPrompts": False, "useCollector": False}
     assert settings["experimental"]["gemmaModelRouter"] == {"enabled": False, "autoStartServer": False}
+    # T-104: the trusted work folder's .gemini/skills, .agents/skills and .gemini/agents stay out.
+    assert settings["skills"] == {"enabled": False} and settings["admin"]["skills"] == {"enabled": False}
+    assert settings["experimental"]["enableAgents"] is False
+    assert settings["admin"]["mcp"] == {"enabled": False} and settings["admin"]["extensions"] == {"enabled": False}
 
 
 def test_runner_refuses_before_starting_a_process(tmp_path, monkeypatch):

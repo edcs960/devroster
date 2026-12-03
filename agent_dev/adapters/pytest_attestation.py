@@ -141,6 +141,16 @@ def observe(command, environment, root, cwd, source_roots=None):
         yield env, read
 
 
+def observed_folder(env) -> str:
+    """The folder ``observe`` put its plugin in (its first PYTHONPATH entry), or "": an isolated
+    gate must still read the plugin and write its observations there (Linux has its own /tmp)."""
+    if "_devroster_observe_" not in (env or {}).get("PYTEST_PLUGINS", ""):
+        return ""
+    first = (env.get("PYTHONPATH") or "").split(os.pathsep)[0]
+    # As written, never followed: a link put in its place must not decide what is opened.
+    return first if os.path.isabs(first) and Path(first).name.startswith("devroster-pytest-") else ""
+
+
 def canonical_selector(target, cwd="."):
     """Normalize only the selector file path, using a server-approved gate cwd."""
     if not isinstance(target, str) or not isinstance(cwd, str):

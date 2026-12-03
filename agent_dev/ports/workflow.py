@@ -42,7 +42,8 @@ class WorkflowStore(Protocol):
     def execution_usage(self, task_id: str) -> dict: ...
     def recover_attempts(self, task_id: str, lease: dict) -> None: ...
     def reenter(
-        self, task_id: str, phase_ids: list[str], fingerprint: str, max_reentries: int, lease: dict
+        self, task_id: str, phase_ids: list[str], fingerprint: str, max_reentries: int, lease: dict,
+        evidence: str | None = None, note: bool = False, repeat_event: dict | None = None,
     ) -> int: ...
 
 

@@ -2,8 +2,9 @@
 
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
+from agent_dev.domain.api_retry import MIN_TRY
 from agent_dev.domain.contracts import PhaseRequest, PhaseResult, ToolConnection
 from agent_dev.domain.errors import DomainError, ErrorCode
 from agent_dev.ports.workflow import RunnerPort
@@ -66,7 +67,9 @@ class CapabilityRunnerRegistry:
         ]
         if not candidates:
             raise DomainError(
-                ErrorCode.CAPABILITY_UNAVAILABLE, "Required runner capabilities unavailable."
+                ErrorCode.CAPABILITY_UNAVAILABLE,
+                "이 단계를 실행할 수 있는 AI 도구가 없습니다. 도구가 설치되지 않았다면 설치한 뒤 이어서 실행하고, "
+                "꺼져 있거나 필요한 기능이 없다면 `/ai`에서 켠 뒤 작업을 새로 승인하세요.",
             )
         from agent_dev.adapters.repository_trust import RepositoryTrustRefused
 
@@ -74,7 +77,10 @@ class CapabilityRunnerRegistry:
             raise RepositoryTrustRefused()  # only Codex could run this step (or it is fixed to Codex)
         candidates = [candidate for candidate in candidates if candidate.connection.authenticated]
         if not candidates:
-            raise DomainError(ErrorCode.AUTH_REQUIRED, "Eligible runner requires authentication.")
+            raise DomainError(
+                ErrorCode.AUTH_REQUIRED,
+                "이 작업을 승인할 때 로그인된 AI 도구가 없었습니다. `/ai`에서 DevRoster 전용 로그인을 한 뒤 작업을 새로 승인하세요.",
+            )
         # The provider that owns the conversation goes first so the session can continue;
         # the others keep their order and start fresh if it is unavailable.
         owner = (getattr(request, "resume_session", "") or "").partition(":")[0]
@@ -83,6 +89,8 @@ class CapabilityRunnerRegistry:
         from agent_dev.adapters.ai_calls import check_gate
 
         called = refused = cooled = False
+        # The step's time is one budget: a retry or the next tool gets what is left (audit C.1).
+        deadline, last = time.monotonic() + request.timeout_seconds, None
         for candidate in candidates:
             if not self._allowed(candidate):
                 refused = True
@@ -90,17 +98,28 @@ class CapabilityRunnerRegistry:
             if not self.safety.available(candidate.connection.connection_id):
                 cooled = True
                 continue
-            for retry in range(2):
+            # An API runner retries inside its call (T-38); a CLI gets one quick retry here.
+            tries = 1 if getattr(candidate.runner, "retries_itself", False) else 2
+            for retry in range(tries):
                 if not self._allowed(candidate):  # turned on while this step was retrying:
                     refused = True  # the next allowed tool may still take the step
                     break
+                call = request
                 if called:
+                    left = deadline - time.monotonic()
+                    if left < MIN_TRY:  # no time for another call: report what stopped the step
+                        if cooled:  # a tool waits for capacity: the task waits too, saying why the rest stopped
+                            reason = f" 마지막 실패: {last}" if last is not None and last.code != ErrorCode.CAPACITY_EXHAUSTED else ""
+                            raise DomainError(ErrorCode.CAPACITY_EXHAUSTED, "사용량 한도로 쉬는 AI 도구가 있어 한도가 풀린 뒤 이어서 실행합니다." + reason)
+                        raise last if last is not None else DomainError(ErrorCode.EXTERNAL_TRANSIENT, "단계 제한시간이 남지 않았습니다.")
                     check_gate(self.call_gate, request)
+                    call = replace(request, timeout_seconds=max(1, int(left)))
                 called = True
                 try:
-                    return self._execute_node(candidate.runner, request, node)
+                    return self._execute_node(candidate.runner, call, node)
                 except DomainError as exc:
-                    if exc.code == ErrorCode.EXTERNAL_TRANSIENT and retry == 0:
+                    last = exc
+                    if exc.code == ErrorCode.EXTERNAL_TRANSIENT and retry + 1 < tries:
                         time.sleep(0.1)
                         continue
                     if exc.code != ErrorCode.CAPACITY_EXHAUSTED:
@@ -115,12 +134,15 @@ class CapabilityRunnerRegistry:
                     break
         if refused and not cooled:  # every remaining tool was excluded, none waiting
             raise RepositoryTrustRefused()
-        raise DomainError(ErrorCode.CAPACITY_EXHAUSTED, "All eligible runners are on cooldown.")
+        raise DomainError(
+            ErrorCode.CAPACITY_EXHAUSTED,
+            "실행할 수 있는 AI 도구가 모두 사용 한도로 쉬는 중입니다. 한도가 풀린 뒤 이어서 실행하세요. "
+            "다른 AI 도구로 바로 진행하려면 `/ai`에서 켠 뒤 작업을 새로 승인하세요.",
+        )
 
     def cross_check(self, request, result, *, required=False):
         import json
         import re
-        from dataclasses import replace
 
         from agent_dev.domain.content import digest
         from agent_dev.domain.role_policy import independent_family
@@ -166,8 +188,8 @@ class CapabilityRunnerRegistry:
             try:
                 response = candidate.runner.execute(review)
             except DomainError as exc:
-                if required:
-                    raise
+                if required or str(exc) in {"SKILLS_CHANGED", "SKILL_UNAVAILABLE"}:
+                    raise  # a skill lock stop is never an optional review's error (T-113)
                 return {
                     "state": "error",
                     "reason": exc.code.value,
@@ -192,7 +214,8 @@ class CapabilityRunnerRegistry:
                 }
             if required:
                 raise DomainError(
-                    ErrorCode.VERIFICATION_FAILED, "Required independent review did not pass."
+                    ErrorCode.VERIFICATION_FAILED,
+                    "필수 독립 검토를 통과하지 못했습니다. 검토 지적을 확인해 고친 뒤 이어서 실행하세요.",
                 )
             return {
                 "state": "failed",
@@ -207,7 +230,7 @@ class CapabilityRunnerRegistry:
                 raise RepositoryTrustRefused()  # the only independent reviewer was Codex
             raise DomainError(
                 ErrorCode.CAPABILITY_UNAVAILABLE,
-                "Required independent registered reviewer unavailable.",
+                "필수 독립 검토를 맡을 다른 AI 도구가 없습니다. `/ai`에서 검토할 AI 도구를 켠 뒤 작업을 새로 승인하세요.",
             )
         return {"state": "skipped", "reason": "UNTRUSTED_REPOSITORY" if excluded else "INDEPENDENT_REVIEW_UNAVAILABLE"}
 

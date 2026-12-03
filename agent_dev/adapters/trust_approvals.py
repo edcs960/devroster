@@ -19,8 +19,8 @@ def _database(config_root):
     return database
 
 
-def approve_command(config_root, name: str, digest_value: str, actor: str) -> None:
-    workspace_trust.record_command_approval(_database(config_root), name, digest_value, actor)
+def approve_command(config_root, name: str, digest_value: str, actor: str, base: str = "", expected=None) -> bool:
+    return workspace_trust.record_command_approval(_database(config_root), name, digest_value, actor, base, expected)
 
 
 def approve_hooks(config_root, digest_value: str, actor: str) -> None:
