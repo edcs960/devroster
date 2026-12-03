@@ -429,3 +429,29 @@ def test_a_value_registered_before_the_retry_is_masked_in_it(workspace, monkeypa
     assert wait(drafts, job)["state"] == "done"
     assert "memo 테이블" in json.dumps(fake.calls[0][1], ensure_ascii=False)
     assert "memo 테이블" not in json.dumps(fake.calls[1][1], ensure_ascii=False)
+
+
+def test_the_daily_cap_refuses_a_draft_before_any_call(workspace, monkeypatch):  # noqa: F811
+    from agent_dev.adapters.daily_spend import REACHED, DailyCapReached
+
+    fake = Fake({"content": "## 됨"})
+    drafts, import_id = ready(workspace, fake)
+    checks = []
+
+    def gate(_root):
+        def check():
+            checks.append(1)
+            if len(checks) > limit[0]:
+                raise DailyCapReached()
+
+        return check
+
+    limit = [0]
+    monkeypatch.setattr(deliverable_drafts, "studio_gate", gate)
+    with pytest.raises(StudioError) as refused:
+        drafts.start(import_id, rules.USER_GUIDE)  # reached already: nothing is queued (T-72)
+    assert refused.value.status == 409 and fake.calls == []
+    checks.clear()
+    limit[0] = 1  # reached while the job waited: the job fails before its call
+    job = wait(drafts, drafts.start(import_id, rules.USER_GUIDE))
+    assert job["state"] == "failed" and job["message"] == REACHED and fake.calls == []

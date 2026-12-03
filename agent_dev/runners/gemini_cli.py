@@ -14,7 +14,12 @@ from agent_dev.core.cli_home import gemini_context_file, isolated_environment
 from agent_dev.domain.errors import DomainError, ErrorCode
 from agent_dev.domain.model_routing import select_model
 from agent_dev.runners import gemini_policy
-from agent_dev.runners.common import cli_help
+from agent_dev.runners.common import (
+    CliRunFailed,
+    GeminiUsageLimitError,
+    cli_help,
+    is_usage_limit_message,
+)
 
 READ_TOOLS = gemini_policy.READ_TOOLS
 
@@ -60,7 +65,7 @@ class GeminiCliRunner:
         self.process_env = isolated_environment(config.get("process_env", os.environ))
         self.timeout_seconds = config.get("timeout_seconds", 1800)
         self.process_registry_path = config.get("process_registry_path")
-        self.add_dirs, self.extra_args = [], []
+        self.add_dirs, self.extra_args, self.read_only_dirs = [], [], []
         self.lease_config = None
         self.no_tools = config.get("no_tools", False)
         self.last_usage, self.last_selection, self.last_usage_detail = {}, {}, {}
@@ -126,8 +131,12 @@ class GeminiCliRunner:
             # Admin tier: every unknown or ambient tool denied, edits only by absolute path under a
             # work folder, secret names and ignore-bypassing arguments denied (gemini_policy).
             try:
-                roots = gemini_policy.work_roots([self.workspace_given, self.workspace_path], self.add_dirs)
-                rules = gemini_policy.policy_text(tools, roots)
+                # Approved skill and design folders: readable by path, never edited (T-75).
+                references = [str(d) for d in getattr(self, "read_only_dirs", [])]
+                writable = [d for d in self.add_dirs if str(d) not in references]
+                roots = gemini_policy.work_roots([self.workspace_given, self.workspace_path], writable)
+                read_roots = gemini_policy.work_roots(references) if references else []
+                rules = gemini_policy.policy_text(tools, roots, read_roots=read_roots)
             except gemini_policy.RootTooLong:
                 raise DomainError(
                     ErrorCode.POLICY_VIOLATION,
@@ -147,7 +156,9 @@ class GeminiCliRunner:
             settings.write_text(
                 json.dumps(
                     {
-                        "admin": {"mcp": {"enabled": False}, "extensions": {"enabled": False}},
+                        # No skill or subagent from the trusted work folder or the app home (T-104).
+                        "admin": {"mcp": {"enabled": False}, "extensions": {"enabled": False}, "skills": {"enabled": False}},
+                        "skills": {"enabled": False},
                         "hooksConfig": {"enabled": False},
                         # IDE integration adds open files and selections to the prompt outside
                         # the tool policy (system settings outrank the user's own).
@@ -170,7 +181,7 @@ class GeminiCliRunner:
                         # A work folder .gemini/settings.json must not send prompts or logs out
                         # or start a local model server binary (T-58 D8, Gemini CLI 0.71.1 schema).
                         "telemetry": {"enabled": False, "logPrompts": False, "useCollector": False},
-                        "experimental": {"gemmaModelRouter": {"enabled": False, "autoStartServer": False}},
+                        "experimental": {"gemmaModelRouter": {"enabled": False, "autoStartServer": False}, "enableAgents": False},
                     }
                 ),
                 encoding="utf-8",
@@ -217,8 +228,6 @@ class GeminiCliRunner:
             )  # fmt: skip
             stdout, stderr = run.stdout, run.stderr
             if run.returncode:
-                from agent_dev.runners.common import GeminiUsageLimitError, is_usage_limit_message
-
                 self._keep_usage(stdout)  # A failed run may still report what it used.
 
                 if is_usage_limit_message(stderr + stdout):
@@ -226,10 +235,7 @@ class GeminiCliRunner:
                 login = login_failure(login_state(self.process_env)["kind"], run.returncode)
                 if login:
                     raise DomainError(ErrorCode.AUTH_REQUIRED, login)
-                code = ErrorCode.POLICY_VIOLATION
-                raise DomainError(
-                    code, "Gemini CLI 실행에 실패했습니다. 인증·모델·버전·사용 한도를 확인해주세요."
-                )
+                raise CliRunFailed("Gemini CLI execution failed.", run.returncode, stdout, stderr)
             try:
                 if len(stdout) > 2_000_000:
                     raise ValueError("Response too large")

@@ -228,7 +228,7 @@ function renderExecution(data){$('execution-retry').hidden=true;$('exec-title').
   card('단계',`${s.passed} / ${s.total} 완료`,[s.running&&`진행 ${s.running}`,s.failed&&`실패 ${s.failed}`,s.skipped&&`건너뜀 ${s.skipped}`,s.awaiting_approval&&`승인 대기 ${s.awaiting_approval}`,s.not_started&&`시작 전 ${s.not_started}`].filter(Boolean).join(' · ')),
   card('현재 AI 선택',c.recorded?`${providerLabels[c.provider]||c.provider||'도구 미기록'} · ${c.model||'모델 미기록'}${c.effort?' · '+c.effort:''}`:'아직 기록 없음',c.reason?'선택 이유: '+c.reason:(c.phase?'진행 단계: '+c.phase:'')),
   ...(data.sessions&&data.sessions.length?[sessionCard(data.sessions)]:[]),
-  ...(data.prompt&&data.prompt.total?[card('프롬프트 크기',`${data.prompt.total.toLocaleString()}자`,'큰 항목: '+data.prompt.sections.slice(0,3).map(x=>`${x.label} ${x.chars.toLocaleString()}자`).join(' · '))]:[]),
+  ...(data.prompt&&data.prompt.total?[card('프롬프트 크기',`${data.prompt.total.toLocaleString()}자`,'큰 항목: '+data.prompt.sections.slice(0,3).map(x=>`${x.label} ${x.chars.toLocaleString()}자`).join(' · ')+(data.prompt.api_reference_bytes?` · API 모델이면 스킬 참고 파일 최대 ${data.prompt.api_reference_bytes.toLocaleString()}바이트 추가`:''))]:[]),
   card('대기',data.wait.capacity?'AI 사용량 대기':data.wait.lease_expires_at?'실행 소유권 유지 중':'대기 없음',data.wait.lease_expires_at?'만료 예정 '+fmtTime(data.wait.lease_expires_at)+'. '+data.wait.note:''),
   card(cost&&cost.cost_basis===2?'종량제 예상 비용':'예상 비용',!cost||!cost.configured?'가격표 미설정':`${cost.currency} ${cost.cost_basis===2?cost.budget_cost:cost.known_cost}`,!cost?'승인 스냅샷 없음':!cost.configured?'프로젝트 설정에서 가격표를 입력하면 추정합니다.'+(cost.failed_calls?` 실패한 AI 호출 ${cost.failed_calls}회 포함.`:''):costNote(cost)));
  $('exec-actions').replaceChildren(...(data.next_actions.length?data.next_actions.map(r=>node('li',`${r.message} → ${r.action}`)):[node('li',data.terminal?'종료된 작업입니다.':'차단 사유가 없습니다.')]));
@@ -262,7 +262,7 @@ $('form').addEventListener('submit',async e=>{
   if(generation!==inputGeneration||request!==previewRequest||JSON.stringify(input)!==JSON.stringify(payload()))return;
   checked={...input,preview_digest:value.preview_digest,request_id:crypto.randomUUID()};
   $('preview-summary').replaceChildren(node('p',value.label),node('p','프로젝트: '+value.project),...value.notes.map(t=>node('p',t)));
-  for(const text of [value.price_warning,value.trust_warning]){if(!text)continue;const warn=node('p',text,'preview-warning');warn.setAttribute('role','note');$('preview-summary').append(warn);}
+  for(const text of [value.price_warning,value.trust_warning,value.sandbox_warning]){if(!text)continue;const warn=node('p',text,'preview-warning');warn.setAttribute('role','note');$('preview-summary').append(warn);}
   if(value.quick_fix){const design=node('pre',value.quick_fix.design,'quick-fix-design');$('preview-summary').append(node('h4','만들어질 설계 문서'),design);}
   $('preview-detail').textContent=JSON.stringify(value,null,2);$('preview').hidden=false;$('preview').tabIndex=-1;$('preview').focus();$('execute').disabled=false;
  }catch(e){if(generation===inputGeneration&&request===previewRequest)error(e);}

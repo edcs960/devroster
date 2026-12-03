@@ -24,6 +24,7 @@ class ReviewWeb(LocalWeb):
         "/api/review/preview-screenshot",
         "/api/review/designs",
         "/api/review/design-image",
+        "/api/review/security-scan",
     }
     post_routes: ClassVar = {
         "/api/review/comment",
@@ -37,6 +38,7 @@ class ReviewWeb(LocalWeb):
         "/api/review/preview-stop",
         "/api/review/preview-comment",
         "/api/review/preview-decision",
+        "/api/review/security-scan-start",
     }
 
     def __init__(self, root):
@@ -115,6 +117,10 @@ class ReviewWeb(LocalWeb):
             self._context(task)  # Validates the task the same way as every review read.
             return drift_check.status(self._db(True), task)
         context = self._context(query.get("task", ""))
+        if action == "security-scan":  # T-63 stage 2: warnings only, polled while it runs
+            from agent_dev.adapters import review_scan
+
+            return review_scan.status(str(Path(self._config).resolve()), context.task_id)
         if action == "bootstrap":
             return review.bootstrap(context)
         if action == "diff":
@@ -154,6 +160,10 @@ class ReviewWeb(LocalWeb):
 
             language = project_guidance(self._config, "specs").get("language") or DEFAULT
             return drift_check.start(self._config, db, task, registered_secrets(self._config), language)
+        if action == "security-scan-start":
+            from agent_dev.adapters import review_scan
+
+            return review_scan.start(self._context(payload.get("task", "")), str(Path(self._config).resolve()))
         context = self._context(payload.get("task", ""), read_only=False)
         if action == "comment":
             return review.add_comment(context, payload)

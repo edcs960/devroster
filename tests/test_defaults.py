@@ -63,7 +63,7 @@ def test_sync_writes_root_copies_and_reports_no_drift(tmp_path):
     assert sync.main(["--root", str(tmp_path)]) == 0
     assert sync.main(["--root", str(tmp_path), "--check"]) == 0
     assert (tmp_path / "agent/designer.md").is_file()
-    assert (tmp_path / ".agents/skills/dev-pipeline/handoff-checkpoint.md").is_file()
+    assert (tmp_path / ".agents/skills/dev-pipeline/references/handoff-checkpoint.md").is_file()
 
 
 def test_development_root_copies_match_bundled_rules():
@@ -79,25 +79,45 @@ def test_claude_md_delegates_to_agents_md():
 
 
 
-def test_phase_rules_drop_interactive_sections_without_truncation():
-    full = (defaults.DEFAULTS_DIR / "AGENTS.md").read_text(encoding="utf-8")
-    rules = dict(defaults.global_rules("dba"))["AGENTS.md"]
-    assert "## 4. 작업 모드" not in rules and "## 10. 자동화 사용 권장" not in rules
-    assert "### 7.1" not in rules and "## 7. 컨텍스트 수집 규칙" in rules
-    assert "## 6. 디자인 참고 자료" not in rules
-    assert "## 6. 디자인 참고 자료" in dict(defaults.global_rules("ux_ui"))["AGENTS.md"]
-    assert "## 11. 에이전트 핸드오프 규칙" in rules and "[truncated]" not in rules
-    assert full.split("## 11.")[1] in rules
-    assert "## 6." in defaults.operating_rules() and "## 4. 작업 모드" not in defaults.operating_rules()
+def test_operating_rules_are_the_core_rules_only():
+    """T-68: the shared rules carry business rules and intent; procedures are role skills."""
+    rules = defaults.operating_rules()
+    assert rules == "# `AGENTS.md`\n\n" + (defaults.DEFAULTS_DIR / "AGENTS.md").read_text(encoding="utf-8")
+    for gone in ("## 작업 모드", "자동화 사용 권장", "에이전트 핸드오프", "latest-checkpoint", "agent/", "Codex는",
+                 "## 6. 디자인 참고 자료", "도구 인벤토리"):
+        assert gone not in rules, gone
+    # Kept on purpose (T-68 review R1, R7, R8): not every node path carries the code contract.
+    assert "미실행(실행 환경 제한)" in rules
+    assert "Reviewer는 앞 역할 산출물의 재발 방지 점검 표" in rules
+    assert "그 상한 안에서" in rules
+    # R11 (Codex): every node with design references needs these, not only role-skill roles.
+    assert "확정되지 않은 참고 자료는" in rules and "읽기 전용 자료" in rules
+    assert "`screen_design_rule`을 따른다" in rules  # approved designs keep their own rule (R12)
+    assert "[truncated]" not in rules
 
 
-def test_section_filter_ignores_headings_inside_code_fences():
-    text = "## 1. A\nkeep\n## 4. B\n```txt\n## 9. fake\n```\ndrop\n## 5. C\nkeep2"
-    assert defaults.select_sections(text, ["4"]) == "## 1. A\nkeep\n## 5. C\nkeep2"
+def test_core_rules_and_role_skills_stay_small():
+    raw = (defaults.DEFAULTS_DIR / "AGENTS.md").read_bytes()
+    assert len(raw) <= 6 * 1024 and raw.count(b"\n") <= 90
+    assert len(defaults.operating_rules("fmea").encode("utf-8")) <= 8 * 1024
+    for item in defaults.role_skills()["items"].values():
+        assert len(item["text"].encode("utf-8")) <= 2048, item["path"]  # T-75's 2 KB guideline
 
 
+def test_role_skills_are_valid_and_name_known_roles():
+    from agent_dev.adapters.skill_store import catalog
+    from agent_dev.domain.content import redact
+    from agent_dev.domain.role_policy import ROLES
 
-
+    bundle = defaults.role_skills()
+    assert set(bundle["items"]) == {"context-gathering", "design-reference", "evidence-check"}
+    for name, item in bundle["items"].items():
+        assert item["path"] == f"builtin:{name}/SKILL.md" and item["description"]
+        assert item["roles"] and set(item["roles"]) <= ROLES, name
+        assert redact(item["text"]) == item["text"]
+        assert name not in catalog()["skills"]  # never shadows a catalog skill
+    assert "developer" in bundle["items"]["design-reference"]["roles"]  # UI developers (R5)
+    assert defaults.role_skills()["digest"] == bundle["digest"]
 
 
 def test_root_claude_md_keeps_tool_sections(tmp_path):

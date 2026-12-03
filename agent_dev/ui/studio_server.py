@@ -2,6 +2,7 @@
 
 import hmac
 import json
+import logging
 import secrets
 import sqlite3
 import threading
@@ -363,6 +364,7 @@ class StudioWeb:
         except (ValueError, KeyError, TypeError, RecursionError):
             self.send(handler, {"error": "입력 형식을 확인해주세요."}, status=400)
         except (OSError, sqlite3.Error):
+            logging.getLogger(__name__).exception("Storage error while handling %s", urlparse(handler.path).path)
             self.send(
                 handler,
                 {"error": "저장소를 사용할 수 없습니다. 로컬 환경을 확인해주세요."},

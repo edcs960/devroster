@@ -17,6 +17,7 @@ from agent_dev.domain.errors import DomainError, ErrorCode
 from agent_dev.domain.model_routing import select_model
 from agent_dev.domain.session_ids import valid as valid_session
 from agent_dev.runners.common import (
+    CliRunFailed,
     CodexUsageLimitError,
     ensure_mcp_servers,
     is_usage_limit_message,
@@ -34,11 +35,14 @@ BLOCKED_FLAGS = frozenset(
     {
         "-a", "--ask-for-approval", "-s", "--sandbox", "-p", "--profile", "--full-auto",
         "--approve-for-me", "--dangerously-bypass-approvals-and-sandbox", "--yolo",
-        "--dangerously-bypass-hook-trust",
+        "--dangerously-bypass-hook-trust", "--ignore-rules",
     }
 )
 SHORT_VALUE_FLAGS = ("-a", "-s", "-p")  # also refused when joined to their value (-sX)
-BLOCKED_KEYS = ("approval_policy", "approvals_reviewer", "sandbox_mode", "sandbox_workspace_write", "profile", "profiles")
+BLOCKED_KEYS = (
+    "approval_policy", "approvals_reviewer", "sandbox_mode", "sandbox_workspace_write", "profile", "profiles",
+    "skills",  # skill folders stay off (T-104)
+)  # fmt: skip
 EXTRA_ARGS_REFUSED = "실행 인수에 승인·샌드박스 설정을 직접 넣을 수 없습니다."
 
 
@@ -124,6 +128,7 @@ class CodexCliRunner:
         self.call_started = False  # True once the provider process exists (a call that counts).
         self.last_session_id = ""
         self.last_selection = select_model(self.model_config, task.to_dict(), step.step_id)
+        self.skill_args = self._skill_args()  # before anything runs; refuses when they cannot be off
         self.ensure_required_mcp_servers(step)
 
         instruction = self.inline_instruction + prompt
@@ -140,6 +145,19 @@ class CodexCliRunner:
             return self._run_with_output(task, step, instruction, codex_output_path)
         finally:
             codex_output_path.unlink(missing_ok=True)  # whatever happens after it was made (D16)
+
+    def _skill_args(self):
+        """Every skill folder Codex would read turned off (T-104): found first (no process), then
+        this exact Codex proves it honours the setting; ``--ignore-rules`` when it knows it."""
+        from agent_dev.runners import codex_skills
+        from agent_dev.runners.process import pin_executable
+
+        env = isolated_environment(self.process_env)
+        files = codex_skills.skill_files(self.workspace_path, self.add_dirs, codex_skills.home_folder(env))
+        args = codex_skills.config_args(files)
+        pinned = pin_executable([self.command], env)[0]  # the file the run starts; MISSING as before
+        codex_skills.ensure_supported(pinned, env)
+        return args + codex_skills.ignore_rules_args(pinned, env, resume=bool(self.resume_session_id))
 
     def _run_with_output(self, task, step, instruction, codex_output_path):
         if self.resume_session_id:
@@ -183,8 +201,8 @@ class CodexCliRunner:
             command.extend(["-c", "model_reasoning_effort=" + self.last_selection["effort"]])
         if self.skip_git_repo_check:
             command.append("--skip-git-repo-check")
-        # Rules arrive in the prompt; never merge the project's own AGENTS.md.
-        command.extend(["-c", "project_doc_max_bytes=0"])
+        # Rules arrive in the prompt; never merge the project's own AGENTS.md, rules or skills.
+        command.extend(["-c", "project_doc_max_bytes=0", *getattr(self, "skill_args", [])])
         if self.inject_shared_mcp:
             injectable = self._injectable_mcp_servers(read_shared_mcp_servers())
             command.extend(build_codex_mcp_config_args(injectable, self.process_env or os.environ))
@@ -230,7 +248,7 @@ class CodexCliRunner:
                 raise CodexUsageLimitError(message)
             if self.resume_session_id and "no rollout found" in message:
                 raise CodexResumeUnavailableError(message)
-            raise RuntimeError(message)
+            raise CliRunFailed(message, run.returncode, stdout, stderr)
         return output_text or stdout.strip()
 
     def _keep_usage(self, stdout):

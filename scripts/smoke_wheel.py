@@ -83,7 +83,9 @@ def verify(wheel: Path):
                 (
                     "from agent_dev import defaults; "
                     "assert defaults.workspace_or_default(defaults.DEFAULTS_DIR, 'config/templates/fmea', defaults.DEFAULTS_DIR).is_dir(); "
-                    "assert 'deliverables/' not in defaults.operating_rules()"
+                    "assert 'deliverables/' not in defaults.operating_rules(); "
+                    "assert set(defaults.role_skills()['items']) == {'context-gathering', 'design-reference', 'evidence-check'}; "
+                    "assert all((defaults.DEFAULTS_DIR / 'skills/dev-pipeline/references' / n).is_file() for n in ('roles.md', 'context.md', 'modes.md', 'handoff-checkpoint.md'))"
                 ),
             ]
         )

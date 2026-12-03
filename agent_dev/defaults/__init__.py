@@ -12,30 +12,18 @@ import re
 from pathlib import Path
 
 from agent_dev.core.io import read_text
+from agent_dev.domain.content import content_digest, digest
+from agent_dev.domain.skill_frontmatter import frontmatter, skill_roles
 
 DEFAULTS_DIR = Path(__file__).resolve().parent
 CONFIG_DEFAULTS_DIR = DEFAULTS_DIR / "config"
 
-# (prompt label, bundled path) — labels keep the familiar repository paths.
-# SKILL.md and prompts/feature-dev.md are interactive entry documents that
-# restate AGENTS.md and the role files, so phase prompts leave them out.
-GLOBAL_RULE_FILES = (
-    ("AGENTS.md", "AGENTS.md"),
-    (
-        ".agents/skills/dev-pipeline/handoff-checkpoint.md",
-        "skills/dev-pipeline/handoff-checkpoint.md",
-    ),
-)
-
-# AGENTS.md parts that only matter to a person driving an interactive session:
-# request-mode classification (4), how to invoke the skill (10) and the local
-# tool inventory upkeep (7.1). Design reference rules (6) go to design roles.
-PHASE_EXCLUDED_SECTIONS = ("4", "10", "7.1")
-DESIGN_SECTION = "6"
-DESIGN_AGENT_IDS = frozenset(
-    {"planner", "architect", "ux_ui", "designer", "developer_frontend", "qa", "reviewer"}
-)
-_SECTION = re.compile(r"^(#{2,3}) (\d+(?:\.\d+)?)\.? ")
+# The shared rules every role receives in its prompt: AGENTS.md only (plus a domain pack's
+# section). Procedures that only some roles need are built-in role skills (ROLE_SKILLS_DIR),
+# and the interactive dev-pipeline material (modes, handoff template) stays in that skill.
+GLOBAL_RULE_FILES = (("AGENTS.md", "AGENTS.md"),)
+ROLE_SKILLS_DIR = DEFAULTS_DIR / "role_skills"
+_ROLE_SKILL_NAME = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
 
 # Bundled path prefix -> repository-root prefix for scripts/sync_defaults.py.
 ROOT_SYNC_MAP = (
@@ -43,6 +31,7 @@ ROOT_SYNC_MAP = (
     ("CLAUDE.md", "CLAUDE.md"),
     ("roles/", "agent/"),
     ("skills/", ".agents/skills/"),
+    ("role_skills/", ".agents/skills/"),
     ("prompts/", "prompts/"),
 )
 
@@ -106,44 +95,9 @@ def role_text(role_file: str, limit_chars: int | None = None, domain: str | None
     return read_text(path, limit_chars=limit_chars)
 
 
-def select_sections(text: str, excluded) -> str:
-    """Drop numbered `##`/`###` sections (with their subsections) by number."""
-    excluded = set(excluded)
-    kept, skip_level, fenced = [], 0, False
-    for line in text.split("\n"):
-        if line.startswith("```"):
-            fenced = not fenced
-        heading = None if fenced else re.match(r"^(#{2,3}) ", line)
-        if heading:
-            level = len(heading.group(1))
-            if not (skip_level and level > skip_level):
-                match = _SECTION.match(line)
-                skip_level = level if match and match.group(2) in excluded else 0
-        if not skip_level:
-            kept.append(line)
-    return "\n".join(kept)
-
-
-def phase_rules_text(text: str, agent_id: str | None = None) -> str:
-    excluded = list(PHASE_EXCLUDED_SECTIONS)
-    if agent_id is not None and agent_id not in DESIGN_AGENT_IDS:
-        excluded.append(DESIGN_SECTION)
-    return select_sections(text, excluded)
-
-
-def global_rules(
-    agent_id: str | None = None, domain: str | None = None
-) -> list[tuple[str, str]]:
-    """Phase-prompt rules, never truncated (bundled and size-controlled)."""
-    rows = []
-    for label, relative in GLOBAL_RULE_FILES:
-        text = (
-            agents_text(domain)
-            if label == "AGENTS.md"
-            else (DEFAULTS_DIR / relative).read_text(encoding="utf-8")
-        )
-        rows.append((label, phase_rules_text(text, agent_id) if label == "AGENTS.md" else text))
-    return rows
+def global_rules(domain: str | None = None) -> list[tuple[str, str]]:
+    """The shared rules as (label, text) rows, never truncated (bundled and size-controlled)."""
+    return [(label, agents_text(domain)) for label, _relative in GLOBAL_RULE_FILES]
 
 
 def phase_guides(
@@ -158,18 +112,32 @@ def phase_guides(
     ]
 
 
-# Snapshot-bound (v2) contexts also drop the role file list (each node carries its own role
-# instruction) and the agent handoff rules (DevRoster records checkpoints).
-V2_EXCLUDED_SECTIONS = ("1", "11")
-
-
 def operating_rules(domain: str | None = None) -> str:
     """Global rules as one text block for snapshot-bound (v2) phase contexts."""
-    return "\n\n".join(
-        f"# `{label}`\n\n"
-        + (select_sections(text, V2_EXCLUDED_SECTIONS) if label == "AGENTS.md" else text)
-        for label, text in global_rules(domain=domain)
-    )
+    return "\n\n".join(f"# `{label}`\n\n{text}" for label, text in global_rules(domain))
+
+
+def role_skills() -> dict:
+    """Built-in role skills (role_skills/<name>/SKILL.md) in the shape of project skills.
+
+    Approval freezes this into the snapshot (``builtin_skills``); a node receives the skills
+    whose ``roles`` list its role. ``path`` is a logical name, never a file to open.
+    """
+    items = {}
+    if ROLE_SKILLS_DIR.is_dir():
+        for folder in sorted(p for p in ROLE_SKILLS_DIR.iterdir() if p.is_dir()):
+            if not _ROLE_SKILL_NAME.match(folder.name):
+                continue
+            text = (folder / "SKILL.md").read_text(encoding="utf-8")
+            meta = frontmatter(text)
+            items[folder.name] = {
+                "path": f"builtin:{folder.name}/SKILL.md",
+                "description": meta.get("description", "").strip()[:600],
+                "roles": skill_roles(meta.get("roles", "")),
+                "digest": content_digest(text.encode("utf-8")),
+                "text": text,
+            }
+    return {"items": items, "digest": digest([[name, item["digest"]] for name, item in items.items()])}
 
 
 def config_file(name: str) -> Path:

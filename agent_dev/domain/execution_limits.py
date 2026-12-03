@@ -11,6 +11,8 @@ DEFAULT_LIMITS = {
     "max_reentries": 1,
     # One session invocation (ADR 0002); 0 keeps the sum of its member role timeouts.
     "session_timeout_seconds": 0,
+    # The same deterministic check failure this many times in a row stops the task (T-45).
+    "same_failure_limit": 2,
 }
 BOUNDS = {
     "max_attempts": (1, 1000),
@@ -18,6 +20,7 @@ BOUNDS = {
     "phase_timeout_seconds": (1, 7200),
     "max_reentries": (0, 20),
     "session_timeout_seconds": (0, 86400),
+    "same_failure_limit": (2, 20),
 }
 
 

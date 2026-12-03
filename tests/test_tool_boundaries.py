@@ -199,3 +199,94 @@ def test_unknown_capability_does_not_spend_capacity(gateway):
         registry.execute(request)
     assert error.value.code == ErrorCode.CAPABILITY_UNAVAILABLE
     assert runner.calls == 0
+
+
+# ---- T-38: the step's time is one budget; an API runner retries inside its own call ---------
+
+
+class Timed(Runner):
+    """Spends ``cost`` seconds of a fake clock per call and records the timeout it was given."""
+
+    def __init__(self, results, clock, cost, retries_itself=False):
+        super().__init__(None)
+        self.results, self.clock, self.cost, self.timeouts = list(results), clock, cost, []
+        self.retries_itself = retries_itself
+
+    def execute(self, request):
+        self.calls += 1
+        self.timeouts.append(request.timeout_seconds)
+        self.clock[0] += self.cost
+        result = self.results.pop(0)
+        if isinstance(result, Exception):
+            raise result
+        return PhaseResult(result)
+
+
+def timed_request(timeout):
+    return PhaseRequest(TaskRecord("T", "P", TaskStatus.RUNNING, 1, {}, "s", "plan"), "phase", "attempt", "digest", 0,
+                        frozenset({"code.read"}), "", timeout_seconds=timeout)  # fmt: skip
+
+
+@pytest.fixture
+def fake_time(monkeypatch):
+    from agent_dev.adapters import runner_registry
+
+    clock, sleeps = [100.0], []
+    monkeypatch.setattr(runner_registry.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(runner_registry.time, "sleep", sleeps.append)
+    return clock, sleeps
+
+
+def test_an_api_runner_is_not_called_again_by_the_registry(gateway, fake_time):
+    clock, sleeps = fake_time
+    api = Timed([DomainError(ErrorCode.EXTERNAL_TRANSIENT, "retried inside")], clock, 1, retries_itself=True)
+    registry = CapabilityRunnerRegistry([RunnerCandidate(connection(("code.read",)), api)], ExecutionSafety(gateway.repository))
+    with pytest.raises(DomainError):
+        registry.execute(timed_request(600))
+    assert api.calls == 1 and sleeps == []
+
+
+def test_a_cli_retry_gets_the_time_left_or_is_not_made(gateway, fake_time):
+    clock, sleeps = fake_time
+    cli = Timed([DomainError(ErrorCode.EXTERNAL_TRANSIENT, "Runner timed out."), "ok"], clock, 7)
+    registry = CapabilityRunnerRegistry([RunnerCandidate(connection(("code.read",)), cli)], ExecutionSafety(gateway.repository))
+    assert registry.execute(timed_request(20)).output == "ok"
+    assert cli.timeouts == [20, 13] and sleeps == [0.1]
+    clock[0] = 100.0
+    late = Timed([DomainError(ErrorCode.EXTERNAL_TRANSIENT, "Runner timed out.")], clock, 17)
+    registry = CapabilityRunnerRegistry([RunnerCandidate(connection(("code.read",)), late)], ExecutionSafety(gateway.repository))
+    with pytest.raises(DomainError) as caught:
+        registry.execute(timed_request(20))  # 3 seconds left: no second call, the real reason kept
+    assert late.calls == 1 and str(caught.value) == "Runner timed out."
+
+
+def test_the_next_tool_gets_the_time_left_and_a_capacity_wait_stays_one(gateway, fake_time):
+    clock, _ = fake_time
+    busy = Timed([DomainError(ErrorCode.CAPACITY_EXHAUSTED, "quota")], clock, 5)
+    backup = Timed(["ok"], clock, 1)
+    candidates = [RunnerCandidate(connection(("code.read",)), busy),
+                  RunnerCandidate(connection(("code.read",), connection_id="backup"), backup)]  # fmt: skip
+    assert CapabilityRunnerRegistry(candidates, ExecutionSafety(gateway.repository)).execute(timed_request(30)).output == "ok"
+    assert backup.timeouts == [25]
+    clock[0] = 100.0
+    busy = Timed([DomainError(ErrorCode.CAPACITY_EXHAUSTED, "quota")], clock, 27)
+    backup = Timed(["ok"], clock, 1)
+    candidates = [RunnerCandidate(connection(("code.read",), connection_id="busy2"), busy),
+                  RunnerCandidate(connection(("code.read",), connection_id="backup2"), backup)]  # fmt: skip
+    with pytest.raises(DomainError) as caught:
+        CapabilityRunnerRegistry(candidates, ExecutionSafety(gateway.repository)).execute(timed_request(30))
+    assert caught.value.code == ErrorCode.CAPACITY_EXHAUSTED and backup.calls == 0  # waits for capacity, not blocked
+
+
+def test_a_waiting_tool_keeps_the_task_waiting_and_says_why_the_others_stopped(gateway, fake_time):
+    clock, _ = fake_time
+    safety = ExecutionSafety(gateway.repository)
+    safety.cooldown("waiting", 600)
+    waiting = Timed(["ok"], clock, 1)
+    cli = Timed([DomainError(ErrorCode.EXTERNAL_TRANSIENT, "Runner timed out.")], clock, 17)
+    candidates = [RunnerCandidate(connection(("code.read",), connection_id="waiting"), waiting),
+                  RunnerCandidate(connection(("code.read",), connection_id="cli3"), cli)]  # fmt: skip
+    with pytest.raises(DomainError) as caught:
+        CapabilityRunnerRegistry(candidates, safety).execute(timed_request(20))
+    assert caught.value.code == ErrorCode.CAPACITY_EXHAUSTED and "Runner timed out." in str(caught.value)
+    assert waiting.calls == 0 and cli.calls == 1

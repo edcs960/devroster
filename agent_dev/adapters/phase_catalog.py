@@ -77,6 +77,10 @@ class SnapshotPhaseCatalog:
             for name in sorted(missing)
         ]
         bindings = resolved.get("repositories", {})
+        from agent_dev.adapters import gate_sandbox
+
+        sandbox = gate_sandbox.spec_maker(self.repository, self.project_root, resolved, bindings)
+        gate_sandbox.require_available(sandbox(False, 900))  # before any gate runs (T-60, D8)
         before = evidence_digest(bindings)
         # Like final verification: a gate must not move HEAD either (D-19), not only file bytes.
         commits_before = commit_fingerprint(bindings)
@@ -112,13 +116,18 @@ class SnapshotPhaseCatalog:
                 or any(not isinstance(a, str) for a in args)
             ):
                 raise DomainError(ErrorCode.INVALID_INPUT, "Unsafe registered gate command.")
+            isolation = None
             try:
                 from agent_dev.adapters.guarded_verification import run_gate
+                timeout = min(900, max(1, int(item.get("timeout_seconds", 900))))
+                spec = sandbox(item.get("network") is True, timeout)
+                wrapped = gate_sandbox.wrap(args, spec, env=process_env, cwd=cwd)
+                isolation = wrapped.isolation
                 code, text = run_gate(
-                    args, cwd, process_env,
-                    min(900, max(1, int(item.get("timeout_seconds", 900)))),
-                    self.repository.db.path, lease,
+                    wrapped.argv, cwd, process_env, timeout, self.repository.db.path, lease,
+                    cpu_seconds=spec.cpu_seconds,
                 )
+                text = gate_sandbox.with_evidence(text, isolation, code != 0)  # output it produced only
             except subprocess.TimeoutExpired:
                 code, text = 124, "Verification timeout."
             except OSError:
@@ -130,6 +139,7 @@ class SnapshotPhaseCatalog:
                     "required": item.get("required", True),
                     "exit_code": code,
                     "evidence": redact(text, self.repository.secrets),
+                    **({"isolation": isolation} if isolation and isolation.get("state") != "off" else {}),
                 }
             )
         required_gates = set(resolved.get("verification", {}).get("required_gates", []))
@@ -176,7 +186,15 @@ class SnapshotPhaseCatalog:
             self.repository._event(
                 sql, task_id, "WorkflowVerificationFinished", {"passed": passed, "gates": results}
             )
-        return {"passed": passed, "gates": results}
+        # Where the work folder stood when the gates ran: a failure with the same value as the
+        # previous one means nothing changed in between (T-45).
+        return {"passed": passed, "gates": results, "source_state": before}
+
+    def source_state(self, task_id):
+        """What verification sees of the work folders (T-45: did a retry change anything)."""
+        from agent_dev.adapters import worktrees
+
+        return worktrees.evidence_digest(self.repository.snapshot(task_id)["resolved"].get("repositories", {}))
 
     def role_before(self, task_id, node_id):
         from agent_dev.adapters.role_execution import capture

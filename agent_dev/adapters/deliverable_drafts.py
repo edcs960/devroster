@@ -22,6 +22,7 @@ from pathlib import Path
 
 from agent_dev.adapters import repository_trust
 from agent_dev.adapters import studio_generation as generation
+from agent_dev.adapters.daily_spend import DailyCapReached, studio_gate
 from agent_dev.adapters.environment import load_entries
 from agent_dev.adapters.secrets import SecretsUnreadable, registered_secrets, require_readable
 from agent_dev.adapters.state.sqlite.database import Database
@@ -555,6 +556,11 @@ class DeliverableDrafts:
         """
         provider, selection, config = self._runner(provider, model, effort, import_id)
         policy = generation.price_policy(self.root) if self.ai_settings else None
+        if self.root:
+            try:
+                studio_gate(self.root)()  # nothing is queued once today's cap is reached (T-72)
+            except DailyCapReached as exc:
+                raise StudioError(str(exc), 409) from None
         self.recover()  # A job whose session ended no longer holds a slot.
         job_id = new_id("DLV-")
         with self.store.transaction() as db:
@@ -684,6 +690,8 @@ class DeliverableDrafts:
                     reports.append((used_provider, used_model, usage, detail, failed))
 
                 try:
+                    if self.root:
+                        studio_gate(self.root)()  # today's cap reached: DailyCapReached, no call (T-72)
                     answer = self.generator(
                         "deliverable", sent, provider, model, workspace, dict(grant, usage_sink=report)
                     )

@@ -268,28 +268,14 @@ def test_session_roster_graph_runs_one_invocation_per_session(runtime):
     assert sum(1 for u in usage if u["usage"]) == 5  # one paid invocation per session
 
 
-def test_bundled_agents_md_order_matches_role_catalog():
-    import re
-
+def test_the_shared_rules_leave_order_and_sessions_to_the_approved_workflow():
+    """T-68: role order and the session table are code (project_roles), not shared-rule text."""
     from agent_dev import defaults
 
     text = (defaults.DEFAULTS_DIR / "AGENTS.md").read_text(encoding="utf-8")
-    section = text.split("## 2. 기본 개발 파이프라인")[1].split("###")[0]
-    listed = re.findall(r"^\d+\. (.+)$", section, re.MULTILINE)
-    # Domain roles (FMEA Expert) are listed by their domain pack, not the generic rules.
-    domain_roles = {role for roles in project_roles.DOMAINS.values() for role in roles}
-    assert listed == [
-        project_roles.LABELS[role] for role in project_roles.CATALOG if role not in domain_roles
-    ]
-
-
-def test_bundled_session_table_matches_role_sessions():
-    from agent_dev import defaults
-
-    text = (defaults.DEFAULTS_DIR / "AGENTS.md").read_text(encoding="utf-8")
-    table = text.split("### 2.1 세션 실행")[1].split("\n\n- ")[0]
-    for session in project_roles.SESSIONS:
-        assert f"`{session}`" in table
+    assert "승인된 Workflow가 정하고 DevRoster가 검사한다" in text
+    assert "기본 개발 파이프라인" not in text and "세션 실행 (v2 Workflow)" not in text
+    assert set(project_roles.SESSIONS) >= {"analysis", "design", "develop", "verify", "docs"}
 
 
 def test_gate_note_reaches_later_roles(runtime):

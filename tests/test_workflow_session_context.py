@@ -167,3 +167,8 @@ def test_session_context_serializes_shared_wiki_items_once(runtime):
     resumed = json.loads(session_output.resumed_context(raw))
     assert "wiki_items" not in resumed
     assert all("wiki_item_ids" not in n for n in resumed["nodes"])
+    from agent_dev.domain.findings import ISSUE_TYPE_RULE
+
+    # T-34: shared once, not per node, not resent
+    assert value["issue_type_rule"] == ISSUE_TYPE_RULE and all("issue_type_rule" not in n for n in value["nodes"])
+    assert "issue_type_rule" not in resumed

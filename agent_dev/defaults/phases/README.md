@@ -2,7 +2,7 @@
 
 이 폴더는 `$dev-pipeline`을 반복적으로 사용할 때 각 phase가 남겨야 할 산출물 기준을 정의한다.
 
-레거시 dev-pipeline의 `pipeline.json`(기본: `agent_dev/defaults/config/pipeline.json`) 단계와 1:1로 맞추며, 실제 태스크 실행 산출물은 `output/<system>/TASK-ID/` 아래에 작성한다. 아래 표의 순서가 레거시 실행 순서다(새 Workflow의 기본 역할 순서는 `AGENTS.md` §2).
+레거시 dev-pipeline의 `pipeline.json`(기본: `agent_dev/defaults/config/pipeline.json`) 단계와 1:1로 맞추며, 실제 태스크 실행 산출물은 `output/<system>/TASK-ID/` 아래에 작성한다. 아래 표의 순서가 레거시 실행 순서다(새 Workflow의 역할 순서는 승인된 Workflow가 정한다).
 
 ## 사용 방법
 

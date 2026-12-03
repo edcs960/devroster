@@ -9,7 +9,7 @@ import pytest
 from test_project_setup import config
 from test_reusable_workspace import approved, workspace  # noqa: F401 -- pytest fixture
 
-from agent_dev.adapters import repository_trust
+from agent_dev.adapters import daily_spend, repository_trust
 from agent_dev.adapters.project_setup import ProjectSetup
 from agent_dev.adapters.repository_trust import (
     CODEX,
@@ -534,6 +534,28 @@ def test_cli_plan_approval_reports_the_warning(workspace):  # noqa: F811
     assert runtime.store.snapshot("T")["resolved"]["repository_trust"] == MARK
 
 
+
+def test_cli_plan_approval_reports_the_isolation_and_still_approves(workspace, monkeypatch):  # noqa: F811
+    """T-103: a required isolation this computer cannot give is reported, never refused (D8)."""
+    from agent_dev.adapters import gate_sandbox
+    from agent_dev.adapters.command_line import execute
+    from agent_dev.adapters.workflow_runtime import WorkflowRuntime
+
+    monkeypatch.setattr(gate_sandbox, "available", lambda **k: (None, "시험용 이유"))
+    service = ProjectSetup(workspace)
+    value = service.read()
+    value["verification_sandbox"] = "require"
+    service.save(value)
+    runtime = WorkflowRuntime(workspace)
+    runtime.store.design("EXAMPLE", "D", "## Scope\nChange\n## Acceptance\nDiff\n## Constraints\nOnly src")
+    runtime.store.approve("design", "D", 1, "user")
+    runtime.store.create_plan("EXAMPLE", "PLAN", "D", 1, [{"id": "T", "title": "Task", "system_name": "Example"}])
+    _args, envelope, rejected = execute(["plan", "approve", "PLAN", "--root", str(workspace), "--json"])
+    assert not rejected, envelope.get("error")
+    assert "'필수'" in envelope["result"]["sandbox_warning"] and "시험용 이유" in envelope["result"]["sandbox_warning"]
+    assert envelope["result"]["sandbox_note"].startswith("검증 격리: 필수 · 이 컴퓨터: 격리 없이")
+    assert runtime.store.snapshot("T")["resolved"]["verification"]["sandbox"] == "require"
+
 def test_a_present_null_mark_counts_as_marked(tmp_path):
     db = profile_db(tmp_path / "state.db", ("P", 1, {"repository_trust": None}))
     assert repository_trust.marked({"repository_trust": None}) is True
@@ -649,6 +671,9 @@ def test_a_damaged_run_database_after_queueing_fails_the_job_with_the_reason(tmp
         ProjectSetup(root).db_path.write_bytes(b"not a database")  # damaged after queueing
         release.set()
         done = wait_done(studio, item["project"]["id"])
-        assert done["jobs"][0]["state"] == "failed" and done["jobs"][0]["message"] == repository_trust.REFUSED
+        # Either check refuses with its own reason; the daily cap check (T-72) runs first and
+        # cannot read a damaged DB either, so it never lets the call through.
+        assert done["jobs"][0]["state"] == "failed"
+        assert done["jobs"][0]["message"] in {repository_trust.REFUSED, daily_spend.DB_UNREADABLE}
     finally:
         jobs.close()

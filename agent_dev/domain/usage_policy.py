@@ -23,8 +23,11 @@ from agent_dev.domain.errors import DomainError, ErrorCode
 
 CURRENCIES = {"USD", "KRW"}
 POLICY_KEYS = {
-    "currency", "alert_thresholds", "estimated_budget", "pause_at_budget", "price_book", "exchange_rate", "billing"
+    "currency", "alert_thresholds", "estimated_budget", "pause_at_budget", "price_book", "exchange_rate", "billing",
+    "daily_cap",
 }
+# Upper bound of the daily cap on pay-per-use cost (T-72); above it the value is a typo.
+MAX_DAILY_CAP = 1_000_000_000
 # How a tool is paid (D-15): a subscription (monthly plan; its calls are shown at API prices but
 # never counted in budgets) or pay-per-use (each call is money, counted in budgets).
 BILLING_KINDS = {"subscription", "metered"}
@@ -67,6 +70,12 @@ def normalize_policy(value):
     exchange = _rate(value.get("exchange_rate"), "환율")
     if exchange is not None and not 0 < exchange <= MAX_EXCHANGE_RATE:
         _fail("환율은 0보다 크고 1,000,000 이하인 숫자여야 합니다.")
+    cap = _rate(value.get("daily_cap"), "하루 상한")
+    if cap is not None and not 0 < cap <= MAX_DAILY_CAP:
+        _fail("하루 상한은 0보다 크고 1,000,000,000 이하인 숫자여야 합니다.")
+    if cap is not None and currency != price_catalog.CURRENCY and exchange is None:
+        # The automatic price list is in USD: without a rate most calls would not count.
+        _fail("하루 상한을 쓰려면 환율을 입력해주세요. 자동 가격표(USD)로 계산한 비용을 상한과 비교하는 데 씁니다.")
     thresholds = value.get("alert_thresholds", [])
     if not isinstance(thresholds, list) or len(thresholds) > 10:
         _fail("예산 알림 비율을 확인해주세요.")
@@ -127,7 +136,22 @@ def normalize_policy(value):
         policy["exchange_rate"] = exchange
     if billing:  # Only explicit choices are stored, so older profiles read the same.
         policy["billing"] = dict(sorted(billing.items()))
+    if cap is not None:  # Stored only when set, so profiles without a cap keep their bytes.
+        policy["daily_cap"] = cap
     return policy
+
+
+def without_daily_cap(policy):
+    """The usage_policy an approved snapshot keeps: the daily cap is read from the current
+    settings at each call (T-72), never from a snapshot. A policy that had nothing but the cap
+    (its other keys at their defaults) is left out whole, so the task still reads as "no cost
+    settings"."""
+    if not isinstance(policy, dict) or "daily_cap" not in policy:
+        return policy
+    kept = {key: value for key, value in policy.items() if key != "daily_cap"}
+    defaults = {"currency": "USD", "alert_thresholds": [], "estimated_budget": None, "pause_at_budget": False,
+                "price_book": []}  # fmt: skip
+    return None if kept == defaults or not kept else kept
 
 
 def billing_kind(policy, provider):
@@ -155,12 +179,12 @@ def with_auto_prices(policy, rows):
     """
     if (
         policy is not None
-        and policy.get("billing")
+        and (policy.get("billing") or policy.get("daily_cap"))
         and policy["currency"] == price_catalog.CURRENCY
         and not policy["price_book"] and not policy["alert_thresholds"]
         and policy["estimated_budget"] is None and not policy["pause_at_budget"]
     ):  # fmt: skip
-        # Only a billing choice was saved: still "no cost settings", as before it existed.
+        # Only a billing choice or a daily cap was saved: still "no cost settings", as before.
         policy = dict(policy, automatic_only=True)
     if not rows:
         return policy

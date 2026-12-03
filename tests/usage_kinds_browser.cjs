@@ -14,9 +14,12 @@ const { chromium } = require(process.argv[2]);
     assert.ok(tiles.some(t => t.startsWith('종량제 예상 비용') && t.includes('예산 알림')), tiles.join(' | '));
     assert.ok(tiles.some(t => t.startsWith('구독형 환산') && t.includes('실제 청구 아님')), tiles.join(' | '));
     assert.ok(!tiles.some(t => t.startsWith('예상 비용')), 'the single mixed total is not shown as spend');
+    // T-32: the cache hit rate counts only the call that reported its cached input (25%).
+    assert.ok(tiles.some(t => t.startsWith('캐시 적중률') && t.includes('25%') && t.includes('호출 1회 기준')), tiles.join(' | '));
     // Tables lead with pay-per-use and name the subscription conversion underneath.
     const cells = await page.locator('td.num small').allTextContents();
     assert.ok(cells.some(t => t.includes('구독형 환산') && t.includes('실제 청구 아님')), cells.join(' | '));
+    assert.ok(cells.some(t => t === '캐시 적중 25%'), cells.join(' | '));
     // Calls without a detailed record are named, not shown as exact.
     const hint = await page.locator('#cost-hint').textContent();
     assert.match(hint, /추정이 들어간 계산: .*캐시 생성 구분 없음/);

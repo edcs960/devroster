@@ -46,16 +46,17 @@ def repo(tmp_path):
 def test_own_commits_are_skipped_and_others_listed(repo):
     root = Path(repo["worktree"])
     commit(root, "feat: work\n\nbody\n\nDevRoster-Task: T")
+    own = frozenset({git(root, "rev-parse", "HEAD")})
     commit(root, "wip from a hook")
     commit(root, "other task\n\nDevRoster-Task: OTHER")
-    result = foreign_commits(repo, "T")
+    result = foreign_commits(repo, "T", own=own)
     assert result["count"] == 2 and result["truncated"] is False
     assert [c["subject"] for c in result["commits"]] == ["other task", "wip from a hook"]
     assert all(len(c["sha"]) == 12 for c in result["commits"])
 
 
 def test_nothing_foreign_on_a_clean_branch(repo):
-    assert foreign_commits(repo, "T") == {"count": 0, "commits": [], "truncated": False}
+    assert foreign_commits(repo, "T", own=frozenset()) == {"count": 0, "commits": [], "truncated": False}
 
 
 def test_subjects_are_masked_and_the_list_is_capped(repo):
@@ -63,11 +64,11 @@ def test_subjects_are_masked_and_the_list_is_capped(repo):
     commit(root, f"token {SECRET}")
     for n in range(worktrees.FOREIGN_SHOWN + 2):
         commit(root, f"c{n}")
-    result = foreign_commits(repo, "T", [SECRET])
+    result = foreign_commits(repo, "T", [SECRET], own=frozenset())
     assert result["count"] == worktrees.FOREIGN_SHOWN + 3 and result["truncated"] is True
     assert len(result["commits"]) == worktrees.FOREIGN_SHOWN
-    assert SECRET not in json.dumps(foreign_commits(repo, "T", [SECRET]))
-    every = foreign_commits(dict(repo), "T", [SECRET])
+    assert SECRET not in json.dumps(foreign_commits(repo, "T", [SECRET], own=frozenset()))
+    every = foreign_commits(dict(repo), "T", [SECRET], own=frozenset())
     assert all(SECRET not in c["subject"] for c in every["commits"])
 
 
@@ -76,13 +77,13 @@ def test_scan_limit_marks_the_result_truncated(repo, monkeypatch):
     for n in range(4):
         commit(root, f"c{n}")
     monkeypatch.setattr(worktrees, "FOREIGN_SCAN", 3)
-    result = foreign_commits(repo, "T")
+    result = foreign_commits(repo, "T", own=frozenset())
     assert result["count"] == 3 and result["truncated"] is True
 
 
 def test_errors_are_reported_not_raised(repo, tmp_path):
-    assert foreign_commits({"worktree": repo["worktree"]}, "T")["count"] is None
-    broken = foreign_commits({"worktree": str(tmp_path / "missing"), "base_commit": repo["base_commit"]}, "T")
+    assert foreign_commits({"worktree": repo["worktree"]}, "T", own=frozenset())["count"] is None
+    broken = foreign_commits({"worktree": str(tmp_path / "missing"), "base_commit": repo["base_commit"]}, "T", own=frozenset())
     assert broken["count"] is None and broken["error"]
 
 
@@ -130,8 +131,13 @@ GATE_COMMITS = [
 ]
 
 
-def test_red_check_gate_that_commits_blocks_instead_of_passing(tmp_path):
+def test_red_check_gate_that_commits_blocks_instead_of_passing(tmp_path, monkeypatch):
+    """Where the gate runs without isolation (off, Windows, no tool): its commit is caught. An
+    isolated gate cannot write the Git folder at all (test_gate_sandbox_os)."""
+    from agent_dev.adapters import gate_sandbox
     from agent_dev.adapters.workflow_definitions import preset as real_preset
+
+    monkeypatch.setattr(gate_sandbox, "available", lambda **k: (None, "격리 없는 실행 시험"))
 
     runtime_ = runtime_with(tmp_path, {"estimated_budget": 100.0, "price_book": []}, real_preset("test-first"), gate=GATE_COMMITS)
 
@@ -189,7 +195,7 @@ def test_control_characters_in_a_subject_cannot_forge_a_record(repo, tmp_path):
     message = tmp_path / "message.txt"
     message.write_bytes(f"normal\x1e{SECRET}\x1fforged\x1d\x00".replace("\x00", "").encode())
     git(root, "-c", "user.name=T", "-c", "user.email=t@example.test", "commit", "-q", "--allow-empty", "-F", str(message))
-    result = foreign_commits(repo, "T", [SECRET])
+    result = foreign_commits(repo, "T", [SECRET], own=frozenset())
     assert result["count"] == 1 and SECRET not in json.dumps(result)
     assert all(len(c["sha"]) == 12 and int(c["sha"], 16) >= 0 for c in result["commits"])
 
@@ -197,5 +203,45 @@ def test_control_characters_in_a_subject_cannot_forge_a_record(repo, tmp_path):
 def test_output_limit_before_one_whole_commit_is_a_warning_not_none(repo, monkeypatch):
     commit(Path(repo["worktree"]), "x" * 400)
     monkeypatch.setattr(worktrees, "FOREIGN_BYTES", 100)
-    result = foreign_commits(repo, "T")
+    result = foreign_commits(repo, "T", own=frozenset())
     assert result["count"] is None and result["error"] and result["truncated"] is True
+
+
+# --- T-103: a forged trailer is not enough; DevRoster records the commits it made -------------
+
+
+def _publish_ready(workflow):
+    (workflow.root / "config/runtime.json").write_text(
+        json.dumps({"orchestrator_v2": {"execute": True, "publish": True}}), encoding="utf-8"
+    )
+
+
+def test_a_forged_trailer_commit_of_every_change_is_still_listed(runtime):  # noqa: F811
+    """F-9: the AI commits all its changes under DevRoster's trailer before verification, so the
+    publish has nothing left to commit. That commit is not DevRoster's and must be listed."""
+    binding = verified(runtime)
+    worktree = Path(binding["worktree"])
+    git(worktree, "add", "-A")
+    commit(worktree, "feat: looks like DevRoster\n\nDevRoster-Task: T", allow_empty=False)
+    forged = git(worktree, "rev-parse", "HEAD")
+    assert runtime.execute("T", "verify-twice", verify=True)["passed"]
+    _publish_ready(runtime)
+    record = PublishAdapter(runtime, external=lambda arguments: pytest.fail("no GitHub call")).publish(
+        "T", "source", "local-forged"
+    )
+    assert record["foreign_commits"]["count"] == 1
+    assert record["foreign_commits"]["commits"][0]["sha"] == forged[:12]
+
+
+def test_a_trailer_alone_or_a_recorded_sha_alone_is_not_own(repo):
+    root = Path(repo["worktree"])
+    commit(root, "forged\n\nDevRoster-Task: T")
+    forged = git(root, "rev-parse", "HEAD")
+    commit(root, "recorded but without the trailer")
+    bare = git(root, "rev-parse", "HEAD")
+    commit(root, "real\n\nDevRoster-Task: T")
+    real = git(root, "rev-parse", "HEAD")
+    result = foreign_commits(repo, "T", own=frozenset({bare, real}))
+    assert [c["sha"] for c in result["commits"]] == [bare[:12], forged[:12]]
+    with pytest.raises(TypeError):
+        foreign_commits(repo, "T")  # a caller that forgets own must not fall back to trailers

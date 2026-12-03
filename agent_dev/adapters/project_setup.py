@@ -11,7 +11,7 @@ import subprocess
 from pathlib import Path
 from typing import NoReturn
 
-from agent_dev.adapters import cli_auth, repository_trust
+from agent_dev.adapters import cli_auth, gate_sandbox, repository_trust
 from agent_dev.adapters.ai_providers import (
     API_PROVIDERS,
     CLI_PROVIDERS,
@@ -37,7 +37,7 @@ from agent_dev.adapters.project_roots import protected_root_problem
 from agent_dev.adapters.state.sqlite.database import Database
 from agent_dev.adapters.state.sqlite.store import WorkflowRepository
 from agent_dev.adapters.workspace_locator import locate, metadata, workspace_locations
-from agent_dev.core.io import atomic_json, private_directory
+from agent_dev.core.io import atomic_json, private_directory, replace_file
 from agent_dev.core.output_paths import slugify
 from agent_dev.core.storage_locations import EXTERNAL
 from agent_dev.domain.content import canonical, digest
@@ -114,7 +114,7 @@ def _restore_bytes(path, data):
             stream.write(data)
         if os.name != "nt":
             os.chmod(temporary, 0o600)
-        os.replace(temporary, path)
+        replace_file(temporary, path)
     except BaseException:
         Path(temporary).unlink(missing_ok=True)
         raise
@@ -293,7 +293,7 @@ class ProjectSetup:
         value["completion_mode"] = (
             ((profile or {}).get("completion") or {}).get("mode", "local") if registered else "local"
         )
-        value["verification_scope"] = (profile or {}).get("verification", {}).get("scope", "all")
+        gate_sandbox.read_settings(profile, value)  # verification_scope and _sandbox (T-60)
         value["drift_gate"] = gate_mode(profile or {})
         value["untrusted_repository"] = repository_trust.marked(profile or {})  # D-32
         value["usage_policy"] = (profile or {}).get("usage_policy")
@@ -436,7 +436,7 @@ class ProjectSetup:
             "root_problem",
             "test_paths",
             "document_paths",
-            "verification_scope",
+            "verification_scope", "verification_sandbox",
             "completion_mode",
             "drift_gate",
             "untrusted_repository",
@@ -570,7 +570,7 @@ class ProjectSetup:
                 "cwd",
                 "timeout_seconds",
                 "required",
-                "level",
+                "level", "network",
             }:
                 invalid("검증 명령 설정 형식을 확인해주세요.")
             level = command.get("level", "")
@@ -605,7 +605,7 @@ class ProjectSetup:
                     "cwd": (Path(prefix) / cwd).as_posix(),
                     "timeout_seconds": timeout,
                     "required": command.get("required", True),
-                    **({"level": level} if level else {}),
+                    **({"level": level} if level else {}), **gate_sandbox.network_field(command),
                 }
             )
         if not any(row["required"] for row in gates):
@@ -700,12 +700,7 @@ class ProjectSetup:
             **({"output_language": value["output_language"]} if value["output_language"] else {}),
             environment_keys=sorted([*secrets, *kept]),
         )
-        scope = value.get("verification_scope", "all")
-        if scope not in VERIFICATION_SCOPES:
-            invalid("검증 범위를 확인해주세요.")
-        value["verification_scope"] = scope
-        if scope != "all":
-            result["verification"]["scope"] = scope
+        gate_sandbox.save_settings(value, result, VERIFICATION_SCOPES)  # scope, isolation (T-60)
         mode = value.get("completion_mode", "local")
         if mode not in COMPLETION_MODES:
             invalid("작업 완료 방식을 확인해주세요.")

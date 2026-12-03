@@ -7,11 +7,12 @@ import re
 from typing import NoReturn
 
 from agent_dev.domain.errors import DomainError, ErrorCode
+from agent_dev.domain.json_schema import ANNOTATIONS, SUPPORTED, problems, schema_problems
 
 MODERN_PROTOCOLS = ("2026-07-28",)
 LEGACY_PROTOCOLS = frozenset({"2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"})
 MODERN_ERRORS = frozenset({-32020, -32021, -32022})
-CLIENT_INFO = {"name": "devroster", "version": "0.5.1"}
+CLIENT_INFO = {"name": "devroster", "version": "0.6.0"}
 MAX_BYTES = 2 * 1024 * 1024
 TOKEN = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+\Z")
 
@@ -226,3 +227,91 @@ def parameter_headers(bindings, arguments):
             invalid("MCP 헤더 입력 타입이 스키마와 일치하지 않습니다.")
         headers["Mcp-Param-" + name] = encode_header(value)
     return headers
+
+
+# ---- tool input schemas (T-59): domain/json_schema checks, this words it -------------------
+
+_NAME = re.compile(r"[A-Za-z$][A-Za-z0-9_$-]{0,39}\Z")
+_VALUE_WORDS = {
+    "type": "MCP 입력 타입/선택값을 확인해주세요.", "enum": "MCP 입력 타입/선택값을 확인해주세요.",
+    "const": "MCP 고정 입력값이 다릅니다.", "false": "MCP 도구 스키마가 이 입력을 허용하지 않습니다.",
+    "minItems": "MCP 배열 입력 개수를 확인해주세요.", "maxItems": "MCP 배열 입력 개수를 확인해주세요.",
+    "uniqueItems": "MCP 배열 입력에 같은 값이 있습니다.",
+    "minLength": "MCP 문자열 길이를 확인해주세요.", "maxLength": "MCP 문자열 길이를 확인해주세요.",
+    "range": "MCP 숫자 범위를 확인해주세요.", "multipleOf": "MCP 숫자 단위를 확인해주세요.",
+    "properties": "MCP 입력 필드 개수를 확인해주세요.",
+}  # fmt: skip
+STRING_LIMIT, ITEM_LIMIT = 8000, 1000  # product caps under any tool schema
+
+
+_KNOWN_RULES = SUPPORTED | ANNOTATIONS | {
+    "patternProperties", "dependentSchemas", "dependencies", "contains", "minContains", "maxContains",
+    "additionalItems", "unevaluatedProperties", "unevaluatedItems", "$dynamicRef", "$recursiveRef",
+}  # fmt: skip
+
+
+def _shown(name) -> str:
+    # A server picks field names: only short identifiers are repeated, so a name cannot carry a sentence.
+    return name if isinstance(name, str) and len(name) <= 24 and _NAME.match(name) else "(이름 생략)"
+
+
+def _rule(keyword) -> str:
+    return f"'{keyword}'" if keyword in _KNOWN_RULES else "알 수 없는 규칙"
+
+
+def _schema_message(problem) -> str:
+    if problem.kind == "limit":
+        return "MCP 도구 입력이나 입력 스키마가 너무 깊거나 복잡해 검사하지 못했습니다."
+    if problem.keyword == "$ref":
+        return "참조형($ref) 입력 스키마 중 DevRoster가 해석하지 못하는 참조가 있어 이 입력을 검사할 수 없습니다."
+    if problem.keyword == "schema":
+        return "이 도구의 입력 스키마 형식이 올바르지 않아 입력을 검사할 수 없습니다."
+    return (f"이 도구의 입력 스키마에 DevRoster가 지원하지 않거나 형식이 맞지 않는 규칙({_rule(problem.keyword)})이 있어 "
+            "이 입력을 검사할 수 없습니다. 연결을 다시 검사해도 같으면 이 도구 대신 다른 도구를 등록해주세요.")  # fmt: skip
+
+
+def validate_arguments(schema, value):
+    """Refuse ``value`` unless it fits the tool's input ``schema`` (every keyword of a node, the
+    supported subset only; ``pattern``/``format`` are not run)."""
+    found = problems(schema, value, limit=5, max_string=STRING_LIMIT, max_items=ITEM_LIMIT)
+    if not found:
+        return
+    first = found[0]
+    if first.kind != "value":
+        invalid(_schema_message(first), ErrorCode.CAPABILITY_UNAVAILABLE)
+    if first.keyword in {"required", "dependentRequired", "additionalProperties"}:
+        names = ", ".join(list(dict.fromkeys(_shown(p.path[-1]) for p in found if p.keyword == first.keyword and p.path))[:3])
+        lead = "MCP 도구에 알 수 없는 입력 필드입니다" if first.keyword == "additionalProperties" else "MCP 도구의 필수 입력값을 확인해주세요"
+        invalid(f"{lead}: {names}" if names else lead + ".")
+    invalid(_VALUE_WORDS.get(first.keyword, "MCP 입력값이 도구 스키마와 일치하지 않습니다."))
+
+
+def schema_refusal(schema) -> str | None:
+    """Why a tool's input schema cannot be used (for the connection check's notice), or None."""
+    found = schema_problems(schema)
+    if not found:
+        return None
+    first = found[0]
+    if first.keyword == "$ref":
+        return "참조 미지원"
+    if first.kind == "limit":
+        return "복잡도 한도"
+    if first.keyword == "schema":
+        return "스키마 형식 오류"
+    return f"'{first.keyword}' 규칙 미지원" if first.keyword in _KNOWN_RULES else "알 수 없는 규칙 미지원"
+
+
+def annotation_conflict(tool) -> str:
+    """Why a tool's own annotations contradict a read-only use, or '' (T-114).
+
+    Annotations come from the server and are untrusted: only explicit values that say the tool
+    writes or destroys count (readOnlyHint false, destructiveHint true); nothing here ever widens
+    what a connection may do. Missing or malformed annotations decide nothing."""
+    notes = tool.get("annotations") if isinstance(tool, dict) else None
+    if not isinstance(notes, dict):
+        return ""
+    if notes.get("destructiveHint") is True:
+        return "서버가 이 도구를 삭제·변경하는 도구(destructiveHint)로 표시합니다."
+    if notes.get("readOnlyHint") is False:
+        return "서버가 이 도구를 읽기 전용이 아니라고(readOnlyHint=false) 표시합니다."
+    return ""

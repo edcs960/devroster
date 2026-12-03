@@ -276,3 +276,79 @@ def test_console_quick_preview_checks_the_quick_graph_not_the_project_workflow(t
     console = AgentConsole(runtime.root)
     value = console.preview({"operation": "task.quick", "fields": {"module": "source", "title": "버튼 오류", "source": "반응 없음"}, "options": {}})
     assert value["price_warnings"] == [{"provider": "exaone_api", "model": "K-EXAONE"}]
+
+
+# --- T-103: the isolation line on the approval screen -----------------------------------------
+
+from agent_dev.adapters import gate_sandbox
+
+
+def _isolation(workspace, mode, network_name="e2e"):  # noqa: F811
+    repo = workspace[1]
+    row = repo.db.rows("SELECT content_json FROM project_profile_versions ORDER BY version DESC LIMIT 1")[0]
+    version = repo.db.rows("SELECT version FROM projects WHERE id='P1'")[0]["version"]
+    profile = json.loads(row["content_json"])
+    verification = dict(profile.get("verification") or {}, sandbox=mode)
+    commands = [dict(c) for c in verification.get("commands") or []]
+    commands.append({"name": network_name, "command": ["python", "-c", "pass"], "network": True})
+    verification["commands"] = commands
+    repo.revise_profile("P1", dict(profile, verification=verification), version)
+
+
+@pytest.mark.parametrize(
+    ("mode", "tool", "warned"),
+    [("require", None, True), ("prefer", None, False), ("prefer", "sandbox-exec", False), ("off", None, True)],
+)
+def test_console_plan_preview_says_what_isolation_this_computer_gives(monkeypatch, workspace, mode, tool, warned):  # noqa: F811
+    monkeypatch.setattr(gate_sandbox, "available", lambda **k: (tool, "" if tool else "시험용 이유"))
+    _isolation(workspace, mode)
+    _first, result = prepared(workspace)
+    console = AgentConsole(workspace[0])
+    value = console.preview({"operation": "plan.approve", "fields": {"plan_id": result["plan_id"]}, "options": {}})
+    line = [note for note in value["notes"] if note.startswith("검증 격리:")]
+    assert len(line) == 1 and "네트워크 허용 명령: e2e" in line[0]
+    assert ("sandbox_warning" in value) is warned
+    if mode == "require":
+        assert "'필수'" in value["sandbox_warning"] and "시험용 이유" in value["sandbox_warning"]
+    if mode == "prefer" and not tool:
+        assert "격리 없이 실행됩니다(시험용 이유)" in line[0]
+    other = console.preview({"operation": "preset.list", "fields": {}, "options": {}})
+    assert "sandbox_warning" not in other and not any(n.startswith("검증 격리:") for n in other.get("notes", []))
+
+
+def test_console_names_are_masked_and_a_failing_check_never_blocks_the_preview(monkeypatch, workspace):  # noqa: F811
+    monkeypatch.setattr(gate_sandbox, "available", lambda **k: (None, "시험용 이유"))
+    _isolation(workspace, "require", network_name="deploy-sandbox-secret-31")
+    _first, result = prepared(workspace)
+    console = AgentConsole(workspace[0])
+    console.secrets = ("deploy-sandbox-secret-31",)
+    value = console.preview({"operation": "plan.approve", "fields": {"plan_id": result["plan_id"]}, "options": {}})
+    assert "deploy-sandbox-secret-31" not in json.dumps(value, ensure_ascii=False)
+    monkeypatch.setattr(gate_sandbox, "available", lambda **k: (_ for _ in ()).throw(OSError("probe broke")))
+    quiet = console.preview({"operation": "plan.approve", "fields": {"plan_id": result["plan_id"]}, "options": {}})
+    assert "sandbox_warning" not in quiet and not any(n.startswith("검증 격리:") for n in quiet["notes"])
+
+
+def test_an_override_that_touches_isolation_gets_no_line(workspace):  # noqa: F811
+    db = workspace[1].db
+    forged = approval_prices.sandbox_preview(db, profile={}, override={"verification": {"sandbox": "off"}})
+    assert forged == {"note": "", "warning": ""}  # the approval refuses it; never preview a forged "off"
+    assert approval_prices.sandbox_preview(db, profile={"verification": {"sandbox": "loose"}}) == forged
+
+
+def test_console_quick_preview_has_the_isolation_line(tmp_path, monkeypatch):
+    from test_budget_pause import runtime_with
+
+    monkeypatch.setattr(gate_sandbox, "available", lambda **k: (None, "시험용 이유"))
+    runtime = runtime_with(tmp_path, None)
+    row = runtime.store.db.rows("SELECT content_json FROM project_profile_versions ORDER BY version DESC LIMIT 1")[0]
+    profile = json.loads(row["content_json"])
+    profile["verification"] = dict(profile.get("verification") or {}, sandbox="require")
+    version = runtime.store.db.rows("SELECT version FROM projects WHERE id='P'")[0]["version"]
+    runtime.store.revise_profile("P", profile, version)
+    value = AgentConsole(runtime.root).preview(
+        {"operation": "task.quick", "fields": {"module": "source", "title": "버튼 오류", "source": "반응 없음"}, "options": {}}
+    )
+    assert "'필수'" in value["sandbox_warning"]
+    assert any(note.startswith("검증 격리: 필수 · 이 컴퓨터: 격리 없이") for note in value["notes"])
+

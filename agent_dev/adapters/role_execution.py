@@ -3,6 +3,7 @@
 import subprocess
 from pathlib import Path
 
+from agent_dev.core.io import replace_file
 from agent_dev.domain.content import content_digest
 from agent_dev.domain.errors import DomainError, ErrorCode
 from agent_dev.domain.role_policy import REVERTS, listed, path_refusal, validate_changes
@@ -440,7 +441,7 @@ def _put_back(root, tree, relative, mode):
             entry = _git(root, "ls-tree", tree, "--", relative).stdout.split()
             mode = 0o755 if entry and entry[0] == "100755" else 0o644
         os.chmod(temporary, mode)
-        os.replace(temporary, path)
+        replace_file(temporary, path)
     except BaseException:
         Path(temporary).unlink(missing_ok=True)
         raise

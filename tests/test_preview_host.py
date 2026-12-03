@@ -71,7 +71,7 @@ def git(root, *args):
 
 
 @pytest.fixture
-def preview(tmp_path):
+def preview(tmp_path, tmp_path_factory):
     source = tmp_path / "source"
     (source / "src").mkdir(parents=True)
     (source / "src/app.py").write_text("x = 1\n", encoding="utf-8")
@@ -80,7 +80,8 @@ def preview(tmp_path):
     git(source, "-c", "user.name=T", "-c", "user.email=t@example.test", "commit", "-qm", "base")
     app = tmp_path / "fixture_app.py"
     app.write_text(APP, encoding="utf-8")
-    port, pidfile = free_port(), tmp_path / "pids.txt"
+    # Not beside the repository: an isolated service may not write next to it (T-108).
+    port, pidfile = free_port(), tmp_path_factory.mktemp("preview-pids") / "pids.txt"
     services = [
         {"id": "web", "module": "source", "argv": [sys.executable, str(app), str(port), str(pidfile)], "port": port, "readiness_path": "/health", "startup_timeout": 20},
         {"id": "moved", "module": "source", "argv": [sys.executable, str(app), str(port), str(pidfile)], "port": port, "readiness_path": "/redirect", "startup_timeout": 5},

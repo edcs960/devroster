@@ -150,13 +150,16 @@ class LocalWeb:
         except sqlite3.Error:
             # A database failure must still answer; a dropped connection reaches the page as a
             # bare "Failed to fetch". Details stay in the server log, not in the response.
-            logging.getLogger(__name__).exception("Database error while handling %s", handler.path)
+            logging.getLogger(__name__).exception("Database error while handling %s", urlsplit(handler.path).path)
             send(
                 handler,
                 {"error": "작업 데이터를 읽지 못했습니다. 앱을 다시 시작한 뒤 다시 시도하세요."},
                 status=503,
             )
         except OSError:
+            # Same as above: the cause (e.g. a Windows sharing violation) goes to the log only, and
+            # only the path — a query can carry an OAuth code or state.
+            logging.getLogger(__name__).exception("File error while handling %s", urlsplit(handler.path).path)
             send(handler, {"error": "파일/서버 접근에 실패했습니다."}, status=503)
 
 

@@ -15,6 +15,7 @@ import uuid
 from pathlib import Path
 from typing import Any, NoReturn
 
+from agent_dev.adapters import own_commits
 from agent_dev.adapters.command_line import dispatch, parser
 from agent_dev.adapters.state.sqlite.database import Database
 from agent_dev.adapters.state.sqlite.safety import ExecutionSafety
@@ -493,7 +494,7 @@ class AgentConsole:
             ),
             "notes": ["기존 서비스의 승인·스냅샷·검증 조건이 그대로 적용됩니다."],
         }
-        price_check, trust_check = None, ""
+        price_check, trust_check, sandbox_check = None, "", None
         if op["namespace"] == "backup":
             from agent_dev.adapters.backup import EXCLUDED, physical_sources
 
@@ -540,6 +541,10 @@ class AgentConsole:
                 Database(self.db_path, read_only=True), profile=json.loads(row["content_json"]) if row else {},
                 override={"workflow": {"document": plan["graph"]}}, project_id=plan["project_id"],
             )  # fmt: skip
+            sandbox_check = approval_prices.sandbox_preview(
+                Database(self.db_path, read_only=True), profile=json.loads(row["content_json"]) if row else {},
+                override={"workflow": {"document": plan["graph"]}},
+            )  # fmt: skip
             result["notes"] = [
                 "확인하면 아래 설계와 작업 1개짜리 계획을 만들고, 이 확인을 설계·계획 승인으로 기록한 뒤 바로 실행합니다.",
                 "흐름: " + " → ".join(plan["role_names"]) + " → 검증 (" + (", ".join(plan["verification_gates"]) or "검증 명령 없음") + ")",
@@ -552,12 +557,17 @@ class AgentConsole:
             if isinstance(plan_id, str) and self.db_path.is_file():
                 price_check = approval_prices.preview_plan(Database(self.db_path, read_only=True), plan_id)
                 trust_check = approval_prices.trust_preview(Database(self.db_path, read_only=True), plan_id)
+                sandbox_check = approval_prices.sandbox_preview(Database(self.db_path, read_only=True), plan_id)
         if price_check is not None:  # D-03: a warning only; the approval stays available.
             from agent_dev.adapters import approval_prices
 
             result.update(redact(approval_prices.annotate({}, price_check), self.secrets))
         if trust_check:  # D-32: a warning only, like the price
             result["trust_warning"] = trust_check
+        if sandbox_check and sandbox_check["note"]:  # T-103: what isolation this computer gives
+            result["notes"].append(redact(sandbox_check["note"], self.secrets))  # names are user text
+            if sandbox_check["warning"]:
+                result["sandbox_warning"] = redact(sandbox_check["warning"], self.secrets)
         if op["id"] == "task.publish":
             result["notes"].append(
                 "선택한 저장소에 게시합니다. 프로젝트 게시 권한과 검증 완료 조건이 필요합니다."
@@ -575,13 +585,14 @@ class AgentConsole:
         if not isinstance(task_id, str) or not isinstance(repository, str) or not self.db_path.is_file():
             return ""
         try:
-            snapshot = WorkflowRepository(Database(self.db_path, read_only=True)).snapshot(task_id)
+            database = Database(self.db_path, read_only=True)
+            snapshot = WorkflowRepository(database).snapshot(task_id)
         except DomainError:
             return ""
         binding = snapshot["resolved"].get("repositories", {}).get(repository)
         if not isinstance(binding, dict) or not binding.get("worktree"):
             return ""
-        found = foreign_commits(binding, task_id, self.secrets)
+        found = foreign_commits(binding, task_id, self.secrets, own=own_commits.shas(database, task_id))
         if found.get("error"):
             return f"작업 브랜치 커밋을 확인하지 못했습니다: {found['error']}"
         if not found["count"]:

@@ -8,7 +8,14 @@ from agent_dev.domain.errors import DomainError
 @pytest.mark.parametrize('provider', [p for p in catalog() if p['operations']], ids=lambda p:p['id'])
 def test_catalog_read_fixture_and_unknown_write_denied(tmp_path, monkeypatch, provider):
     monkeypatch.setattr('agent_dev.adapters.integrations.remote_address', lambda *a, **kw: None)
-    monkeypatch.setattr('agent_dev.adapters.integrations.shutil.which', lambda cmd: '/installed/'+cmd)
+    # A real installed file: the launch confirmation covers its contents (T-114).
+    installed = tmp_path / 'installed'
+    installed.mkdir(exist_ok=True)
+    def which(cmd, _dir=installed):
+        path = _dir / cmd
+        path.write_text('#!/bin/sh\n', encoding='utf-8') if not path.exists() else None
+        return str(path)
+    monkeypatch.setattr('agent_dev.adapters.launch_identity.shutil.which', which)
     monkeypatch.setattr(Integrations, '_credentials', lambda *a: 'fixture-token')
     operation = next(name for name in provider['operations'] if name != 'execute_sql')
 

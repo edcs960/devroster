@@ -2,18 +2,20 @@
 
 import os
 import re
-import shutil
 import time
 from pathlib import Path
 from typing import Any, NoReturn
 from urllib.parse import unquote, urlencode, urlsplit
 
+from agent_dev.adapters import launch_identity, trust_approvals
 from agent_dev.adapters.environment import read_environment, validate_key
 from agent_dev.adapters.integration_catalog import catalog, provider
 from agent_dev.adapters.integration_store import IntegrationStore
 from agent_dev.adapters.mcp_client import McpClient, remote_address
+from agent_dev.domain import launch_policy
 from agent_dev.domain.content import canonical, digest, redact
 from agent_dev.domain.errors import DomainError, ErrorCode
+from agent_dev.domain.mcp_protocol import annotation_conflict, schema_refusal, validate_arguments
 
 IDENTIFIER = re.compile(r"[a-zA-Z][a-zA-Z0-9_-]{0,79}")
 FIELDS = {
@@ -59,78 +61,13 @@ def invalid(message, code=ErrorCode.INVALID_INPUT) -> NoReturn:
     raise DomainError(code, message)
 
 
-def validate_arguments(schema, value, depth=0):
-    """Validate the safe JSON-schema subset and refuse unsupported constraints."""
-    if depth > 12 or not isinstance(schema, dict):
-        invalid("MCP 입력 스키마를 지원하지 않습니다.")
-    if "$ref" in schema:
-        invalid("참조형 입력 스키마는 도구 권한 매핑 전에 정규화해주세요.")
-    alternatives = schema.get("anyOf") or schema.get("oneOf")
-    if alternatives:
-        matches = 0
-        for option in alternatives:
-            try:
-                validate_arguments(option, value, depth + 1)
-                matches += 1
-            except DomainError:
-                pass
-        if not matches or "oneOf" in schema and matches != 1:
-            invalid("MCP 입력값이 도구 스키마와 일치하지 않습니다.")
-        return
-    kind = schema.get("type")
-    if isinstance(kind, list):
-        for item in kind:
-            try:
-                validate_arguments(dict(schema, type=item), value, depth + 1)
-                return
-            except DomainError:
-                pass
-        invalid("MCP 입력 타입을 확인해주세요.")
-    good = {
-        "object": isinstance(value, dict),
-        "array": isinstance(value, list),
-        "string": isinstance(value, str),
-        "boolean": isinstance(value, bool),
-        "integer": isinstance(value, int) and not isinstance(value, bool),
-        "number": isinstance(value, (int, float)) and not isinstance(value, bool),
-        "null": value is None,
-    }
-    if kind and not good.get(kind, False) or "enum" in schema and value not in schema["enum"]:
-        invalid("MCP 입력 타입/선택값을 확인해주세요.")
-    if "const" in schema and value != schema["const"]:
-        invalid("MCP 고정 입력값이 다릅니다.")
-    if isinstance(value, dict):
-        properties = schema.get("properties", {})
-        if any(key not in value for key in schema.get("required", [])):
-            invalid("MCP 도구의 필수 입력값을 확인해주세요.")
-        for key, item in value.items():
-            if key in properties:
-                validate_arguments(properties[key], item, depth + 1)
-            elif schema.get("additionalProperties") is False:
-                invalid("MCP 도구에 알 수 없는 입력 필드입니다.")
-    elif isinstance(value, list):
-        if len(value) > min(schema.get("maxItems", 1000), 1000) or len(value) < schema.get(
-            "minItems", 0
-        ):
-            invalid("MCP 배열 입력 개수를 확인해주세요.")
-        for item in value:
-            validate_arguments(schema.get("items", {}), item, depth + 1)
-    elif isinstance(value, str):
-        if len(value) > min(schema.get("maxLength", 8000), 8000) or len(value) < schema.get(
-            "minLength", 0
-        ):
-            invalid("MCP 문자열 길이를 확인해주세요.")
-        if "pattern" in schema and not re.search(schema["pattern"], value):
-            invalid("MCP 문자열 형식을 확인해주세요.")
-    elif (
-        isinstance(value, (int, float))
-        and not isinstance(value, bool)
-        and (
-            value < schema.get("minimum", float("-inf"))
-            or value > schema.get("maximum", float("inf"))
-        )
-    ):
-        invalid("MCP 숫자 범위를 확인해주세요.")
+def unusable_notice(schemas) -> str:
+    """The tools whose input schema DevRoster cannot check (they are refused when called, T-59)."""
+    refused = [(name, why) for name, schema in sorted(schemas.items()) if (why := schema_refusal(schema))]
+    if not refused:
+        return ""
+    shown = ", ".join(f"{name if len(name) <= 60 else name[:60] + '…'}({why})" for name, why in refused[:3])
+    return f" 일부 입력이 거부될 수 있는 도구: {shown}" + (f" 외 {len(refused) - 3}개." if len(refused) > 3 else ".")
 
 
 class Integrations:
@@ -233,8 +170,9 @@ class Integrations:
         elif row["transport"] == "stdio":
             if not row["command"] and row["enabled"]:
                 invalid("설치된 MCP 실행 파일과 인수가 필요합니다.")
-            if row["command"] and Path(row["command"][0]).name in {"npx", "uvx", "pip", "npm", "curl", "sh", "bash"}:
-                invalid("실행 중 설치/쉘 실행 대신 설치된 MCP 실행 파일을 등록해주세요.")
+            reason = launch_policy.blocked(row["command"]) if row["command"] else ""
+            if reason:
+                invalid(reason)
         else:
             invalid("지원되는 MCP 연결 방식이 아닙니다.")
         if provider_id == "figma" and row["transport"] == "api":
@@ -315,61 +253,76 @@ class Integrations:
                 raise
             return ""
 
-    def launch(self, key):
+    def launch(self, key, fresh=False):
         """What starting this stdio connection runs here, for the user to confirm.
 
-        The name check in ``connection_row`` only steers people away from install-on-run
-        launchers; it cannot tell a safe program from ``python3 -c``. The boundary is this:
-        a stdio server starts only after the user confirmed the resolved executable, its
-        arguments and the environment names it receives. Any change to them asks again.
+        The command table (domain.launch_policy) only steers people away from install-on-run
+        launchers, shells and wrappers; it cannot tell a safe program from ``python3 -c``. The
+        boundary is this: a stdio server starts only after the user confirmed the resolved
+        executable, its contents and those of script arguments, its arguments and the
+        environment names it receives (T-114). Any change asks again. ``fresh`` measures the
+        files anew (right before a launch); listings may reuse a measurement of unchanged files.
         """
         row = key if isinstance(key, dict) else self.show(key)
         if row.get("transport") != "stdio" or not row.get("command"):
             invalid("로컬 실행(stdio) 연결만 실행 확인이 필요합니다.")
-        program = row["command"][0]
-        if os.path.isabs(program):
-            found = program if os.path.isfile(program) else ""
-        elif os.sep in program or (os.altsep and os.altsep in program):
-            candidate = Path(self.root) / program
-            found = str(candidate) if candidate.is_file() else ""
-        else:
-            found = shutil.which(program) or ""
-        executable = os.path.abspath(found) if found else ""
-        subject = {
-            "executable": executable,
-            "command": list(row["command"]),
-            "environment_keys": sorted(row["environment_keys"]),
-        }
+        measured = launch_identity.measure(self.root, row["command"], fresh)
+        executable = measured["executable"]
+        base = {"executable": executable, "command": list(row["command"]), "environment_keys": sorted(row["environment_keys"])}
+        value = digest(dict(base, v=2, content=measured["content"], scripts=measured["scripts"]))
         from agent_dev.adapters import workspace_trust
 
-        value = digest(subject)
+        stored = workspace_trust.command_approval_item(self.store.config, row["id"])
+        blocked = launch_policy.blocked(row["command"], measured["real_path"])
+        usable = bool(executable) and not blocked and not measured["problem"]
+        # Confirmed before T-114 (no contents in the digest): accepted, recorded at the first launch (U2).
+        legacy = usable and bool(stored) and stored.get("digest") == digest(base) and not stored.get("base")
         return {
             "id": row["id"],
             "name": row["name"],
             "executable": executable,
-            "real_path": os.path.realpath(executable) if executable else "",
+            "real_path": measured["real_path"],
             "arguments": list(row["command"][1:]),
-            "environment_keys": subject["environment_keys"],
+            "environment_keys": base["environment_keys"],
+            "fingerprint": measured["content"][:12],
+            "scripts": [[path, value_[:12]] for path, value_ in measured["scripts"]],
             "digest": value,
+            "base": digest(base),
             "found": bool(executable),
-            "approved": bool(executable)
-            and workspace_trust.command_approval(self.store.config, row["id"]) == value,
+            "blocked": blocked,
+            "problem": measured["problem"],
+            "content_changed": usable and bool(stored) and stored.get("base") == digest(base) and stored.get("digest") != value,
+            "legacy": legacy,
+            "approved": usable and (stored.get("digest") == value or legacy),
         }
+
+    def launch_scan(self, key):
+        """safe-anything warnings on this launch command, for the confirmation only (T-63 1b):
+        never part of the launch digest or the approval."""
+        from agent_dev.adapters import security_scan
+
+        row = key if isinstance(key, dict) else self.show(key)
+        launch = self.launch(row)
+        workspace = str(Path(self.store.config).resolve())
+        locations, forbidden = security_scan.boundary(self.store.config)
+        return security_scan.cached_scan(workspace, "launch", row["id"], launch["digest"],
+                                         lambda staged: security_scan.add_mcp(staged, [row]),
+                                         locations=locations, forbidden=forbidden)  # fmt: skip
 
     def approve_launch(self, key, digest_value, actor="local-user"):
 
-        launch = self.launch(key)
+        launch = self.launch(key, fresh=True)
         if not launch["found"]:
             invalid("MCP 실행 파일을 찾을 수 없습니다. 먼저 설치하거나 경로를 확인해주세요.")
+        if launch["blocked"] or launch["problem"]:
+            invalid(launch["blocked"] or launch["problem"])
         if digest_value != launch["digest"]:
             invalid(
                 "확인한 뒤에 실행 명령이 바뀌었습니다. 다시 열어 확인해주세요.",
                 ErrorCode.STALE_VERSION,
             )
-        from agent_dev.adapters import trust_approvals
-
-        trust_approvals.approve_command(self.store.config, launch["id"], launch["digest"], actor)
-        return self.launch(key)
+        trust_approvals.approve_command(self.store.config, launch["id"], launch["digest"], actor, launch["base"])
+        return self.launch(key, fresh=True)
 
     def _require_trust(self, row):
         """A project's own connection came with its settings: a stdio command to run, or an address
@@ -381,9 +334,29 @@ class Integrations:
                 self.store.config, "MCP 서버 실행" if row.get("transport") == "stdio" else "MCP 연결 사용"
             )
 
+    def _annotations(self, row, tools):
+        """A custom connection declares its tools read-only: refuse a tool its server marks as
+        writing (T-114). Catalog providers' tools are reviewed with the catalog, not judged here."""
+        if row.get("provider") != "custom":
+            return
+        used = {op["tool"] for op in row.get("operations", {}).values()}
+        conflicts = [f"{tool.get('name')}: {reason}" for tool in tools if isinstance(tool, dict)
+                     and tool.get("name") in used and (reason := annotation_conflict(tool))]  # fmt: skip
+        if conflicts:
+            invalid("읽기 도구로 등록한 도구를 서버가 쓰기 도구로 표시해 쓰지 않습니다. " + "; ".join(conflicts[:3]),
+                    ErrorCode.POLICY_VIOLATION)  # fmt: skip
+
     def _client(self, row, timeout=30):
         self._require_trust(row)
-        if row.get("transport") == "stdio" and not self.launch(row)["approved"]:
+        launch = self.launch(row, fresh=True) if row.get("transport") == "stdio" else None
+        if launch and launch["approved"] and launch["legacy"]:
+            # U2: the earlier confirmation moves to this measurement, only if no one changed it since.
+            moved = trust_approvals.approve_command(self.store.config, launch["id"], launch["digest"], "migration:T-114",
+                                                    launch["base"], expected=launch["base"])  # fmt: skip
+            launch = dict(launch, approved=moved)
+        if launch and (launch["blocked"] or launch["problem"]):
+            invalid(launch["blocked"] or launch["problem"])
+        if launch and not launch["approved"]:
             raise DomainError(
                 ErrorCode.APPROVAL_REQUIRED,
                 "이 MCP 서버가 실제로 실행할 명령을 아직 확인하지 않았습니다. 외부 도구 연결 "
@@ -391,12 +364,14 @@ class Integrations:
                 "인수를 확인해주세요.",
             )
         values = read_environment(self.store.config, keys=row["environment_keys"])
-        config = dict(
+        config: dict[str, Any] = dict(
             row,
             _environment={
                 key: values.get(key, os.environ.get(key, "")) for key in row["environment_keys"]
             },
         )
+        if launch:
+            config["_executable"] = launch["executable"]  # run exactly what was measured (T-114)
         return self.client_factory(config, credential=self._credentials(row), cwd=self.root, timeout=timeout)
 
     def check(self, key, *, operation="", arguments=None, scope=""):
@@ -421,8 +396,12 @@ class Integrations:
                 "auth_required",
                 "지원 MCP 클라이언트 인증을 확인하거나 Figma REST 연결을 선택해주세요.",
             )
+        elif row["transport"] == "stdio" and self.launch(row)["blocked"]:  # before any install advice
+            state, message = "error", self.launch(row)["blocked"]
         elif row["transport"] == "stdio" and not self.launch(row)["found"]:
             state, message = "installation_required", "MCP 실행 파일을 먼저 설치해주세요."
+        elif row["transport"] == "stdio" and self.launch(row)["problem"]:
+            state, message = "error", self.launch(row)["problem"]
         elif row["transport"] == "stdio" and not self.launch(row)["approved"]:
             state = "approval_required"
             message = (
@@ -462,6 +441,7 @@ class Integrations:
                 }
                 row["tool_schemas"] = selected
                 row["schema_digest"] = digest(selected)
+                self._annotations(row, tools)  # a custom read declaration the server contradicts
                 state, message = (
                     "partial",
                     "연결 및 도구 목록 확인 완료. 실제 읽기 검사를 실행해주세요.",
@@ -472,6 +452,7 @@ class Integrations:
                     )
                 if row.get('protocol_version'):
                     message += f" MCP {row['protocol_version']} ({row['protocol_era']})."
+                message += unusable_notice(selected)
                 row.update(state=state, checked_at=time.time(), message=message)
                 self.store.save(row, row["version"])
                 if operation:
@@ -481,7 +462,7 @@ class Integrations:
                         state="ready", checked_at=time.time(), message=(
                             "등록 범위의 실제 읽기 성공" +
                             (f" MCP {row['protocol_version']} ({row['protocol_era']})."
-                             if row.get('protocol_version') else '')
+                             if row.get('protocol_version') else '') + unusable_notice(row.get("tool_schemas", {}))
                         ),
                         last_read_digest=bundle["artifact_digest"]
                     )
@@ -606,7 +587,9 @@ class Integrations:
             content = self._figma(row, scope, operation, args, timeout_seconds)
         else:
             with self._client(row, timeout_seconds) as client:
+                client.tool_guard = lambda tool: self._annotations(row, [tool])  # on a refreshed list too
                 tools = client.tools()
+                self._annotations(row, tools)
                 schemas = {
                     t["name"]: t.get("inputSchema", {"type": "object"})
                     for t in tools

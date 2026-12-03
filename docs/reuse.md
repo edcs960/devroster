@@ -1,6 +1,6 @@
 # 다른 프로젝트에서 사용하기
 
-DevRoster 0.5.1. Python 3.11+와 Git을 사용하는 로컬 개발 프로젝트용이다. 기본 명령은 `devroster`이고 `fa`·`agent-dev`는 같은 명령의 별칭이다. 특정 도메인의 역할 파일이나 폴더 구조를 요구하지 않는다.
+DevRoster 0.6.0. Python 3.11+와 Git을 사용하는 로컬 개발 프로젝트용이다. 기본 명령은 `devroster`이고 `fa`·`agent-dev`는 같은 명령의 별칭이다. 특정 도메인의 역할 파일이나 폴더 구조를 요구하지 않는다.
 
 **목차**
 
@@ -29,7 +29,7 @@ python -m venv .venv
 # macOS/Linux
 source .venv/bin/activate
 # Windows는 .venv/Scripts/activate 사용
-python -m pip install /path/to/devroster-0.5.1-py3-none-any.whl
+python -m pip install /path/to/devroster-0.6.0-py3-none-any.whl
 devroster init --root /path/to/my-project --name MyProject --preset python
 cd /path/to/my-project
 devroster doctor
@@ -45,7 +45,7 @@ devroster dashboard
 - 기존 wheel 설치를 업데이트할 때는 같은 버전의 실행 파일도 갱신되도록 다시 설치한다.
 
 ```sh
-python -m pip install --force-reinstall --no-deps /path/to/devroster-0.5.1-py3-none-any.whl
+python -m pip install --force-reinstall --no-deps /path/to/devroster-0.6.0-py3-none-any.whl
 ```
 
 **초기 상태**
@@ -180,7 +180,16 @@ devroster project profile MyProject .agent-dev/config/profile.json --json
 
 ### 내장 룰·역할·스킬
 
-운영 룰(`AGENTS.md`), 역할 15종, phase 지침, `dev-pipeline` 스킬(핸드오프 체크포인트 양식 포함), 프롬프트, 기본 `agents.json`·`pipeline.json`·프로젝트 프로필·문서 템플릿은 패키지(`agent_dev/defaults/`)에 내장되어 모든 설치에서 동일하게 적용된다.
+운영 룰(`AGENTS.md`), 기본 역할 스킬(`role_skills/`), 역할 15종, phase 지침, `dev-pipeline` 스킬, 프롬프트, 기본 `agents.json`·`pipeline.json`·프로젝트 프로필·문서 템플릿은 패키지(`agent_dev/defaults/`)에 내장되어 모든 설치에서 동일하게 적용된다.
+
+| 구성 | 프롬프트에 들어가는 방식 |
+|---|---|
+| 운영 룰(`AGENTS.md`) | 모든 역할이 받는 핵심만: 목적, 역할과 흐름, 공통 원칙, 판단 우선순위, 출력 규칙·위키 변경 제안. 실행 순서·권한처럼 DevRoster가 코드로 검사하는 규칙은 적지 않는다 |
+| 기본 역할 스킬 | `design-reference`(기획·UX/UI·디자이너·개발자·QA·리뷰어), `context-gathering`(아키텍트·DBA·개발자·테스트 자동화·보안), `evidence-check`(기획·FMEA 전문가·아키텍트·DBA: 1차 출처로 근거 확인, 요약 결론 2문장 + 근거, 확인 못 한 것은 역할 양식의 기존 항목에 '미해결') 세 개. 작업 승인 때 고정되고, 그 역할의 단계에만 본문과 함께 들어간다. 직접 추가한 역할은 받지 않는다(필요하면 `.ai/skills`) |
+| `dev-pipeline` 스킬 | 사람이 CLI를 직접 쓸 때의 대화형 자료. `SKILL.md`는 목적·참고 파일 표·입력 최소화·코드 수정 규칙·응답 형식·중단 조건만 두고(약 3KB), 상세는 `references/`에 둔다: 역할별 기준 `roles.md`, 시작 때 확인할 것 `context.md`, 작업 모드·피드백 루프 `modes.md`, 핸드오프 체크포인트 양식 `handoff-checkpoint.md`. DevRoster 실행 프롬프트에는 넣지 않는다(`roles: []`) |
+
+- 이 구성은 T-68([ADR 0012](adr/0012-core-rules-and-builtin-role-skills.md))부터다. 그 전에 승인한 작업은 승인 때 고정한 옛 운영 룰(핸드오프 양식 포함)을 그대로 쓴다.
+- `evidence-check`와 `dev-pipeline`의 `references/` 분리는 T-75([ADR 0013](adr/0013-three-level-skill-loading.md))부터다. 그 전에 승인한 작업은 `evidence-check`를 받지 않는다. 저장소에 이미 설치한 `dev-pipeline` 사본은 다시 설치할 때까지 '새 버전 있음'으로 보인다(직접 고친 사본은 그대로 둔다).
 
 - 프로젝트 폴더의 `AGENTS.md`, `agent/*.md`, `.agents/skills/` 파일은 읽지 않는다. 룰 변경은 패키지 업데이트로만 반영된다.
 - 프로젝트별 기준 문서 경로는 프로필의 `context_files`, `role_required_context`가 지정한다.
@@ -192,7 +201,7 @@ devroster project profile MyProject .agent-dev/config/profile.json --json
 
 | 구분 | 규칙 |
 |---|---|
-| **기본 역할 14종** | 내장 AGENTS.md 순서. 순서만 변경, 삭제 불가, 지시문 수정 불가 |
+| **기본 역할 14종** | 내장 기본 순서(`project_roles.CATALOG`). 순서만 변경, 삭제 불가, 지시문 수정 불가 |
 | **선택 역할 (FMEA Expert)** | 도메인 프로필 `fmea`면 기본 포함(항상 실행), `generic`이면 미포함. 직접 추가·삭제 가능. `generic`에서 추가하면 FMEA 위험이 감지된 작업에서만 실행 |
 | **추가 역할 (최대 20)** | 이름·지시문 직접 작성. 권한(읽기 전용/문서 작성/코드 수정)은 생성 시 고정 |
 
@@ -384,6 +393,30 @@ devroster upgrade --recover --json              # 중단된 journal이 있을 �
 - 검증된 ZIP은 복구 수단이며 bundle restore는 기존 승인 해제 정책을 따른다.
 - 지원하지 않는/newer workspace·schema는 거부한다.
 
+### 0.5.1에서 0.6.0으로 올릴 때
+
+올리기 전에 `devroster backup create /safe/pre-0.6.0.zip`으로 통합 백업을 만든다. **0.6.0에서 쓴 자료를 0.5.1로 되돌려 쓰는 것은 지원하지 않는다.** 0.6.0이 새로 쓰는 설정 항목·승인 기록·확인 기록을 0.5.1은 읽지 못하거나 다르게 읽을 수 있다.
+
+| 바뀌는 것 | 올린 뒤 | 0.5.1로 되돌리면 |
+|---|---|---|
+| 검증 격리 | **새로 승인하는 작업부터** 검증 명령(최종 검증, 흐름 중간의 검증 단계, 역할이 단계 도중에 돌리는 확인 명령), 작업 훅, DevRoster가 띄우는 미리보기 서비스를 격리해 실행한다. 기본값은 **우선 사용**이다. macOS는 `sandbox-exec`, Linux는 bubblewrap(설치 필요)을 쓰고, Windows는 격리하지 않는다. 격리할 수 없으면 '우선 사용'은 격리 없이 실행하고 결과 첫 줄에 이유를 남기며, '필수'는 명령을 실행하기 전에 멈춘다. 격리 실행은 외부 네트워크를 막으므로 의존성 설치·내려받기·외부 API가 필요한 검증 명령은 설정 → 개발·검증에서 그 명령의 **네트워크 허용**을 켠다(훅은 `hooks.json`에 `"network": true`를 적고 훅을 다시 승인). 0.5.1에서 승인한 작업은 승인된 그대로 격리 없이 실행된다. 기본값은 프로필에 저장하지 않아 기존 설정과 설정 신뢰는 그대로다([운영 가이드](operations.md#검증-격리)) Mockito 5의 inline mock maker(JVM 자기 연결)를 쓰는 Java 프로젝트는 macOS 격리 안에서 시험이 "Could not self-attach to current VM"으로 실패하므로, Mockito를 `-javaagent`로 붙인다([실행 안내](operations.md)) | 0.5.1에는 검증 격리가 없다. 격리 모드·네트워크 허용을 저장한 설정과 0.6.0에서 승인한 작업을 0.5.1이 읽는지는 확인하지 않았다 |
+| 홈 쓰기 차단과 프로젝트 격리 캐시 | 격리 실행은 홈 폴더, 홈 밖의 정해 둔 위치(패키지 관리자·앱 설치 위치, PATH에 있는 홈 밖 폴더 등), 홈 밖에 둔 저장소 옆 폴더에 쓰지 못한다. 도구 캐시·가상환경(npm·pnpm·yarn·uv·cargo·Gradle·Go·Maven 등)은 프로젝트별 격리 캐시(macOS `~/Library/Caches/DevRoster/sandbox/<키>`, Linux `$XDG_CACHE_HOME/devroster/sandbox/<키>`, 없으면 `~/.cache/devroster/sandbox/<키>`)로 돌리고, 처음 쓸 때 내 컴퓨터의 도구 캐시를 복사해 채운다. 네트워크가 꺼진 명령이 캐시에 없는 패키지를 받지 못해 실패하면 그 명령의 네트워크 허용을 한 번 켜서 채운다. 홈 폴더에 직접 쓰는 테스트는 임시 폴더를 쓰게 바꾼다. 격리 캐시는 작업 폴더를 정리해도 남으므로 `devroster worktree cache-clear --apply`로 비운다(`--apply` 없이는 위치만 보여 줌)([격리 때문에 실패할 때](operations.md#격리-때문에-실패할-때)) | 0.5.1에는 `worktree cache-clear`가 없다. 남은 격리 캐시 폴더는 직접 지운다 |
+| 다른 프로그램·시스템 서비스 | 격리 실행은 같은 컴퓨터에서 실행 중인 다른 프로그램과 시스템 서비스에 닿는 범위가 줄어든다. macOS에서는 작업 폴더·격리 캐시·프로젝트 전용 임시 폴더(`TMPDIR`이 가리킴) 밖의 유닉스 소켓, 다른 프로세스로 보내는 시그널, Apple Events·앱 열기·클립보드, 알려진 localhost 디버그 포트(네트워크 허용 명령에서도)를 쓰지 못한다. Linux에서는 명령마다 전용 `/tmp`·공유 메모리·IPC를 쓰고 알려진 시스템 소켓을 가린다. `/tmp` 경로를 직접 쓰거나 디버그 포트를 고정하거나 Docker·`open`·`pbcopy`를 쓰는 검증 명령은 실패할 수 있다. macOS의 Java 명령은 stderr에 `Picked up JAVA_TOOL_OPTIONS: …` 한 줄이 더 찍힌다 Linux 격리의 실제 동작은 공개 CI의 시험으로만 확인하며(이 안내를 쓸 때는 확인 전), 실제 Linux에서 쓰는 것은 확인하지 못했다. 두 OS 모두 홈 폴더 읽기는 막지 않고(비밀 경로 제외), 네트워크를 허용한 명령은 로컬 서비스에도 닿는다([README의 남은 위험](../README.md#남은-위험)) | - |
+| CPU 시간 상한 | 새로 승인한 작업의 검증·확인 명령과 작업 훅은 macOS·Linux에서 격리 설정과 관계없이 CPU 시간 상한(제한 시간 × 논리 CPU 수)을 받는다. 넘으면 검증 실패로 남으니, 정상 빌드가 걸리면 그 명령의 제한 시간을 늘린다 | - |
+| 하루 종량제 상한 | 프로젝트 설정 → 예상 비용에서 하루 상한을 정하면 `usage_policy.daily_cap`이 저장된다(정하지 않으면 저장하지 않아 설정이 바뀌지 않음). 저장하면 이미 승인한 작업에도 바로 적용된다. 예산을 처음 입력하면 '예산에 도달하면 멈추기'가 함께 켜진다(화면에서만, 이미 저장한 설정은 그대로)([하루 상한으로 멈췄을 때](operations.md#하루-상한으로-멈췄을-때)) | 이 항목이 있는 프로젝트 설정은 0.5.1이 알 수 없는 항목으로 거부한다. 되돌리기 전에 하루 상한을 비우고 저장한다. 승인 스냅샷에는 상한을 넣지 않으므로, 상한 때문에 작업의 승인 기록이 거부되지는 않는다 |
+| 같은 검사 실패 반복 | 새 실행 한도 `same_failure_limit`(기본 2). 흐름 안의 결정적 검사(필수 검증 명령·레드 체크·`after_edit` 훅)가 같은 출력으로 연속 실패하거나 수정 단계가 작업 폴더를 바꾸지 않으면 메모를 한 번 붙여 다시 시도하고, 그래도 같으면 `REPEATED_FAILURE`·`UNCHANGED_RETRY`로 멈춘다. 이미 승인한 작업에도 기본값으로 적용되며, 재진입 예산을 늘리지 않고 더 일찍 멈추게만 한다([실행 한도](#13-실행-한도와-사용량)) | 프로필에 `same_failure_limit`을 적었으면 0.5.1은 모르는 실행 한도로 거부한다. 적지 않아도 0.6.0에서 승인한 작업은 승인 기록에 이 값이 들어가, 0.5.1에서 `task explain`·`task usage`가 "Invalid execution limit keys."로 거부했다(실측). 0.5.1에서 승인한 작업은 그대로 열린다 |
+| 공통 AI 지침과 기본 역할 스킬 | 새로 승인하는 작업부터 모든 역할이 받는 공통 지침이 핵심만 남긴 짧은 지침으로 바뀌고, 절차는 기본 역할 스킬(`design-reference`·`context-gathering`·`evidence-check`)로 해당 역할의 단계에만 들어간다. 재발 방지 점검은 위키 항목이 있을 때만 들어간다. **이미 승인한 작업은 승인 때 고정한 옛 지침을 그대로 쓴다.** 저장소에 설치한 관리 스킬 사본을 직접 고쳤으면 동기화가 바꾸지 않고 '직접 수정됨'으로 보인다(`devroster skills sync --replace-modified`로 교체). 이미 설치한 `dev-pipeline` 사본은 다시 설치할 때까지 '새 버전 있음'으로 보인다([내장 룰·역할·스킬](#내장-룰역할스킬)) | 확인하지 않았다 |
+| 프로젝트 스킬 참고 파일(3단계 로딩) | 새로 승인하는 작업부터 프로젝트 스킬(`.ai/skills`)의 `references/` 참고 파일을 승인 때 내용 그대로 읽기 전용 사본으로 고정해, CLI 역할은 그 사본을 열어 읽고 API 도구에는 호출당 24KiB 안에서 함께 보낸다. 규칙(`.md`·`.txt`, 파일당 32KiB·스킬당 16개·합계 128KiB, 2단계 폴더, 링크·비밀값 없음) 밖의 파일은 빼고 설정 화면에 경고한다. 스킬의 `scripts/`는 실행하지 않고 역할에도 실행하지 말라고 지시한다(안내일 뿐 경계는 아님)([설정 가이드 8-1](setup-user-guide.md#8-1-프로젝트-ai-규칙스킬-ai)) | 확인하지 않았다 |
+| 스킬 잠금 | 새로 승인하는 작업은 승인 때 스킬 기준을 기록하고 AI 호출 전마다 확인한다. 작업 폴더의 `.ai/skills`가 바뀌면 `SKILLS_CHANGED`, 승인한 스킬 사본이나 카탈로그 스킬 캐시를 쓸 수 없으면 `SKILL_UNAVAILABLE`로 멈춘다. 의도한 변경이면 **이어서 실행**한다. 원본 프로젝트의 `.ai/skills`를 바꾸면 기록만 남고 진행 중인 작업은 승인 때 내용을 계속 쓴다. 그 전에 승인한 작업은 확인하지 않는다([스킬 확인으로 멈췄을 때](operations.md#스킬-확인으로-멈췄을-때)) | 확인하지 않았다 |
+| 역할 CLI와 스킬 폴더 | 역할을 실행하는 AI CLI는 저장소와 개인 홈의 스킬 폴더(`.agents/skills` 등)를 스스로 읽지 않는다. Codex는 실행 직전에 그 스킬을 끄는데, 설치된 Codex CLI가 이 설정을 지원하지 않으면 실행하지 않으므로("…Codex CLI를 업데이트해주세요.") Codex CLI를 업데이트한다. 스킬 폴더에 `SKILL.md`가 32개를 넘거나 너무 깊으면 Codex를 실행하지 않으니 정리한다([역할 실행과 스킬 폴더](operations.md#역할-실행과-스킬-폴더)) | - |
+| MCP 실행 확인 | 로컬 실행(stdio) MCP 연결의 실행 확인이 실행 파일과 인수로 준 스크립트 파일의 **내용**까지 묶인다. 같은 경로의 서버를 업데이트(brew·npm·pip 전역 업데이트 포함)하면 '실행 확인 필요'로 바뀌어 한 번 다시 확인한다. 0.5.1에서 확인한 연결은 다시 확인하지 않아도 되고, 처음 실제로 실행할 때 그 확인을 내용 기준 확인으로 옮긴다. 실행할 때 패키지를 내려받는 명령(`npx`·`uvx`·`bun x`·`python -m pip` 등, 버전을 고정해도), 셸, `curl`·`wget`, 감싸는 명령(`env`·`sudo`·`timeout`·`pnpm`·`yarn` 등), `git+`·`github:` 패키지 주소, `@sha256:`로 고정하지 않은 `docker run`은 **이미 저장된 연결도** 거부된다. 서버를 먼저 설치하고 설치된 실행 파일을 실행 명령으로 다시 등록한 뒤 확인한다([MCP 실행 확인](operations.md#mcp-실행-확인)) | 0.6.0에서 한 번 실행한 연결은 0.5.1이 확인 기록을 알아보지 못해 '실행 확인 필요'로 보인다(실측). 0.5.1에서 다시 확인하면 실행되고, 다시 0.6.0으로 열면 옛 확인으로 인정한다 |
+| AI 실행 실패 문구 | AI CLI·API 실행 실패가 원인(시간 초과·사용 한도·종료 신호·로그인·모델·네트워크·알 수 없음)별 한국어 문구와 다음 행동으로 나온다. 오류 코드와 재시도·대기 동작은 그대로이고, 도구가 낸 원문은 비밀값을 가린 실시간 로그에만 남는다 | - |
+| API 실행 | 워크플로 단계의 API 호출은 서버가 일시적으로 거절한 요청(429·5xx 등)을 그 호출의 제한 시간 안에서 최대 4번까지 보낸다(보낸 뒤 끊긴 요청은 다시 보내지 않음). `anthropic_api`는 호출마다 반복되는 앞부분에 프롬프트 캐시 표시를 붙이고, `/usage`에 캐시 적중률이 나온다 | - |
+
+- 작업 공간 형식(`engine_version` 0.3.0)과 DB schema(4)는 바뀌지 않으므로 `devroster upgrade`는 필요 없다. 0.5.1로 만든 작업 공간(신뢰한 설정, 파일에 둔 환경변수, MCP 연결 확인, 승인한 작업)을 0.6.0이 오류 없이 여는 것을 실측했다. 키체인에 둔 값과 Studio 명세는 이 실측에 넣지 않았다.
+- **이미 승인한 작업:** 0.5.1에서 승인한 작업은 그 승인 기록대로 검증 격리 없이, 그때의 공통 지침으로 이어서 실행한다. 새 기본값은 0.6.0에서 새로 승인하는 작업부터 적용된다.
+- 이번 버전에도 남은 위험이 있다. [README의 남은 위험](../README.md#남은-위험)을 확인하고 신뢰하는 저장소에서만 쓴다.
+
 ### 0.5.0에서 0.5.1로 올릴 때
 
 올리기 전에 `devroster backup create /safe/pre-0.5.1.zip`으로 통합 백업을 만든다. **0.5.1에서 쓴 자료를 0.5.0으로 되돌려 쓰는 것은 지원하지 않는다.** 0.5.1이 새로 쓰는 신뢰 기록·키체인 값·설정 항목을 0.5.0은 읽지 못하거나 다르게 읽을 수 있다.
@@ -423,7 +456,7 @@ devroster upgrade --recover --json              # 중단된 journal이 있을 �
 ## 13. 실행 한도와 사용량
 
 ```json
-{"execution_limits":{"max_attempts":20,"max_runner_seconds":7200,"phase_timeout_seconds":1800,"max_reentries":1}}
+{"execution_limits":{"max_attempts":20,"max_runner_seconds":7200,"phase_timeout_seconds":1800,"max_reentries":1,"same_failure_limit":2}}
 ```
 
 프로젝트 profile을 적용한 뒤 새 plan 승인을 받으면 limit이 snapshot에 고정된다.
@@ -433,9 +466,13 @@ devroster upgrade --recover --json              # 중단된 journal이 있을 �
 - 재개 시 이전 lease의 running attempt는 새 fencing token으로 interrupted 처리한 뒤 limit을 검사한다.
 - 한도를 이미 다 쓴 경우에도 증적을 정리하고 idle backup이 가능해진다.
 - phase timeout은 남은 전체 시간과 지정 timeout 중 작은 값이다.
+- `max_reentries`는 같은 이슈(이슈를 낸 단계, 되돌아갈 단계, `issue_type` 분류)마다 센다. 원인 문구만 바꾼 이슈도 같은 이슈다. 다 쓴 뒤 재개하면 이슈를 낸 단계가 다시 돌고(AI 호출 1회) 같은 이슈가 또 나오면 바로 다시 막히므로, 검증을 통과시키거나 `max_reentries`를 늘려 새 plan 승인을 받는다(한도는 snapshot에 고정).
+- `same_failure_limit`(기본 2)은 흐름 안 검증 단계의 필수 명령·레드 체크·`after_edit` 훅 같은 결정적 검사가 같은 출력으로 연속 몇 번 실패하면 멈출지 정한다(AI가 낸 이슈와 최종 검증은 세지 않음). 시각·경로·줄 번호 같은 잡음은 무시하고 실패·통과 개수와 메시지(기대값·실제 값 줄은 시간·줄 번호까지)는 그대로 비교한다. 사이에 검사가 통과했으면 다시 1번부터 세고, 시간 초과는 같은 실패로 세지 않는다. 그 횟수에 닿거나 수정 단계가 작업 폴더를 바꾸지 않았으면 다음 재시도에 다른 접근을 권하는 메모를 한 번 붙이고, 그 뒤에도 같으면 `REPEATED_FAILURE`(폴더가 그대로면 `UNCHANGED_RETRY`)로 멈춘다. 이 판정은 재진입 예산을 늘리지 않고 더 일찍 멈추게만 한다.
+- 기본 한도(`max_reentries`=1)에서는 같은 실패 두 번이 곧 예산 소진이라 메모는 `max_reentries`가 2 이상일 때만 붙는다.
+- 이 이유로 멈춘 뒤 작업 폴더에서 아무것도 바꾸지 않고 이어서 실행하면 같은 검사가 다시 실패해 곧 다시 멈춘다. 실패한 검사 출력을 보고 원인을 고친 뒤 이어서 실행한다.
 - 제한 도달 시 blocked/EXECUTION_LIMIT_REACHED가 되며 resume으로 초기화되지 않는다. 추가 작업이 필요하면 증적을 검토해 새 task를 승인한다.
 
-**범위**: max_attempts 1~1000, 총 시간 1~86400초, phase 1~7200초, reentry 0~20.
+**범위**: max_attempts 1~1000, 총 시간 1~86400초, phase 1~7200초, reentry 0~20, same_failure_limit 2~20(끄는 값 없음).
 
 **사용량**
 

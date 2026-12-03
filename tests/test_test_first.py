@@ -52,3 +52,8 @@ def test_tests_that_already_pass_go_back_to_test_automation(tmp_path):
     assert "developer" not in runner.calls and runner.calls.count("test-automation") >= 2
     findings = runtime.store.db.rows("SELECT payload_json FROM events WHERE aggregate_id='T' AND kind='FindingDetected'")
     assert "이미 모두 통과" in json.loads(findings[0]["payload_json"])["decision"]["root_cause"]
+    from agent_dev.domain.findings import retry_fingerprint  # T-34 D2: one key shape for every path
+
+    assert json.loads(findings[0]["payload_json"])["fingerprint"] == retry_fingerprint(
+        "T", "red-check", "test-automation", "verification"
+    )

@@ -25,6 +25,7 @@ from agent_dev.domain.usage_policy import (
     price_warning,
     unpriced,
     unpriced_metered,
+    without_daily_cap,
 )
 
 NOT_CHECKED = "가격 설정을 읽지 못해 비용을 추정할 수 없는 종량제 AI 모델이 있는지 확인하지 못했습니다. 승인에는 영향이 없습니다."
@@ -95,6 +96,12 @@ def _merged(stored, override):
 
     profile = merge(stored, override)
     profile.pop("repository_trust", None)  # the override's value never counts
+    if isinstance(profile.get("usage_policy"), dict):  # the daily cap is not frozen (T-72)
+        kept = without_daily_cap(profile["usage_policy"])
+        if kept is None:
+            profile.pop("usage_policy")
+        else:
+            profile["usage_policy"] = kept
     if isinstance(stored, dict) and "repository_trust" in stored:
         profile["repository_trust"] = stored["repository_trust"]
     return profile
@@ -164,3 +171,50 @@ def approved(repository, task_ids, clock=time.time):
     except Exception:  # noqa: BLE001 -- The approval is already saved; never fail it here.
         return {"rows": [], "problem": NOT_CHECKED}
     return _check(items, clock())
+
+
+def sandbox_preview(db, plan_id=None, profile=None, override=None) -> dict:
+    """Before ``plan.approve``/``task.quick``: the isolation line (T-103). A profile or override
+    the approval refuses (``check_profile``/``check_override``) gets no line: the refusal says it."""
+    from agent_dev.adapters import gate_sandbox, sandbox_approval
+
+    empty = {"note": "", "warning": ""}
+    try:
+        if plan_id is not None:
+            pairs = []
+            for task in db.rows("SELECT project_id,definition_json FROM tasks WHERE plan_id=? ORDER BY rowid", (plan_id,)):
+                definition = json.loads(task["definition_json"] or "{}")
+                row = profile_row(db, task["project_id"], definition.get("handoff_scope"))
+                if row is not None:
+                    pairs.append((json.loads(row["content_json"]), definition.get("config_override") or {}))
+        else:
+            pairs = [(profile or {}, override or {})]
+        for stored, extra in pairs:
+            gate_sandbox.check_profile(stored)
+            gate_sandbox.check_override(extra)
+        return sandbox_approval.approval_summary(*sandbox_approval.approval_inputs(_merged(s, o) for s, o in pairs))
+    except Exception:  # noqa: BLE001 -- Advisory only; the approval decides and reports its own errors.
+        return empty
+
+
+def with_sandbox(result, repository, task_ids):
+    """``result`` with ``sandbox_note``/``sandbox_warning`` for the snapshots just approved."""
+    summary = sandbox_approved(repository, task_ids)
+    extra = {key: summary[name] for key, name in (("sandbox_note", "note"), ("sandbox_warning", "warning")) if summary[name]}
+    return dict(result, **extra)
+
+
+def sandbox_approved(repository, task_ids) -> dict:
+    """After approving: the same line from the snapshots just frozen (CLI and messenger)."""
+    from agent_dev.adapters import sandbox_approval
+
+    try:
+        resolved = []
+        for task_id in task_ids:
+            try:
+                resolved.append(repository.snapshot(task_id)["resolved"])
+            except DomainError:
+                continue
+        return sandbox_approval.approval_summary(*sandbox_approval.approval_inputs(resolved, missing="off"))
+    except Exception:  # noqa: BLE001 -- The approval is already saved; never fail it here.
+        return {"note": "", "warning": ""}

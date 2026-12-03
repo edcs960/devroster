@@ -8,15 +8,14 @@ whose plan one of its handoffs created (handoff_imports.plan_id = tasks.plan_id)
 
 from __future__ import annotations
 
-import json
 import time
 from datetime import date, datetime, timedelta
 from datetime import time as dtime
 
-from agent_dev.adapters import price_catalog, review_scorecard
+from agent_dev.adapters import daily_spend, review_scorecard
+from agent_dev.adapters.daily_spend import STUDIO_POLICY, current_policy, studio_usage
 from agent_dev.adapters.execution_cost import task_basis
 from agent_dev.adapters.execution_view import STATE_LABELS, task_policy
-from agent_dev.adapters.state.sqlite.database import Database
 from agent_dev.adapters.state.sqlite.store import WorkflowRepository
 from agent_dev.adapters.task_queries import TaskQueries
 from agent_dev.adapters.usage_events import report_calls, task_rows
@@ -38,69 +37,6 @@ def day_labels(first, now, days):
     count = days or ((today - date.fromtimestamp(first)).days + 1 if first else 1)
     count = max(1, min(count, CHART_DAYS))
     return [(today - timedelta(days=offset)).isoformat() for offset in range(count - 1, -1, -1)]
-
-
-# Studio calls carry the cost computed with the price book frozen when the job was queued.
-# Only rows recorded before that existed (no cost_reason) fall back to the current price book.
-STUDIO_POLICY = "studio"
-
-
-def current_policy(db):
-    """usage_policy of the latest saved project profile; Studio jobs have no snapshot."""
-    row = db.rows(
-        "SELECT content_json FROM project_profile_versions ORDER BY rowid DESC LIMIT 1"
-    )
-    if not row:
-        return price_catalog.resolve(None)
-    try:
-        return price_catalog.resolve(json.loads(row[0]["content_json"]).get("usage_policy"))
-    except (DomainError, ValueError, AttributeError):
-        return price_catalog.resolve(None)
-
-
-def studio_usage(path, since):
-    """(calls, {studio id: title}) from the Studio DB; empty when there is none yet."""
-    if not path.is_file():
-        return [], {}
-    studio = Database(path, read_only=True)
-    titles = {row["id"]: row["title"] for row in studio.rows("SELECT id,title FROM projects")}
-    calls = []
-    for row in studio.rows(
-        "SELECT id,project_id,payload,created FROM events WHERE kind='job.usage' AND created>=? ORDER BY created,id",
-        (since or 0,),
-    ):
-        try:
-            data = json.loads(row["payload"])
-        except ValueError:
-            continue
-        if not isinstance(data, dict):
-            continue
-        priced = (
-            {"cost": data.get("cost"), "currency": data.get("currency"), "reason": data.get("cost_reason"),
-             "basis": data.get("cost_basis", 1), "billing": data.get("billing"), "parts": data.get("parts")}
-            if "cost_reason" in data
-            else None
-        )  # fmt: skip
-        calls.append(
-            {
-                "studio_id": row["project_id"],
-                "policy_key": STUDIO_POLICY,
-                "priced": priced,
-                "created_at": row["created"],
-                "payload": {
-                    "attempt_id": f"studio-{row['id']}",
-                    "phase_id": "studio:" + str(data.get("step") or ""),
-                    "provider": data.get("provider") or "",
-                    "usage": data.get("usage"),
-                    "usage_detail": data.get("usage_detail"),
-                    "selection": {"model": data.get("model") or ""},
-                    "runner_seconds": data.get("runner_seconds"),
-                    "failed": data.get("failed") is True,
-                    "purpose": "studio",
-                },
-            }
-        )
-    return calls, titles
 
 
 def handoff_links(db):
@@ -152,6 +88,7 @@ def summary(root, days=30, now=None):
         labels = day_labels(calls[0]["created_at"] if calls else None, now, days)
     result = report(tasks, calls, policies, since=since, day=local_day, days=labels, studios=studios, bases=bases)
     result.update(
+        daily_cap=daily_spend.today_view(queries.root),
         reviewers=review_scorecard.summary(db, queries.locations.studio_db, since),
         ready=True,
         days=days,

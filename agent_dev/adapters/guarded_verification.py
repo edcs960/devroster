@@ -10,11 +10,13 @@ from pathlib import Path
 from typing import cast
 
 
-def run_gate(args, cwd, environment, timeout, db_path, lease):
+def run_gate(args, cwd, environment, timeout, db_path, lease, cpu_seconds=None):
     command = [sys.executable, str(Path(__file__).with_name("process_guard.py")),
                "--parent", str(os.getpid()), "--db", str(db_path),
                "--resource", lease["resource"], "--holder", lease["holder"],
-               "--token", str(lease["token"]), "--", *args]
+               "--token", str(lease["token"]),
+               *(["--cpu-seconds", str(int(cpu_seconds))] if cpu_seconds and os.name != "nt" else []),
+               "--", *args]
     process = subprocess.Popen(command, cwd=cwd, env=environment,
                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                start_new_session=True)

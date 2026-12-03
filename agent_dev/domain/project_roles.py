@@ -1,7 +1,7 @@
 """Project role roster: locked base roles, optional built-ins and user-defined roles.
 
-Stored as ``profile["roles"] = {"domain", "order", "custom"}``. Base roles come
-from the bundled AGENTS.md and can be reordered but never removed; optional
+Stored as ``profile["roles"] = {"domain", "order", "custom"}``. Base roles are
+the catalog below and can be reordered but never removed; optional
 built-ins (FMEA Expert) follow the domain profile by default and can be added
 or removed; custom roles carry user-written instructions and an explicit
 permission mode encoded in their ID so role authority stays a pure function.
@@ -13,7 +13,7 @@ from typing import NoReturn
 
 from agent_dev.domain.errors import DomainError, ErrorCode
 
-# AGENTS.md section 2 order; FMEA Expert follows Planner so methodology decisions
+# The default role order; FMEA Expert follows Planner so methodology decisions
 # feed Architect/DBA design (ADR 0002).
 CATALOG = (
     "planner",

@@ -9,6 +9,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from agent_dev.adapters import gate_sandbox, sandbox_env
 from agent_dev.adapters.bounded_process import run_bounded
 from agent_dev.adapters.dependency_links import DEPENDENCY_DIRS, is_link, link_dependencies
 from agent_dev.domain.content import redact
@@ -174,11 +175,12 @@ FOREIGN_BYTES = 256 * 1024
 _SHA = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 
 
-def foreign_commits(binding, task_id, secrets=()) -> dict[str, Any]:
+def foreign_commits(binding, task_id, secrets=(), *, own) -> dict[str, Any]:
     """Commits on the task branch since its base that DevRoster's publish did not make.
 
-    DevRoster commits only when publishing, and each of its commits carries the trailer
-    ``DevRoster-Task: <task id>``; anything else (a verification script or hook that ran
+    DevRoster commits only when publishing; a commit is its own when its full SHA is in ``own``
+    (``own_commits.shas``: what DevRoster's commit step recorded making) and it carries the
+    trailer ``DevRoster-Task: <task id>`` — a trailer anyone can write is not enough. Anything else (a verification script or hook that ran
     ``git commit``, a manual commit, a merge of the default branch) is listed here so it is
     never published unnoticed. Warning only: bounded, never raises, subjects are masked."""
     base = binding.get("base_commit")
@@ -207,7 +209,7 @@ def foreign_commits(binding, task_id, secrets=()) -> dict[str, Any]:
         if len(record) != 3 or not _SHA.fullmatch(record[0]):
             return unreadable
         sha, trailers, subject = record
-        if task_id in [value.strip() for value in trailers.split("\x1d")]:
+        if sha in own and task_id in [value.strip() for value in trailers.split("\x1d")]:
             continue
         foreign.append({"sha": sha[:12], "subject": redact(subject.rstrip("\n"), tuple(secrets))[:200]})
     complete = not result.truncated and len(records) < FOREIGN_SCAN
@@ -422,3 +424,31 @@ def cleanup(store, safety, task_id="", apply=False, only=None) -> dict[str, Any]
             with contextlib.suppress(OSError):
                 task_folder.rmdir()
     return dict(plan, applied=True)
+
+
+def clear_sandbox_cache(store, config_root, apply=False) -> dict[str, Any]:
+    """The isolation cache of this workspace (tool caches its isolated commands use, T-108): shown,
+    and with apply removed so the next isolated command makes and fills it again. Never while a
+    task is running or verifying (its command may be using it)."""
+    spec = gate_sandbox.spec_maker(store, config_root, {}, {})(False, 0)
+    cache, tmp = spec.cache, spec.tmp
+    busy = [row["id"] for row in store.db.rows("SELECT id FROM tasks WHERE state IN ('running','verifying')")]
+    exists = bool(cache) and os.path.isdir(cache) or bool(tmp) and os.path.lexists(tmp)
+    result: dict[str, Any] = {"cache": cache, "exists": exists, "busy_tasks": busy, "applied": False}
+    if not apply or not result["exists"]:
+        return result
+    if busy:
+        raise DomainError(ErrorCode.POLICY_VIOLATION, "실행 중이거나 검증 중인 작업이 있어 격리 캐시를 비우지 않았습니다: "
+                          + ", ".join(busy))  # fmt: skip
+    try:
+        sandbox_env.clear(cache)
+        if tmp and os.path.lexists(tmp):  # macOS: the project's own temporary folder and its record (T-110)
+            if os.path.islink(tmp) or not os.path.isdir(tmp):
+                raise OSError("프로젝트 임시 폴더가 폴더가 아닙니다(링크 등). 직접 확인하세요: " + tmp)
+            sandbox_env.remove_tree(tmp)
+        if cache:
+            (Path(spec.cache_root) / sandbox_env.STATE / f"{os.path.basename(cache)}.tmp.json").unlink(missing_ok=True)
+    except OSError as exc:
+        raise DomainError(ErrorCode.POLICY_VIOLATION, str(exc)) from exc
+    return dict(result, exists=False, applied=True)
+
