@@ -883,7 +883,7 @@ def test_a_link_loop_does_not_stop_every_command(tmp_path):
     assert spec(tmp_path).mode == "prefer"  # made, not stopped by an error (W-3)
 
 
-@pytest.mark.skipif(sys.platform != "darwin", reason="the project's own temporary folder is macOS only (§11)")
+@posix_only  # used on macOS only (§11), but plain POSIX code: checked on Linux too so its coverage holds there
 def test_the_projects_temporary_folder_is_made_checked_and_made_again(tmp_path):
     from agent_dev.adapters import sandbox_ipc as I
 
@@ -893,7 +893,7 @@ def test_the_projects_temporary_folder_is_made_checked_and_made_again(tmp_path):
     assert I.prepare_tmp(str(root), str(folder), state) == ""
     folder.rmdir()  # cleaned away by the system: made again
     assert I.prepare_tmp(str(root), str(folder), state) == ""
-    folder.rmdir()
+    folder.rename(tmp_path / "kept-away")  # kept, so the new folder cannot reuse its inode
     folder.mkdir(mode=0o700)
     (folder / "planted").write_text("x", encoding="utf-8")  # not the one made, and not empty
     assert "처음 만든 상태와 다름" in I.prepare_tmp(str(root), str(folder), state)
@@ -993,6 +993,44 @@ def test_the_temporary_folder_settings_are_macos_only_and_keep_a_worktree_tmpdir
     assert I.tmp_root({I.TMP_OVERRIDE: str(tmp_path)}) == ""  # Linux: its own /tmp in the sandbox
     kept = I.darwin_env("/private/tmp/drs-1/k", {"TMPDIR": str(tmp_path / "wt" / "tmp")}, keep=(str(tmp_path / "wt"),))
     assert "TMPDIR" not in kept and kept["MAC_CHROMIUM_TMPDIR"] == "/private/tmp/drs-1/k"
+    monkeypatch.setattr(I.sys, "platform", "darwin")
+    if hasattr(os, "getuid"):
+        assert I.tmp_root({I.TMP_OVERRIDE: str(tmp_path)}) == os.path.realpath(tmp_path)
+        assert I.tmp_root({}) == f"/private/tmp/drs-{os.getuid()}"
+
+
+def test_a_read_only_scanner_gets_no_temporary_folder_rules_and_reaches_nothing(tmp_path):
+    from agent_dev.adapters import sandbox_ipc as I
+
+    s = dataclasses.replace(spec(tmp_path), user_tmp="/private/var/folders/a/b", tmp_root="/private/tmp/drs-1",
+                            tmp="/private/tmp/drs-1/k", read_only=True)  # fmt: skip
+    group = lambda prefix, paths, kind="subpath": f"({prefix} {kind} {' '.join(paths)})"
+    assert I.darwin_head(s, group, opened=True) == ["(deny file-write* (vnode-type SOCKET))"]
+    assert I.darwin_before_reopen(s, group) == []
+    tail = I.darwin_tail(s, group)
+    assert "(deny network-outbound (remote unix-socket))" in tail and "(deny network-outbound (remote ip))" in tail
+    assert not [line for line in tail if line.startswith(("(allow network-outbound", "(allow file-write"))]
+    writable = dataclasses.replace(s, read_only=False)
+    reopen = I.darwin_before_reopen(writable, group)
+    assert reopen[0].startswith("(deny file-read-data file-write* (DRS") and "(UTR literal" in reopen[-1]
+    assert I.key_places("/h") == [os.path.join("/h", place) for place in I.KEY_PLACES]
+    assert I.key_places("/h", "/u")[-1] == os.path.join("/u", "T", "gemini", "ide")
+    bare = dataclasses.replace(writable, user_tmp="", tmp_root="")  # neither folder known: no rule for them
+    assert I.darwin_before_reopen(bare, group) == []
+    assert not [line for line in I.darwin_tail(bare, group) if "JPID" in line]
+    assert I.linux_args(s, lambda *a: None) == ["--unshare-ipc"]  # a scanner: nothing written, not even /tmp
+
+
+@posix_only
+def test_a_temporary_folder_that_cannot_be_checked_or_recorded_is_not_used(tmp_path):
+    from agent_dev.adapters import sandbox_ipc as I
+
+    root, folder = tmp_path / "drs", tmp_path / "drs" / "k"
+    blocker = tmp_path / "state-is-a-file"
+    blocker.write_text("x", encoding="utf-8")
+    assert "준비하지 못함" in I.prepare_tmp(str(root), str(folder), blocker / "k.tmp.json")
+    assert I._recently_made(str(tmp_path / "missing")) is True  # unreadable: treated as put there by someone
+    assert I._recently_made(str(folder)) is False
 
 
 def test_a_pytest_gates_observation_folder_is_found_only_when_observe_made_it(tmp_path):
