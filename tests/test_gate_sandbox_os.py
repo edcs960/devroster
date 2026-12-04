@@ -411,7 +411,8 @@ def test_a_shell_file_kept_as_a_link_is_not_replaced(place):
                     place.home / ".bashrc")  # fmt: skip
     assert code == 0 and out.strip().startswith("blocked"), out
     code, out = run(place, WRITE, place.home / ".bashrc", place.root / "dotfiles" / "bashrc")
-    assert code == 0 and out.split() == ["blocked", "1", "blocked", "1"], out
+    # macOS refuses with EPERM, Linux with EROFS (the link's folder is a read-only bind)
+    assert code == 0 and out.split()[::2] == ["blocked", "blocked"] and set(out.split()[1::2]) <= {"1", "30"}, out
     assert (place.root / "dotfiles" / "bashrc").read_text(encoding="utf-8") == "# mine"
 
 

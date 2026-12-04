@@ -59,9 +59,10 @@ const overflow = page => page.evaluate(() => document.documentElement.scrollWidt
     await answer(page, true);
     await toast(page, '연결을 지정했습니다');
     assert.equal(await page.locator('#bind-dialog').evaluate(d => d.open), false);
+    // The toast shows before both lists reload; focus moves into the card only after they do.
+    await page.waitForFunction(() => document.querySelector('#connections .card[data-id="team-github"]')?.contains(document.activeElement));
     const card = page.locator('#connections .card[data-id="team-github"]');
     assert.match(await card.textContent(), /공통 연결 team-github v1/);
-    assert.equal(await card.evaluate(node => node.contains(document.activeElement)), true);
 
     // A change made elsewhere after the dialog opened: 409 keeps the draft and asks again.
     await row.getByRole('button', {name: '이 프로젝트에서 사용'}).click();
@@ -133,14 +134,22 @@ const overflow = page => page.evaluate(() => document.documentElement.scrollWidt
     assert.equal(await page.locator('#connection-id').evaluate(input => input.readOnly), false);
     assert.equal(await page.locator('#connection-submit').textContent(), '등록');
     // A late answer to an earlier registration leaves a form started after it alone.
-    await page.route('**/api/settings/connections', async route => { await new Promise(r => setTimeout(r, 800)); await route.continue(); });
+    // The registration is held until the new form is edited, then the list reload that follows
+    // the answer (v5) says the answer has been handled.
+    let releasePost, heldPost = false;
+    const postGate = new Promise(resolve => { releasePost = resolve; });
+    await page.route('**/api/settings/connections', async route => {
+      if (route.request().method() === 'POST' && !heldPost) { heldPost = true; await postGate; }
+      await route.continue();
+    });
     await item.getByRole('button', {name: '새 버전 등록'}).click();
     const registered = page.waitForResponse(r => r.url().endsWith('/api/settings/connections') && r.request().method() === 'POST');
     await page.locator('#connection-submit').click();
     await item.getByRole('button', {name: '새 버전 등록'}).click();
     await page.locator('#connection-scopes').fill('repo-A, repo-E');
+    releasePost();
     assert.equal((await registered).status(), 200);
-    await page.waitForTimeout(500);
+    await page.locator('#connection-list li', {hasText: 'team-github · v5'}).waitFor();
     assert.equal(await page.locator('#connection-scopes').inputValue(), 'repo-A, repo-E');
     assert.equal(await page.locator('#connection-id').evaluate(input => input.readOnly), true);
     await page.unroute('**/api/settings/connections');
@@ -152,7 +161,9 @@ const overflow = page => page.evaluate(() => document.documentElement.scrollWidt
     const planA = await create('Plan A');
     const planB = await create('Plan B');
     // A slow answer for the first choice must not overwrite the second.
-    await page.route('**/api/design-references/attach-target?project_id=' + planA.id, async route => { await new Promise(r => setTimeout(r, 800)); await route.continue(); });
+    let releaseA;
+    const gateA = new Promise(resolve => { releaseA = resolve; });
+    await page.route('**/api/design-references/attach-target?project_id=' + planA.id, async route => { await gateA; await route.continue(); });
     await page.goto(base + '/references');
     await page.locator('#attach-card').waitFor();
     assert.equal(await page.locator('#profile-card #apply-profile').count(), 1);
@@ -160,7 +171,15 @@ const overflow = page => page.evaluate(() => document.documentElement.scrollWidt
     await page.waitForFunction(() => document.getElementById('project').options.length >= 2);
     await page.locator('#project').selectOption(planA.id);
     await page.locator('#project').selectOption(planB.id);
-    await page.waitForTimeout(1200);
+    await page.waitForFunction(() => /Plan B/.test(document.getElementById('attach-target').textContent));
+    // Release Plan A's answer only now, and know when the page has read it: the page drops it in
+    // microtasks right after its body is parsed, before the next poll below.
+    await page.evaluate(id => {
+      const json = Response.prototype.json;
+      Response.prototype.json = async function () { const value = await json.call(this); if (this.url.includes('project_id=' + id)) window.staleRead = true; return value; };
+    }, planA.id);
+    releaseA();
+    await page.waitForFunction(() => window.staleRead === true);
     assert.match(await page.locator('#attach-target').textContent(), /Plan B/);
     await page.unroute('**/api/design-references/attach-target?project_id=' + planA.id);
     assert.match(await page.locator('#profile-target').textContent(), /참고 자료 0개/);
@@ -177,8 +196,8 @@ const overflow = page => page.evaluate(() => document.documentElement.scrollWidt
     await page.locator('#attach').click();
     await answer(page, true);
     await page.waitForFunction(() => /그사이 바뀌었습니다/.test(document.getElementById('notice').textContent));
-    await page.waitForFunction(text => document.getElementById('attach-target').textContent !== text, before);
-    assert.match(await page.locator('#attach-target').textContent(), /연결된 참고 자료 1개/);
+    // The line reads '기획 버전을 다시 읽는 중…' first; wait for the re-read target itself.
+    await page.waitForFunction(text => { const now = document.getElementById('attach-target').textContent; return now !== text && /연결된 참고 자료 1개/.test(now); }, before);
     await page.route('**/api/design-references/attach-target?*', async route => { await new Promise(r => setTimeout(r, 800)); await route.continue(); });
     await page.locator('#attach').click();
     await answer(page, true);
@@ -255,9 +274,11 @@ const overflow = page => page.evaluate(() => document.documentElement.scrollWidt
     await toast(page, '기본 참고 자료를 설정했습니다');
     await page.waitForFunction(() => !document.getElementById('apply-profile').disabled);
     const latest = await page.evaluate(async () => (await (await fetch('/api/design-references/bootstrap')).json()).profile.project_version);
+    // The held load replaces the connection list and judges the profile in the same step, so a
+    // marker option that disappears says the stale answer has been handled.
+    await page.evaluate(() => { const marker = document.createElement('option'); marker.dataset.held = '1'; document.getElementById('connection').append(marker); });
     release();
-    await page.waitForFunction(() => document.querySelectorAll('input[name=reference]').length > 0 && !document.getElementById('refresh').disabled);
-    await page.waitForTimeout(500);
+    await page.waitForFunction(() => !document.querySelector('#connection option[data-held]'));
     assert.match(await page.locator('#profile-target').textContent(), new RegExp('프로젝트 버전 ' + latest + '$'));
     await page.unroute('**/api/design-references/bootstrap');
 

@@ -135,7 +135,8 @@ const base=process.argv[4];
   assert.deepEqual(['simple','standard','complex'].map(t=>tool.routing.profiles[t].model),['model-s','model-m','model-l']);
   // T-72 / D-31: a first budget turns pausing on, clearing it turns it off, a touched box stays;
   // the daily cap is saved only when set, and a KRW cap needs the exchange rate.
-  await page.goto(base+'/setup#development');await page.waitForFunction(()=>document.getElementById('cost-budget'));
+  // The budget box is in the static page; wait for the saved settings (rendered in one pass with the name).
+  await page.goto(base+'/setup#development');await page.waitForFunction(()=>document.getElementById('name').value);
   assert.equal(await page.isChecked('#cost-pause'),false);
   await page.fill('#cost-budget','5');assert.equal(await page.isChecked('#cost-pause'),true);
   await page.fill('#cost-budget','');assert.equal(await page.isChecked('#cost-pause'),false);
