@@ -369,7 +369,7 @@ def hanging_gate(tmp_path):
 def test_a_gate_ends_with_the_process_that_ran_it(tmp_path, graph):
     """B4: the DevRoster process running a gate is killed: the gate and its child go too (T-39
     supervisor / Windows job), and the restart verifies normally."""
-    from process_helpers import cleanup_record, recorded_pid, wait_gone
+    from process_helpers import cleanup_record, namespaced, recorded_pid, wait_gone, wait_unmarked
 
     (tmp_path / "crash").mkdir()
     records, gate = hanging_gate(tmp_path)
@@ -383,7 +383,10 @@ def test_a_gate_ends_with_the_process_that_ran_it(tmp_path, graph):
                 time.sleep(0.02)
             child.process.kill()
             child.process.wait(timeout=30)
-        assert wait_gone([recorded_pid(record) for record in records])
+        if namespaced():  # the pids the gate recorded are its namespace's: look for its command line
+            assert wait_unmarked(str(tmp_path))
+        else:
+            assert wait_gone([recorded_pid(record) for record in records])
         later = restarted(runtime.root)
         if graph is None:
             assert later.execute("T", "verify-1", verify=True)["passed"]

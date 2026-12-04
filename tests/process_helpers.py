@@ -44,6 +44,41 @@ def wait_gone(pids, timeout=GONE_WAIT):
         time.sleep(0.02)
 
 
+def namespaced():
+    """Linux isolation runs a command in its own PID namespace (bwrap --unshare-pid): the pids it
+    records are that namespace's, not this host's, so they cannot be checked from here."""
+    if not sys.platform.startswith("linux"):
+        return False
+    from agent_dev.adapters import gate_sandbox
+
+    return gate_sandbox.available()[0] == "bwrap"
+
+
+def marked(marker):
+    """Linux: pids of running processes whose command line holds ``marker`` (zombies have none)."""
+    found = []
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit() or int(entry) == os.getpid():
+            continue
+        try:
+            command = Path(f"/proc/{entry}/cmdline").read_bytes().replace(b"\0", b" ")
+        except OSError:
+            continue
+        if marker.encode() in command:
+            found.append(int(entry))
+    return found
+
+
+def wait_unmarked(marker, timeout=GONE_WAIT):
+    """True when no process holding ``marker`` in its command line runs within ``timeout``."""
+    deadline = time.monotonic() + timeout
+    while marked(marker):
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.05)
+    return True
+
+
 def identity_source(record):
     """Python statements that write {pid, version} of the running process to ``record``."""
     if os.name == "nt":  # creation time (FILETIME): a reused PID has another one

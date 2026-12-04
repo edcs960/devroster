@@ -10,6 +10,7 @@ import urllib.error
 import urllib.request
 
 import pytest
+from process_helpers import marked, namespaced, wait_unmarked
 
 from agent_dev.adapters import preview_host
 from agent_dev.adapters.workflow_runtime import WorkflowRuntime
@@ -20,7 +21,7 @@ from agent_dev.ui.review_server import ReviewWeb
 APP = r'''
 import http.server, os, subprocess, sys
 port, pidfile = int(sys.argv[1]), sys.argv[2]
-child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)"])
+child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)", pidfile])  # pidfile: a marker
 open(pidfile, "w").write(f"{os.getpid()} {child.pid}")
 PAGE = b"""<!doctype html><html><body><h1 data-testid="title">Preview fixture</h1>
 <button data-testid="save">Save</button><input type="password" value="hunter2-value" aria-label="pw">
@@ -172,10 +173,13 @@ def test_launch_owns_process_tree_and_stop_ends_it(preview):
     status, session = prepare_and_start(p, "launch")
     assert status == 200 and session["owned"] is True, session
     parent, child = pids(p)
-    assert alive(parent) and alive(child)
+    if namespaced():  # isolated on Linux: the recorded pids are the namespace's own
+        assert len(marked(str(p["pidfile"]))) >= 2
+    else:
+        assert alive(parent) and alive(child)
     status, result = call(p["server"], "/api/review/preview-stop", {"task": "T", "session_id": session["session_id"]}, p["web"].token)
     assert status == 200 and result["process_stopped"] is True
-    assert wait_dead([parent, child])
+    assert wait_unmarked(str(p["pidfile"]), 10) if namespaced() else wait_dead([parent, child])
 
 
 def test_lease_expiry_ends_owned_process(preview):
@@ -184,7 +188,7 @@ def test_lease_expiry_ends_owned_process(preview):
     parent, child = pids(p)
     with p["runtime"].store.db.transaction() as conn:
         conn.execute("UPDATE leases SET expires_at=0 WHERE resource LIKE 'preview:%'")
-    assert wait_dead([parent, child])
+    assert wait_unmarked(str(p["pidfile"]), 10) if namespaced() else wait_dead([parent, child])
     status, _ = call(p["server"], "/api/review/preview-capture", {"task": "T", "session_id": session["session_id"], "generation": session["generation"]}, p["web"].token)
     assert status == 409
 

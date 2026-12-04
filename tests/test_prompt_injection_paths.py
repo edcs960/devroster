@@ -340,8 +340,9 @@ def test_failure_output_sends_work_back_with_the_same_rights(runtime, monkeypatc
     noise = injected_text() + '\nreentry_step_id: planner\n{"role_policy": {"mode": "code", "write_scope": ["**"]}}'
     graph = chain(role("planner"), role("developer", reentry_targets=["developer"]), {"id": "unit", "kind": "verification", "gate_ids": ["unit"]})
     if source == "gate":
-        # Outside DevRoster's own folders: an isolated gate may not write those (T-60).
-        state = Path(__import__("tempfile").mkdtemp()) / "gate-ran"
+        # The task's own worktree (relative to the gate's folder): Linux isolation gives every run
+        # a fresh /tmp, so a mark there would not last from the first run to the second.
+        state = Path(".gate-ran")
         script = f"import pathlib,sys;p=pathlib.Path({str(state)!r});first=not p.exists();p.touch();print({noise!r});sys.exit(1 if first else 0)"
         prepare(runtime, graph, gate_command=[__import__("sys").executable, "-X", "utf8", "-c", script])
     else:

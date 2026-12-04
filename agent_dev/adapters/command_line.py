@@ -1050,13 +1050,11 @@ def dispatch(args):
 
 def main(arguments):
     args, envelope, rejected = execute(arguments)
-    print(
-        json.dumps(
-            envelope if args.json else envelope.get("result", envelope),
-            ensure_ascii=False,
-            indent=2,
-        )
-    )
+    shown = envelope if args.json else envelope.get("result", envelope)
+    try:
+        print(json.dumps(shown, ensure_ascii=False, indent=2))
+    except UnicodeEncodeError:  # an output that is not UTF-8 (Windows cp1252 behind a pipe): escaped, still JSON
+        print(json.dumps(shown, ensure_ascii=True, indent=2))
     if rejected:
         raise SystemExit(1)
 
