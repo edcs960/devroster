@@ -18,6 +18,7 @@ import time
 
 from agent_dev.adapters import price_catalog
 from agent_dev.adapters.global_ai import GlobalAi, compose_runners, selected_tools
+from agent_dev.adapters.skill_lock import skill_changes
 from agent_dev.domain.errors import DomainError
 from agent_dev.domain.usage_policy import (
     api_models,
@@ -195,6 +196,19 @@ def sandbox_preview(db, plan_id=None, profile=None, override=None) -> dict:
         return sandbox_approval.approval_summary(*sandbox_approval.approval_inputs(_merged(s, o) for s, o in pairs))
     except Exception:  # noqa: BLE001 -- Advisory only; the approval decides and reports its own errors.
         return empty
+
+
+def skills_preview(project_root) -> str:
+    """Before an approval: a line when the project's own ``.ai/skills`` has edits not committed
+    (T-117). The approval copies the skills from the project folder as they are on disk
+    (workflow_runtime: skills_snapshot(project_root)), the work folder starts from the commit, so
+    those edits reach the roles only as the approved copy, never on the branch."""
+    names = skill_changes(project_root)  # never a git command that runs the repository's filters
+    count = len(names or [])
+    if not count:
+        return ""
+    return (f"커밋하지 않은 스킬 수정 {count}개는 역할에게 승인 사본으로만 전달되고 작업 폴더(브랜치)에는 들어가지 "
+            "않습니다. 브랜치에도 남기려면 커밋한 뒤 승인하세요.")  # fmt: skip
 
 
 def with_sandbox(result, repository, task_ids):

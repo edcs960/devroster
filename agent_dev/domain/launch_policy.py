@@ -13,10 +13,26 @@ from __future__ import annotations
 import re
 from urllib.parse import unquote, urlsplit
 
-SHELLS = frozenset({"sh", "bash", "zsh", "dash", "ksh", "fish", "csh", "tcsh", "pwsh", "powershell", "cmd"})
+from agent_dev.domain.launch_grammar import (
+    TESTS,
+    URL_REASON,
+    UV_FORM,
+    environment_reason,
+    host_reason,
+    node_reason,
+    program_name,
+    python_reason,
+    runtime_reason,
+    url_like,
+    uv_reason,
+)
+
+SHELLS = frozenset({"sh", "bash", "zsh", "dash", "ksh", "mksh", "ash", "busybox", "fish", "csh", "tcsh", "pwsh", "powershell",
+                    "cmd"})  # fmt: skip
 DOWNLOADERS = frozenset({"curl", "wget"})
 WRAPPERS = frozenset({"env", "sudo", "doas", "nohup", "nice", "timeout", "command", "exec", "time", "stdbuf", "xargs",
-                      "wsl", "mise", "volta", "pixi", "nix", "poetry", "pdm", "hatch", "conda"})  # fmt: skip
+                      "wsl", "mise", "volta", "pixi", "nix", "poetry", "pdm", "hatch", "conda",
+                      "arch", "caffeinate", "xcrun", "sandbox-exec", "script", "unbuffer", "chrt", "taskset", "ionice"})  # fmt: skip
 INSTALL_ON_RUN = frozenset({"npx", "pnpx", "bunx", "uvx", "pipx", "npm", "pip", "dx", "dnx", "corepack", "pkgx"})
 INTERPRETERS = frozenset({"node", "bun", "deno"})
 REMOTE_PACKAGE = re.compile(r"^(?:git\+|github:|gitlab:|bitbucket:)", re.IGNORECASE)
@@ -67,7 +83,7 @@ INTERPRETER_VALUE_OPTIONS = {
         "--main-fields", "--extension-order", "--jsx-factory", "--jsx-fragment", "--jsx-import-source", "--port",
         "--console-depth", "--conditions", "--title", "-F", "--filter", "--shell",
     }),
-    "deno": frozenset({"-c", "--config", "--import-map", "--cert", "--location", "--seed", "--ext"}),
+    "deno": frozenset({"-c", "--config", "--import-map", "--cert", "--location", "--seed", "--ext", "-L", "--log-level"}),
 }  # fmt: skip
 # Options whose file the runtime reads and acts on (a startup snapshot, an env file that may set
 # NODE_OPTIONS, a config with preloads or import maps): hashed like scripts. Each is also in
@@ -82,7 +98,7 @@ RUN_WORD = {"bun": frozenset({"run"}), "deno": frozenset({"run", "serve", "test"
 RUNNER_WORDS = frozenset({"run", "tool", "exec"})  # subcommands before the program a runner starts
 WORKDIR_OPTIONS = {"uv": ("--directory",), "bun": ("--cwd",)}
 # Package managers start whatever a script, a bin link or a package names: a wrapper (R2).
-PACKAGE_MANAGERS = frozenset({"pnpm", "yarn"})
+PACKAGE_MANAGERS = frozenset({"pnpm", "yarn", "yarnpkg"})
 RUNNER_VALUE_OPTIONS = {
     "uv": frozenset({"--directory", "--project", "--cache-dir", "--config-file", "--python", "-p", "--color",
                      "--index", "--default-index", "--index-url", "-i", "--extra-index-url", "--find-links", "-f",
@@ -90,25 +106,13 @@ RUNNER_VALUE_OPTIONS = {
                      "--index-strategy", "--resolution", "--prerelease", "--exclude-newer", "--refresh-package",
                      "--reinstall-package", "--upgrade-package", "-P", "--from", "--with", "-w", "--with-editable",
                      "--with-requirements", "--extra", "--group", "--package", "--env-file"}),
-    "go": frozenset({"-C", "-exec", "-tags", "-mod", "-modfile", "-ldflags", "-gcflags", "-asmflags",
-                     "-overlay", "-pgo", "-p", "-pkgdir", "-toolexec", "-buildmode", "-compiler",
-                     "-installsuffix", "-covermode", "-coverpkg", "-o"}),
 }  # fmt: skip
 SUBCOMMANDS = {"bun": (["x"],), "deno": (["x"], ["install"], ["i"], ["repl"]), "uv": (["tool"],)}  # uv tool run / uvx / install: packages fetched for the tool
-UV_WITH = frozenset({"--with", "-w", "--with-editable", "--with-requirements"})
 _PYTHON_VALUE_FLAGS = frozenset("WX")  # -W arg / -X opt take a value, attached or next
 _PYTHON_LONG_VALUE = frozenset({"--check-hash-based-pycs"})
 _INSTALL_MODULES = frozenset({"pip", "pipx", "uv", "venv", "ensurepip"})
 MANAGER_REASON = "패키지 관리자(pnpm·yarn)로 감싸 실행하지 말고 설치된 MCP 서버 실행 파일을 직접 등록하세요."
 INSTALL_REASON = "실행할 때 패키지를 내려받는 실행기 대신 미리 설치한 MCP 실행 파일을 등록하세요."
-
-
-def program_name(value: str) -> str:
-    """``/usr/bin/Python3.12.EXE`` -> ``python``; ``npx-cli.js`` -> ``npx``; ``pnpm.cjs`` -> ``pnpm``."""
-    name = re.split(r"[\\/]", str(value))[-1].lower()
-    name = re.sub(r"\.(exe|cmd|bat|ps1)$", "", name)
-    name = re.sub(r"(?:-cli)?\.(?:c|m)?js$", "", name)
-    return re.sub(r"(?<=[a-z])[0-9][0-9.]*$", "", name)
 
 
 def _value(arg: str) -> str:
@@ -299,71 +303,21 @@ def _container(args) -> str:
     return ""
 
 
-def _positional_indexes(args, value_options, limit: int) -> list:
-    """Indexes of the first ``limit`` positional arguments, option values skipped (not searched
-    for by text, so ``uv run -P node node …`` finds the second ``node``)."""
-    found, index = [], 0
-    while index < len(args) and len(found) < limit:
-        arg = args[index]
-        if arg == "--":
-            found.extend(range(index + 1, min(len(args), index + 1 + limit - len(found))))
-            break
-        if arg.startswith("-") and len(arg) > 1:
-            index += 2 if "=" not in arg and _takes_value(arg, value_options) else 1
-            continue
-        found.append(index)
-        index += 1
-    return found
-
-
-def _takes_value(arg: str, value_options) -> bool:
-    """Whether a runner option takes the next argument: as written, or with one or two dashes
-    (go reads ``--tags`` as ``-tags``). Short clusters (``-qP``, ``-Pzp``) are not read here:
-    uv refuses them in its own options (``_runner``)."""
-    bare = arg.lstrip("-")
-    return arg in value_options or f"-{bare}" in value_options or f"--{bare}" in value_options
-
-
 def _runner(name: str, args) -> str:
-    """Install-on-run reason for a package manager or interpreter's own subcommand."""
+    """Install-on-run reason for a runner's own subcommand; uv only in its narrow form (T-118)."""
     options = INTERPRETER_VALUE_OPTIONS.get(name) or RUNNER_VALUE_OPTIONS.get(name, frozenset())
     words = positionals(args, options, 2, keep_going=frozenset({"tool"}))[1]
     if any(words[: len(command)] == list(command) for command in SUBCOMMANDS.get(name, ())):
         return INSTALL_REASON
-    if name == "uv" and words[:1] == ["run"]:
-        where = _positional_indexes(args, RUNNER_VALUE_OPTIONS["uv"], 2)  # [index of run, index of target]
-        own = args[: where[1]] if len(where) > 1 else list(args)  # uv's own options only
-        if any(re.fullmatch(r"-[A-Za-z]{2,}.*", a) for a in own):
-            # -qP node / -Pzp: a cluster or an attached value cannot be told apart without uv's full table
-            return "uv 자신의 짧은 옵션은 붙여 쓰지 말고 따로 적어 주세요(예: -q -P 이름)."
-        if any(REMOTE_PACKAGE.match(_value(a)) for a in own) or any(
-            a.split("=")[0] in UV_WITH or re.fullmatch(r"-[A-Za-z]*w.*", a) for a in own if not a.startswith("--")
-        ) or any(a.split("=")[0] in UV_WITH for a in own):
-            return INSTALL_REASON  # uv run --with/-w/-qw PACKAGE: fetched for this run
-        if len(where) > 1:
-            if REMOTE_MODULE.match(args[where[1]]) or REMOTE_PACKAGE.match(args[where[1]]):
-                return "실행할 때 내려받는 스크립트 대신 미리 설치한 MCP 실행 파일을 등록하세요."
-            target = args[where[1] :]
-            reason = blocked(target)  # uv run starts any command: judged like the command itself
-            if reason:
-                return reason
-    go_where = _positional_indexes(args, RUNNER_VALUE_OPTIONS["go"], 2) if name == "go" else []
-    go_own = args[: go_where[1]] if len(go_where) > 1 else list(args)  # go's options, not the program's
-    if name == "go" and any(option_name(a).lstrip("-") in ("exec", "toolexec") for a in go_own if a.startswith("-")):
-        return "go가 다른 프로그램을 거쳐 실행하는 -exec·-toolexec 대신 설치된 MCP 실행 파일을 등록하세요."
-    if name == "go":
-        run = positionals(args, RUNNER_VALUE_OPTIONS["go"], 2, keep_going=frozenset({"run"}))[1]
-        if run[:1] == ["run"] and len(run) > 1 and "@" in run[1]:
-            return "실행할 때 내려받는 모듈 대신 미리 설치한 MCP 실행 파일을 등록하세요."
-    return ""
+    return uv_reason(args) if name == "uv" else ""
 
 
-def blocked(argv, real_name: str = "") -> str:
+def blocked(argv, real_name: str = "", environment=()) -> str:
     """Why this launch command is refused, or '' when only the user's confirmation decides.
 
     Options are read with the table of options that take a value (an option not in it is a
     flag); a runtime's loaded files and its entry script are judged, a server's own arguments
-    after the entry script are not."""
+    after the entry script are not. ``environment`` are the names of the variables it is given."""
     argv = [str(arg) for arg in argv or []]
     if not argv:
         return ""
@@ -377,6 +331,9 @@ def blocked(argv, real_name: str = "") -> str:
         return "셸로 실행하는 명령 대신 설치된 MCP 실행 파일을 등록하세요."
     if names & DOWNLOADERS:
         return "내려받아 실행하는 명령 대신 설치된 MCP 실행 파일을 등록하세요."
+    reason = host_reason(names) or environment_reason(names, environment)
+    if reason:
+        return reason
     loaded: list = []
     if "node" in names and {"--experimental-config-file", "--experimental-default-config-file"} & set(_leading_options("node", args)):
         return "node 설정 파일(node.config.json)로 실행하는 방식은 확인할 수 없어 쓸 수 없습니다."
@@ -388,6 +345,8 @@ def blocked(argv, real_name: str = "") -> str:
         if any(REMOTE_MODULE.match(value) for value in read):  # deno --import-map=https://…
             return "실행할 때 내려받는 설정·모듈 대신 로컬 파일을 등록하세요."
         entry = entry_word(runtime, words)
+        if runtime == "bun" and words[:1] == ["test"]:
+            return TESTS
         if runtime == "bun" and entry and not re.match(r"^(?:\.{1,2}[\\/]|[\\/]|[A-Za-z]:[\\/])", entry[0]):
             # bun runs a package.json script before a file of the same name: only ./ or absolute paths
             return "bun은 package.json 스크립트가 같은 이름의 파일보다 먼저 실행되므로 `./server.ts`처럼 ./로 시작하는 경로나 절대 경로를 등록하세요."
@@ -402,26 +361,21 @@ def blocked(argv, real_name: str = "") -> str:
                 return INSTALL_REASON
             if launcher in PACKAGE_MANAGERS:
                 return MANAGER_REASON
-            if launcher in SUBCOMMANDS and script in entry:
-                reason = _runner(launcher, args[args.index(script) + 1 :])
+            if launcher in SUBCOMMANDS and script in entry:  # uv only as itself: its .venv is measured then
+                reason = UV_FORM if launcher == "uv" else _runner(launcher, args[args.index(script) + 1 :])
                 if reason:
                     return reason
     if names & INSTALL_ON_RUN:
         return INSTALL_REASON
     if names & PACKAGE_MANAGERS:
         return MANAGER_REASON
-    for name in names & (set(SUBCOMMANDS) | {"go"}):
+    for name in names & set(SUBCOMMANDS):
         reason = _runner(name, args)
         if reason:
             return reason
     kind, value = python_parts(args) if "python" in names else ("", "")
     if kind == "module" and value.split(".")[0] in _INSTALL_MODULES:
         return "python -m으로 패키지를 설치·실행하는 대신 미리 설치한 MCP 실행 파일을 등록하세요."
-    if "deno" in names:  # deno test/bench run every module they are given
-        ends = args.index("--") if "--" in args else len(args)  # after -- come the tests' own arguments
-        where = _positional_indexes(args[:ends], INTERPRETER_VALUE_OPTIONS["deno"], ends)
-        if where and args[where[0]] in ("test", "bench") and any(REMOTE_MODULE.match(args[i]) for i in where[1:]):
-            return "실행할 때 내려받는 모듈 대신 미리 설치한 MCP 실행 파일을 등록하세요."
     if any(REMOTE_MODULE.match(value) for value in loaded):
         return "실행할 때 내려받는 모듈 대신 미리 설치한 MCP 실행 파일을 등록하세요."
     if names & {"docker", "podman"} and args[:1] != ["mcp"]:
@@ -430,4 +384,19 @@ def blocked(argv, real_name: str = "") -> str:
             return reason
     if any(REMOTE_PACKAGE.match(_value(arg)) for arg in loaded):  # a server's own arguments are its business
         return "저장소 주소(git+·github: 등)에서 받는 패키지 대신 미리 설치한 MCP 실행 파일을 등록하세요."
-    return ""
+    return _grammar(names, args)
+
+
+def _grammar(names, args) -> str:
+    """The narrow grammar a confirmation can measure (T-118): known interpreter options only, no
+    test or watch runs."""
+    reason = node_reason(args) if "node" in names else ""
+    reason = reason or (python_reason(args) if "python" in names else "")
+    for runtime in sorted(names & {"bun", "deno"}):
+        pairs = _leading(runtime, args, RUN_WORD[runtime])
+        leading = [name for name, _ in pairs]
+        values = INTERPRETER_VALUE_OPTIONS[runtime] | FILE_OPTIONS[runtime]
+        url = next((name for name, value in pairs if name in FILE_OPTIONS[runtime] and url_like(value)), "")
+        reason = reason or (URL_REASON.format(name=url) if url else "")
+        reason = reason or runtime_reason(runtime, leading, interpreter_files(runtime, args)[1], values)
+    return reason

@@ -2,11 +2,15 @@
 
 import json
 import os
+import stat
 import subprocess
 import sys
 import tempfile
 from dataclasses import replace
 from pathlib import Path
+
+if sys.platform != "win32":  # Windows: no observation folder is bound there
+    import grp
 
 from agent_dev.adapters import gate_sandbox
 from agent_dev.adapters.bounded_process import run_bounded
@@ -167,11 +171,15 @@ class VerificationAdapter:
                     spec = with_observation(sandbox(item.get("network") is True, timeout), gate_env)
                     wrapped = gate_sandbox.wrap(command, spec, env=gate_env, cwd=cwd)
                     isolations[item["name"]] = wrapped.isolation
-                    process = run_bounded(
-                        wrapped.argv, cwd=cwd, env=gate_env, timeout=timeout,
-                        limit=2_000_000, tail=12000, cpu_seconds=spec.cpu_seconds,
-                        watch_parent=True,  # the gate ends if DevRoster is killed (T-39, D17)
-                    )
+                    try:
+                        process = run_bounded(
+                            wrapped.argv, cwd=cwd, env=gate_env, timeout=timeout,
+                            limit=2_000_000, tail=12000, cpu_seconds=spec.cpu_seconds,
+                            watch_parent=True,  # the gate ends if DevRoster is killed (T-39, D17)
+                            keep=wrapped.held,
+                        )
+                    finally:
+                        wrapped.release()  # the project cache, held while the gate ran (T-111)
                     code = 125 if process.overflow else process.returncode
                     observations[item["name"]] = read_observations(code)
                 evidence = redact(
@@ -372,7 +380,66 @@ def with_observation(spec, env, platform=None):
     if os.path.dirname(plugin) != tempfile.gettempdir():  # only the folder observe makes there
         return replace(spec, refused=spec.refused or f"{plugin}: 정해진 위치 밖")
     why = worktree_problem(plugin) or ("" if os.path.isdir(plugin) and not os.path.islink(plugin) else "폴더가 아님")
+    if why and _linked(plugin):  # said as what it is (a TMPDIR through a link)
+        why = OBSERVED_LINK
+    why = why or _outside_tmp(os.path.dirname(plugin)) or _shared_parent(os.path.dirname(plugin))
     if why:
         return replace(spec, refused=spec.refused or f"{plugin}: {why}")
+    # Still a gap: a process of this user outside every isolation could swap the folder between this
+    # check and bwrap's bind of it by path (documented, T-111).
     return replace(spec, writable=(*spec.writable, plugin))
+
+
+OBSERVED_LINK = "pytest 관찰 폴더(임시 폴더 TMPDIR) 경로에 링크가 있음 — TMPDIR을 링크 없는 실제 경로로 지정하세요"
+
+
+def _linked(path) -> bool:
+    """A link at ``path`` or on its way (the folders above it)."""
+    return any(os.path.islink(p) for p in (path, *Path(path).parents) if str(p) != "/")
+
+
+TMP_ROOTS = ("/tmp", "/private/tmp")  # the host's /tmp, which no isolated command reaches (each has its own)
+OBSERVED_OUTSIDE_TMP = ("pytest 관찰 폴더가 /tmp 밖(TMPDIR)에 있음 — 다른 격리 명령이 쓸 수 있는 곳이라 열지 않습니다. "
+                        "TMPDIR을 /tmp 아래로 지정하세요")  # fmt: skip
+
+
+def _outside_tmp(parent) -> str:
+    """Linux (T-111): only under the host's /tmp, which no isolated command reaches (each has its
+    own /tmp); a folder elsewhere outside the home is written by other isolated commands, which
+    could swap the observation folder for a link between this check and bwrap's bind."""
+    real = os.path.realpath(parent)
+    return "" if any(real == t or real.startswith(t + "/") for t in TMP_ROOTS) else OBSERVED_OUTSIDE_TMP
+
+
+def _own_group(info) -> bool:
+    """This user's folder in this user's own group, which no one else is in."""
+    if sys.platform == "win32" or info.st_uid != os.getuid() or info.st_gid != os.getgid():
+        return False
+    try:
+        return not grp.getgrgid(info.st_gid).gr_mem
+    except KeyError:
+        return False
+
+
+def _shared_parent(parent) -> str:
+    """Why the temporary folder holding the observation folder, or a folder above it up to /tmp,
+    may not be trusted (T-111): another user's (they could replace it whatever its sticky bit), or
+    writable by others without the sticky bit (they could rename it away). Group-writable is fine
+    only for this user's own folder in this user's own group with no other member (umask 002 with
+    a user private group). '' when trusted."""
+    getuid = getattr(os, "getuid", None)
+    folder = os.path.realpath(parent)
+    while True:
+        try:
+            info = os.stat(folder)
+        except OSError as exc:
+            return f"임시 폴더를 확인하지 못함: {exc.strerror or exc}"
+        if getuid is not None and info.st_uid not in (0, getuid()):
+            return "임시 폴더(TMPDIR)가 다른 사용자 소유"
+        shared = info.st_mode & stat.S_IWOTH or (info.st_mode & stat.S_IWGRP and not _own_group(info))
+        if shared and not info.st_mode & stat.S_ISVTX:
+            return "임시 폴더(TMPDIR)를 다른 사용자가 쓸 수 있고 sticky 비트가 없음"
+        if folder in TMP_ROOTS or os.path.dirname(folder) == folder:
+            return ""
+        folder = os.path.dirname(folder)
 

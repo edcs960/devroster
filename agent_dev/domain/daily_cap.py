@@ -8,6 +8,8 @@ another currency go through USD: the rate of the policy that priced them, then t
 
 from __future__ import annotations
 
+from decimal import ROUND_HALF_UP, Decimal
+
 COUNTED = ("metered", "previous")
 USD = "USD"
 
@@ -69,3 +71,42 @@ def total(kinds, unknown, cap, rates=None):
         "unconverted_calls": unconverted,
         "reached": spent >= cap["cap"],
     }
+
+
+def money(value, currency) -> str:
+    """The way /usage shows an amount (usage.js): KRW whole won, else dollars with two places
+    (up to four under one); halves round away from zero like the browser's formatting."""
+    amount = Decimal(str(value))
+    if currency == "KRW":
+        return f"₩{int(amount.quantize(Decimal(1), ROUND_HALF_UP)):,}"
+    places = 4 if abs(amount) < 1 else 2
+    text = f"{amount.quantize(Decimal(1).scaleb(-places), ROUND_HALF_UP):,.{places}f}"
+    whole, _, cents = text.partition(".")
+    return f"${whole}.{cents.rstrip('0').ljust(2, '0')}"
+
+
+def guard_line(view) -> dict:
+    """The approval screen's line about the daily cap (T-116): {"text", "warn"}. The cap is read
+    from the current settings when each call starts, not fixed by the approval (ADR 0011)."""
+    state = (view or {}).get("state")
+    if state == "none":
+        return {"text": "하루 상한 없음 — 프로젝트 설정 → 예상 비용에서 정하면 이미 승인한 작업에도 바로 적용됩니다.",
+                "warn": False}  # fmt: skip
+    if state != "set":
+        return {"text": "하루 상한 설정이나 오늘 사용량을 확인하지 못했습니다. 승인에는 영향이 없지만 이대로면 "
+                        "실행이 AI 호출 전에 멈춥니다.", "warn": True}  # fmt: skip
+    currency = view.get("currency") or USD
+    cap, spent = money(view["cap"], currency), money(view["spent"], currency)
+    counts = (("비용 모름", view.get("unknown_calls"), "회"), ("환산 못 한 통화", view.get("unconverted_calls"), "회"),
+              ("읽지 못한 작업", view.get("unreadable_tasks"), "개"))  # fmt: skip
+    left = [f"{label} {count}{unit}" for label, count, unit in counts if count]
+    outside = (" · " + ", ".join(left) + " 제외") if left else ""
+    if view.get("project_id"):  # several projects: the smallest cap applies, name whose it is
+        outside += f" · 기준 프로젝트 {view['project_id']}"
+    if view.get("reached"):
+        return {"text": f"오늘 종량제 {spent}로 하루 상한 {cap}에 이미 닿았습니다{outside and '(' + outside[3:] + ')'}. "
+                        "승인은 되지만 실행은 첫 AI 호출 전에 멈춥니다. 프로젝트 설정 → 예상 비용에서 올리거나 "
+                        "내일 이어서 실행하세요.", "warn": True}  # fmt: skip
+    return {"text": f"하루 상한 {cap}, 오늘 종량제 {spent} 사용(이 컴퓨터 시간 자정부터, 구독형 제외{outside}). "
+                    "상한은 승인 기록에 고정되지 않고 현재 설정을 따릅니다. 승인 뒤 바꾸면 이 작업에도 바로 "
+                    "적용됩니다.", "warn": False}  # fmt: skip

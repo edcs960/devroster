@@ -14,7 +14,6 @@ import os
 import signal
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 from pathlib import Path
@@ -591,7 +590,10 @@ def test_each_runner_leaves_nothing_behind(tmp_path, monkeypatch, provider):
         monkeypatch.setattr(runner, "preflight", lambda: None)
     log_path = tmp_path / ".attempts" / "A1.log"
     runner.live_log = logs.LiveLog(log_path, provider)
-    before = set(Path(tempfile.gettempdir()).glob("fa-gemini-*"))
+    from agent_dev.core.cli_home import app_home
+
+    runs = app_home() / "cli" / "gemini-run"
+    before = set(runs.glob("*"))
     record = records / f"{name}.json"
     try:
         answer = runner.run(Task.from_dict({"id": "T", "title": "x"}), AgentConfig("dev", "dev", "", True, ""),
@@ -603,7 +605,7 @@ def test_each_runner_leaves_nothing_behind(tmp_path, monkeypatch, provider):
         if provider in ("claude_cli", "codex_cli"):
             assert "hello" in logs.read(log_path)[0]  # live lines arrived
         if provider == "gemini_cli":
-            assert set(Path(tempfile.gettempdir()).glob("fa-gemini-*")) == before
+            assert set(runs.glob("*")) == before  # the call's input folder is removed
     finally:
         if record.exists():
             cleanup_record(record)

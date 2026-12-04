@@ -233,6 +233,19 @@ def _run_help(command_line, env, cwd, timeout) -> HelpResult:
     return HelpResult(completed.returncode, completed.stdout or "", completed.stderr or "")
 
 
+def cli_help_stored(command: str, args, *, env=None, cwd=None, nt: bool | None = None) -> HelpResult | None:
+    """The stored answer of ``cli_help`` for the same key, None when there is none: nothing is
+    started (T-73: a CLI in the OS isolation never has its probe run outside it)."""
+    nt = os.name == "nt" if nt is None else nt
+    found = _locate(str(command), env, cwd, nt)
+    if found is None:
+        return None
+    key = _help_key(found, tuple(str(arg) for arg in args), env, cwd)
+    with _help_lock:
+        stored = _help_results.get(key)
+        return stored[1] if stored is not None and _clock() - stored[0] < HELP_CACHE_SECONDS else None
+
+
 def cli_help(command: str, args, *, env=None, cwd=None, timeout: float = 30, nt: bool | None = None) -> HelpResult:
     """`command *args` (a help check) run once per executable file, arguments, cwd and
     environment for up to HELP_CACHE_SECONDS. Only exit code 0 is stored; errors (OSError,

@@ -50,9 +50,12 @@ PROVIDERS = ["claude_cli", "codex_cli", "gemini_cli"]
 
 
 def test_gemini_system_settings_path_is_the_runs_own_file_only():
-    """D22: exactly <tmpdir>/<tmp>/settings.json; the old prefix test and a plain "<tmp>" both miss one."""
-    assert system_settings_path("<tmpdir>/<tmp>/settings.json") and system_settings_path("<tmpdir>\\<tmp>\\settings.json")
-    for wrong in ("<tmpdir>/x/settings.json", "<tmpdir>/<tmp>/x/settings.json", "<tmpdir>/<tmp>/settings.json.bak"):
+    """D22: exactly the run's own settings.json, since T-73 1c-0 under DevRoster's CLI folder
+    (<app_home>/cli/gemini-run/<tmp>/); the old prefix test and a plain "<tmp>" both miss one."""
+    run = "<app_home>/cli/gemini-run/<tmp>/settings.json"
+    assert system_settings_path(run) and system_settings_path(run.replace("/", "\\"))
+    for wrong in ("<tmpdir>/<tmp>/settings.json", "<app_home>/cli/gemini-run/x/settings.json",
+                  "<app_home>/cli/gemini-run/<tmp>/x/settings.json", run + ".bak", "<app_home>/cli/<tmp>/settings.json"):
         assert not system_settings_path(wrong)
     old_prefix, plain = "<tmpdir>/x/settings.json", "<tmpdir>/<tmp>/x/settings.json"
     assert old_prefix.startswith("<tmp") and "<tmp>" in plain  # what the looser rules let through

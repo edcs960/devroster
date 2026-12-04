@@ -11,7 +11,7 @@ import subprocess
 from pathlib import Path
 from typing import NoReturn
 
-from agent_dev.adapters import cli_auth, gate_sandbox, repository_trust
+from agent_dev.adapters import cli_auth, cli_sandbox, gate_sandbox, repository_trust
 from agent_dev.adapters.ai_providers import (
     API_PROVIDERS,
     CLI_PROVIDERS,
@@ -669,6 +669,7 @@ class ProjectSetup:
             value["environment_settings"] = None
         _, _, old_profile = self.current_profile()
         result = copy.deepcopy(old_profile or self.initial_profile())
+        cli_sandbox.check_profile(result)  # T-73: kept as saved (CLI-only setting), and still valid
         if value.get("roles") is not None:
             roles = normalize_roles(value["roles"])
             if roles != roles_view(result):

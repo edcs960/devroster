@@ -4,16 +4,22 @@ import json
 import os
 import subprocess
 import sys
-import tempfile
+import time
 from copy import deepcopy
 from pathlib import Path
 
 from agent_dev.adapters.gemini_login import FAIL_EARLY, login_state
 from agent_dev.adapters.gemini_login import failure_message as login_failure
-from agent_dev.core.cli_home import gemini_context_file, isolated_environment
+from agent_dev.core.cli_home import (
+    gemini_context_file,
+    isolated_environment,
+    new_private,
+    run_folder,
+)
 from agent_dev.domain.errors import DomainError, ErrorCode
 from agent_dev.domain.model_routing import select_model
 from agent_dev.runners import gemini_policy
+from agent_dev.runners import process as lifecycle
 from agent_dev.runners.common import (
     CliRunFailed,
     GeminiUsageLimitError,
@@ -22,6 +28,12 @@ from agent_dev.runners.common import (
 )
 
 READ_TOOLS = gemini_policy.READ_TOOLS
+HELP_SECONDS = 10
+POLICY_NEEDED = "Gemini CLI의 --admin-policy 지원 버전이 필요합니다. CLI를 업데이트해주세요."
+# T-73: in the OS isolation the --help check runs inside it, through the call's own lifecycle.
+ISOLATED_HELP_FAILED = ("AI CLI 격리 안에서 Gemini CLI의 --admin-policy 지원을 확인하지 못해 실행하지 않았습니다"
+                        "(CLI 버전이 낮거나 격리 안에서 시작하지 못함). CLI를 업데이트하거나 cli_sandbox를 off로 바꾼 뒤 "
+                        "작업을 새로 승인하세요.")  # fmt: skip
 
 
 def central_policy_dirs(nt=None, environ=None) -> list[str]:
@@ -71,20 +83,17 @@ class GeminiCliRunner:
         self.last_usage, self.last_selection, self.last_usage_detail = {}, {}, {}
 
     def preflight(self):
-        try:
-            # Cached per executable and environment; the central policy check below runs every time.
-            from agent_dev.runners.process import pin_executable
-
-            # The same absolute file the run will start (D14), never one found in the work folder.
-            pinned = pin_executable([self.command], self.process_env)[0]
-            help_result = cli_help(pinned, ["--help"], env=self.process_env, timeout=10)
-            if help_result.returncode or "--admin-policy" not in help_result.stdout:
-                raise ValueError("Policy unavailable")
-        except (OSError, ValueError, subprocess.TimeoutExpired):
-            raise DomainError(
-                ErrorCode.CAPABILITY_UNAVAILABLE,
-                "Gemini CLI의 --admin-policy 지원 버전이 필요합니다. CLI를 업데이트해주세요.",
-            ) from None
+        # In the OS isolation (T-73) the check runs inside it, in run(): never outside it.
+        if not getattr(self, "cli_wrap", None):
+            try:
+                # Cached per executable and environment; the central policy check below runs every time.
+                # The same absolute file the run will start (D14), never one found in the work folder.
+                pinned = lifecycle.pin_executable([self.command], self.process_env)[0]
+                help_result = cli_help(pinned, ["--help"], env=self.process_env, timeout=HELP_SECONDS)
+                if help_result.returncode or "--admin-policy" not in help_result.stdout:
+                    raise ValueError("Policy unavailable")
+            except (OSError, ValueError, subprocess.TimeoutExpired):
+                raise DomainError(ErrorCode.CAPABILITY_UNAVAILABLE, POLICY_NEEDED) from None
         # Gemini ignores supplemental policy when central admin policy files exist.
         if any(_central_policy(Path(place)) for place in central_policy_dirs()):
             raise DomainError(
@@ -108,7 +117,23 @@ class GeminiCliRunner:
             return
         self.last_usage_detail = gemini_detail(data) if isinstance(data, dict) else {}
 
+    def _isolated_help(self, env, deadline, task, step):
+        """--admin-policy support, checked inside the isolation with the call's own settings and
+        environment, its lease, its time and its process cleanup (not a call: no usage). Never
+        cached: the executable or its package may change between calls (T-73 1c-2 review)."""
+        try:
+            run = lifecycle.launch(
+                self, [self.command, "--help"], kind="gemini_help", task_id=task.task_id, phase=step.step_id,
+                input_text="", env=env, probe=True, timeout=min(HELP_SECONDS, deadline - time.monotonic()),
+            )  # fmt: skip
+            supported = not run.returncode and "--admin-policy" in run.stdout
+        except (OSError, subprocess.TimeoutExpired):
+            supported = False
+        if not supported:
+            raise DomainError(ErrorCode.CAPABILITY_UNAVAILABLE, ISOLATED_HELP_FAILED)
+
     def run(self, task, agent, step, prompt):
+        deadline = time.monotonic() + self.timeout_seconds  # one budget: the check and the call
         self.last_usage = {}
         self.last_usage_detail = {}
         self.call_started = False  # True once the provider process exists (a call that counts).
@@ -124,8 +149,9 @@ class GeminiCliRunner:
             if self.no_tools
             else READ_TOOLS + (["write_file", "replace"] if agent.code_allowed else [])
         )
-        with tempfile.TemporaryDirectory(prefix="fa-gemini-") as folder:
-            root = Path(folder)
+        # In DevRoster's CLI folder, not the user's temporary folder: a checked or isolated command
+        # of another project could change the policy there between its writing and Gemini's read.
+        with run_folder("gemini-run") as root:
             policy, settings = root / "policy.toml", root / "settings.json"
             ignore = root / "sensitive.ignore"
             # Admin tier: every unknown or ambient tool denied, edits only by absolute path under a
@@ -143,17 +169,18 @@ class GeminiCliRunner:
                     "작업 폴더 경로가 너무 길어 민감 파일 차단 규칙을 적용할 수 없으므로 Gemini CLI를 실행하지 않았습니다. "
                     "더 짧은 경로의 폴더에서 실행해주세요.",
                 ) from None
-            policy.write_text(rules, encoding="utf-8")
-            ignore.write_text(gemini_policy.ignore_text(), encoding="utf-8")
+            new_private(policy, rules)
+            new_private(ignore, gemini_policy.ignore_text())
             # Gemini joins custom ignore files to the project root: it must be a relative path.
             relative_ignore = gemini_policy.relative_ignore_path(ignore, self.workspace_path)
             if relative_ignore is None:
                 raise DomainError(
                     ErrorCode.POLICY_VIOLATION,
                     "민감 파일 차단 규칙을 적용할 수 없어 Gemini CLI를 실행하지 않았습니다. "
-                    "작업 폴더와 임시 폴더가 같은 드라이브에 있게 해주세요.",
+                    "작업 폴더와 DevRoster 관리 폴더가 같은 드라이브에 있어야 합니다(실행별 정책 파일을 관리 폴더에 둠).",
                 )
-            settings.write_text(
+            new_private(
+                settings,
                 json.dumps(
                     {
                         # No skill or subagent from the trusted work folder or the app home (T-104).
@@ -175,7 +202,9 @@ class GeminiCliRunner:
                                 "customIgnoreFilePaths": [relative_ignore],
                             },
                         },
-                        "tools": {"core": tools, "discoveryCommand": "", "callCommand": ""},
+                        # Isolated (T-73): Gemini's own sandbox never starts inside ours.
+                        "tools": {"core": tools, "discoveryCommand": "", "callCommand": "",
+                                  **({"sandbox": False} if getattr(self, "cli_wrap", None) else {})},
                         "general": {"enableAutoUpdate": False},
                         "privacy": {"usageStatisticsEnabled": False},
                         # A work folder .gemini/settings.json must not send prompts or logs out
@@ -184,11 +213,7 @@ class GeminiCliRunner:
                         "experimental": {"gemmaModelRouter": {"enabled": False, "autoStartServer": False}, "enableAgents": False},
                     }
                 ),
-                encoding="utf-8",
             )
-            policy.chmod(0o600)
-            settings.chmod(0o600)
-            ignore.chmod(0o600)
             env = dict(
                 {k: v for k, v in self.process_env.items() if not k.upper().startswith("GEMINI_CLI_IDE_")},
                 GEMINI_CLI_SYSTEM_SETTINGS_PATH=str(settings),
@@ -220,11 +245,14 @@ class GeminiCliRunner:
                 command += ["--model", self.last_selection["model"]]
             for directory in self.add_dirs:
                 command += ["--include-directories", str(directory)]
-            from agent_dev.runners import process as lifecycle
-
+            self.cli_inputs = (policy, settings, ignore)  # read again inside the isolation (T-73)
+            if getattr(self, "cli_wrap", None):
+                self._isolated_help(env, deadline, task, step)
+            # Isolated: one budget with the check; otherwise the runner's own timeout, as before.
+            left = deadline - time.monotonic() if getattr(self, "cli_wrap", None) else None
             run = lifecycle.launch(
                 self, command, kind="gemini_cli", task_id=task.task_id, phase=step.step_id,
-                input_text=prompt, env=env,
+                input_text=prompt, env=env, timeout=left,
             )  # fmt: skip
             stdout, stderr = run.stdout, run.stderr
             if run.returncode:
@@ -232,6 +260,8 @@ class GeminiCliRunner:
 
                 if is_usage_limit_message(stderr + stdout):
                     raise GeminiUsageLimitError("Gemini CLI quota exhausted.")
+                if "Unknown argument" in stderr and "admin-policy" in stderr:  # an older CLI, said as such
+                    raise DomainError(ErrorCode.CAPABILITY_UNAVAILABLE, POLICY_NEEDED)
                 login = login_failure(login_state(self.process_env)["kind"], run.returncode)
                 if login:
                     raise DomainError(ErrorCode.AUTH_REQUIRED, login)

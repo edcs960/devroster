@@ -16,7 +16,7 @@ function render(){const area=$('connections');area.replaceChildren();if(!connect
 // safe-anything warnings on the launch command (T-63): warnings only, the tool's fixed rule text, as text.
 const SCAN_SEVERITY={critical:'매우 높음',high:'높음',medium:'중간',low:'낮음'};
 async function scanFacts(row,fact){let scan=null;try{scan=await api('launch-scan?id='+encodeURIComponent(row.id));}catch(e){fact('보안 검사(safe-anything)','검사 결과를 받지 못했습니다(실행 확인에는 영향 없음).');return;}
-  const findings=scan.findings||[];fact('보안 검사(safe-anything)',`${scan.state}`+(scan.state==='완료'||scan.state==='부분 검사'?` · 경고 ${findings.length}건`:'')+(scan.reason?` — ${scan.reason}`:'')+' · 경고만 보여 주며 허용을 막지 않습니다.');
+  const findings=scan.findings||[];fact('보안 검사(safe-anything)',`${scan.state}`+(scan.state==='완료'||scan.state==='부분 검사'?` · 경고 ${findings.length}건`:'')+(scan.reason?` — ${scan.reason}`:'')+' · 경고만 보여 주며 허용을 막지 않습니다. 경고가 없어도 안전하다는 판정은 아닙니다.');
   const excluded=Object.entries(scan.excluded||{}).map(([k,v])=>`${k} ${v}`);if(excluded.length)fact('검사에서 뺀 것',excluded.join(', '));
   for(const f of findings.slice(0,20))fact(`${SCAN_SEVERITY[f.severity]||f.severity} · ${f.rule}`,(f.message||'')+(f.fix?' 고치는 방법: '+f.fix:''));
   if(findings.length>20)fact('그 밖의 경고',`외 ${findings.length-20}건`);}

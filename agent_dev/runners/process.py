@@ -31,6 +31,7 @@ from dataclasses import dataclass, field
 from agent_dev.adapters.bounded_process import wait_options
 from agent_dev.adapters.pipe_ownership import cleanup_pipe, spawn
 from agent_dev.adapters.process_group import exited_unreaped, signal_owned_group, terminate_tree
+from agent_dev.adapters.sandbox_cache_use import fds, guard_args
 from agent_dev.domain.errors import DomainError, ErrorCode
 
 logger = logging.getLogger(__name__)
@@ -302,13 +303,15 @@ def _write(pipe, data: bytes, stop: threading.Event):
         pass  # the CLI closed its input: it reads what it needs or fails on its own
 
 
-def spawn_cli(command, *, env, cwd, stdin):
-    """Start the CLI in its own session (POSIX) or behind the Job gate (Windows)."""
+def spawn_cli(command, *, env, cwd, stdin, keep_fds=()):
+    """Start the CLI in its own session (POSIX) or behind the Job gate (Windows). ``keep_fds``: held
+    by the process started (the lease supervisor in front of an isolated CLI, T-111)."""
     if os.name != "nt":
         wait_options()  # refuse before starting when the group cannot be pinned
     return spawn(
         command, cwd=cwd, env=env, stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         start_new_session=os.name != "nt", keep_stdin=stdin == subprocess.PIPE,
+        pass_fds=tuple(keep_fds),
     )  # fmt: skip
 
 
@@ -347,13 +350,14 @@ def run_cli(
     on_end: Callable[[int], object] | None = None,
     limit=STDOUT_LIMIT,
     grace=GRACE,
+    keep_fds=(),
 ) -> CliRun:
     deadline = time.monotonic() + timeout
     stdin = subprocess.DEVNULL if input_text is None else subprocess.PIPE
     out = _Stream("stdout", keep=limit, tail=0, line_limit=STDOUT_LINE_LIMIT, on_line=on_line)
     err = _Stream("stderr", keep=0, tail=STDERR_TAIL, line_limit=STDERR_LINE_LIMIT, on_line=on_line)
     with _DeferredInterrupt() as interrupt:
-        process, job = spawn_cli(command, env=env, cwd=cwd, stdin=stdin)
+        process, job = spawn_cli(command, env=env, cwd=cwd, stdin=stdin, keep_fds=keep_fds)
         return _watch(process, job, command, interrupt, out, err, input_text, timeout, deadline,
                       on_start, on_partial, on_end, limit, grace)  # fmt: skip
 
@@ -545,8 +549,16 @@ def pin_executable(command, env):
     raise _missing(Path(first).name or first)
 
 
-def launch(runner, command, *, kind, task_id, phase, input_text, on_line=None, env=None):
-    """A runner's CLI call: pinned executable, lease supervisor, process registry, one lifecycle."""
+def launch(runner, command, *, kind, task_id, phase, input_text, on_line=None, env=None, probe=False, timeout=None):
+    """A runner's CLI call: pinned executable, lease supervisor, process registry, one lifecycle.
+
+    ``probe`` (a capability check such as ``--help`` inside the isolation, T-73): the same
+    lifecycle, but it is not the call (``call_started`` and usage stay as they are). ``timeout``:
+    what is left of the call's time; the isolation set up before the process counts against it,
+    and none left starts nothing. Without it the runner's own timeout, as before."""
+    ends = None if timeout is None else time.monotonic() + timeout
+    if timeout is not None and timeout <= 0:
+        raise subprocess.TimeoutExpired(list(command), 0)
     import sys
 
     from agent_dev.core.cli_home import isolated_environment
@@ -554,36 +566,50 @@ def launch(runner, command, *, kind, task_id, phase, input_text, on_line=None, e
 
     env = isolated_environment(runner.process_env) if env is None else env
     command = pin_executable(command, env)
-    grant = getattr(runner, "lease_config", None)
-    if grant:
-        from agent_dev.adapters import process_guard
+    wrap = getattr(runner, "cli_wrap", None)  # T-73: the CLI inside the OS isolation, the guard outside it
+    try:
+        command, env = wrap(command, env) if wrap else (command, env)
+        grant = getattr(runner, "lease_config", None)
+        if grant:
+            from agent_dev.adapters import process_guard
 
-        command = [sys.executable, process_guard.__file__, "--parent", str(os.getpid()),
-                   "--db", grant["db"], "--resource", grant["resource"],
-                   "--holder", grant["holder"], "--token", str(grant["token"]), "--", *command]  # fmt: skip
-    path = getattr(runner, "process_registry_path", None)
-    held: dict = {}
+            command = [sys.executable, process_guard.__file__, "--parent", str(os.getpid()),
+                       "--db", grant["db"], "--resource", grant["resource"],
+                       "--holder", grant["holder"], "--token", str(grant["token"]),
+                       *guard_args(getattr(runner, "cli_held", None)), "--", *command]  # fmt: skip
+        path = getattr(runner, "process_registry_path", None)
+        held: dict = {}
 
-    def on_start(pid, deadline):
-        runner.call_started = True
-        try:
-            wait = max(0.0, min(REGISTRY_WAIT, deadline - time.monotonic()))
-            registry = ProcessRegistry(path, lock_timeout=wait) if path else ProcessRegistry(lock_timeout=wait)
-            registry.register(task_id=task_id, phase=phase, pid=pid, command=command, kind=kind)
-        except (OSError, ValueError) as exc:  # TimeoutError is an OSError
-            raise DomainError(ErrorCode.POLICY_VIOLATION, REGISTRY_FAILED) from exc
-        registry.lock_timeout = REGISTRY_WAIT
-        held["registry"] = registry
+        def on_start(pid, deadline):
+            if not probe:
+                runner.call_started = True
+            try:
+                wait = max(0.0, min(REGISTRY_WAIT, deadline - time.monotonic()))
+                registry = ProcessRegistry(path, lock_timeout=wait) if path else ProcessRegistry(lock_timeout=wait)
+                registry.register(task_id=task_id, phase=phase, pid=pid, command=command, kind=kind)
+            except (OSError, ValueError) as exc:  # TimeoutError is an OSError
+                raise DomainError(ErrorCode.POLICY_VIOLATION, REGISTRY_FAILED) from exc
+            registry.lock_timeout = REGISTRY_WAIT
+            held["registry"] = registry
 
-    def on_end(pid):
-        if "registry" in held:
-            held["registry"].unregister(pid)
+        def on_end(pid):
+            if "registry" in held:
+                held["registry"].unregister(pid)
 
-    run = run_cli(
-        command, env=env, cwd=runner.workspace_path, input_text=input_text,
-        timeout=runner.timeout_seconds, on_line=on_line, on_start=on_start,
-        on_partial=runner._keep_usage, on_end=on_end,
-    )  # fmt: skip
-    # Numbers only (D20): the size of real outputs, to check the limits against.
-    logger.info("AI CLI output %s: %s", kind, run.stats)
-    return run
+        timeout = runner.timeout_seconds if ends is None else ends - time.monotonic()  # after the wrapper's set-up
+        if timeout <= 0:
+            raise subprocess.TimeoutExpired(list(command), 0)
+        run = run_cli(
+            command, env=env, cwd=runner.workspace_path, input_text=input_text,
+            timeout=timeout, on_line=on_line, on_start=on_start,
+            on_partial=None if probe else runner._keep_usage, on_end=on_end,
+            keep_fds=fds(getattr(runner, "cli_held", None)) if grant else (),  # the guard holds the cache (T-111)
+        )  # fmt: skip
+        # Numbers only (D20): the size of real outputs, to check the limits against.
+        logger.info("AI CLI output %s: %s", kind, run.stats)
+        return run
+    finally:  # the project cache an isolated call held (T-111), let go once the CLI ended
+        cache = getattr(runner, "cli_held", None)
+        if cache is not None:
+            runner.cli_held = None
+            cache.release()

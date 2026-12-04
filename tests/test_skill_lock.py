@@ -334,3 +334,52 @@ def test_link_names_with_spaces_never_collide(tmp_path):
     (one / ".a b").symlink_to("c")
     (two / ".a").symlink_to("b c")
     assert skill_lock.fingerprint(one) != skill_lock.fingerprint(two)
+
+
+class CommitsSkills(Runner):
+    """The first call writes into the work folder's .ai/skills and commits it (a role or hook could)."""
+
+    def execute(self, request):
+        result = super().execute(request)
+        if len(self.calls) == 1:
+            folder = Path(json.loads(request.context)["repositories"]["source"]["worktree"])
+            target = folder / ".ai/skills/새 스킬/SKILL.md"
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text("---\nname: new\ndescription: x\n---\n", encoding="utf-8")
+            git(folder, "add", "-A")
+            git(folder, "-c", "user.name=t", "-c", "user.email=t@localhost", "commit", "-qm", "skill")
+        return result
+
+
+def test_a_committed_skill_change_is_listed_not_an_empty_list(tmp_path):
+    """T-117: the reason names the changed files even when the change was already committed."""
+    runtime = make(tmp_path)
+    runtime.execute("T", "run-1", runner=CommitsSkills())
+    assert "SKILLS_CHANGED" in reasons(runtime)
+    check = [json.loads(r["payload_json"]) for r in runtime.store.db.rows(
+        "SELECT payload_json FROM events WHERE aggregate_id='T' AND kind='SkillCheck'")][-1]  # fmt: skip
+    assert check["files"]["source"] == [".ai/skills/새 스킬/SKILL.md"], check["files"]
+
+
+def test_a_path_too_long_for_the_system_gets_its_own_advice():
+    import errno
+
+    from agent_dev.adapters.skill_references import _copy_failed
+
+    long_path = "/x" * 200
+    message = str(_copy_failed(OSError(errno.ENAMETOOLONG, "File name too long", long_path)))
+    assert "너무 길어(400자)" in message and "DEVROSTER_HOME" in message and "File name" not in message
+    other = str(_copy_failed(OSError(errno.EACCES, "Permission denied", "/m/skills")))
+    assert "스킬 사본을 만들지 못했습니다" in other and "너무 길어" not in other
+    windows = OSError(errno.ENOENT, "path", "C:\\" + "a" * 250)
+    windows.winerror = 3  # "path not found" on a path past MAX_PATH
+    assert "너무 길거나" in str(_copy_failed(windows)) and "너무 길어(" not in str(_copy_failed(windows))  # not certain
+
+
+def test_a_skill_s_allowed_tools_is_not_read_anywhere():
+    """T-117 / ADR 0013: a skill's ``allowed-tools`` never widens a role; it is not read at all yet.
+    Reading it later must only narrow (role policy ∩ skill), and this test is the reminder."""
+    root = Path(__file__).resolve().parents[1] / "agent_dev"
+    readers = [p for p in root.rglob("*.py") if "allowed-tools" in p.read_text(encoding="utf-8")
+               or "allowed_tools" in p.read_text(encoding="utf-8")]  # fmt: skip
+    assert readers == [], readers

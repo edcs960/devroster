@@ -7,7 +7,7 @@ import time
 from contextlib import ExitStack
 from pathlib import Path
 
-from agent_dev.adapters import repository_trust, skill_lock, skill_references
+from agent_dev.adapters import cli_sandbox, repository_trust, skill_lock, skill_references
 from agent_dev.adapters.artifacts import FilesystemArtifacts
 from agent_dev.adapters.cli_runner import CliRunnerAdapter
 from agent_dev.adapters.daily_spend import DailySpend
@@ -103,7 +103,7 @@ PROFILE_KEYS = {
     "preview_services",
     "usage_policy",
     "skills",
-    "ai_tools",
+    "ai_tools", "cli_sandbox",  # T-73: the AI CLI isolation (a project setting)
     "wiki_dir",
     "completion",
     "drift",
@@ -271,8 +271,8 @@ class WorkflowRuntime:
         profile = json.loads(profiles[0]["content_json"])
         # The design condition reads the saved profile, never a per-task override (T-28).
         stored_profile = profile
-        override = task.definition.get("config_override", {})
-        if set(profile) - PROFILE_KEYS or set(override) - PROFILE_KEYS:
+        override = task.definition.get("config_override") or {}  # absent, null or empty: none
+        if set(profile) - PROFILE_KEYS or not isinstance(override, dict) or set(override) - PROFILE_KEYS:
             raise DomainError(ErrorCode.INVALID_INPUT, "Unknown profile configuration key.")
         repository_trust.check_snapshot_inputs(profile, override)
         if "approved_designs" in override:
@@ -728,8 +728,7 @@ class WorkflowRuntime:
                             skill_copies=skill_references.copies(resolved),
                             design_dirs=design_dirs,
                             design_root=delivery_root,
-                            project_checks=project_checks(resolved, self.store, self.root) if provider == "claude_cli" else [],
-                            sensitive_locations=sensitive,
+                            sensitive_locations=sensitive, **cli_sandbox.runner_options(resolved, self.store, self.root, provider),
                         ),
                         workspace,
                         dict(lease, db=str(self.store.db.path)) if lease else None,

@@ -363,7 +363,7 @@
     $('drift-run').disabled = true;
     try { await request('drift-start', {}); loadDrift(generation); } catch (error) { $('drift-run').disabled = false; failure(error); }
   });
-  let previewData = null, prepared = null, session = null, shot = null, element = null;
+  let previewData = null, prepared = null, session = null, shot = null, element = null, relaunch = null;
   // Messages ending in "중…" mean the service or capture is still being prepared.
   // The capture summary on this line stays; only a progress message ('…중…') is cleared after a success.
   function clearProgress() { if ($('preview-status').textContent.endsWith('중…')) previewStatus(''); }
@@ -380,9 +380,17 @@
     const active = previewData.sessions.filter(s => s.state === 'active');
     session = active.length ? active[0] : null;
     $('preview-session').hidden = !session;
-    if (session) $('preview-session-text').textContent = `연결됨 · ${session.origin} · 세션 ${session.generation}${session.owned ? ' · 이 화면이 시작한 서비스' : ' · 기존 실행 서비스(종료하지 않음)'}`;
+    if (session) $('preview-session-text').textContent = `연결됨 · ${session.origin} · 세션 ${session.generation}${session.owned ? ' · 이 화면이 시작한 서비스 · 캡처·코멘트·결정을 30분 동안 하지 않으면 자동 종료' : ' · 기존 실행 서비스(종료하지 않음)'}${(session.isolation_notes || []).length ? ' · 격리 참고: ' + session.isolation_notes.join(' / ') : ''}`;
+    // T-47: the service this screen started ended as idle; "다시 켜기" goes through the same check as a first start.
+    const last = previewData.sessions[0];
+    relaunch = !session && last && last.ended_message && services.some(s => s.id === last.service) ? last.service : null;
+    $('preview-restart').hidden = !relaunch;
+    const ending = !session && last && last.state === 'ending';
+    if (ending) { previewStatus('이 화면이 시작한 서비스를 종료하는 중…'); setTimeout(() => { if (g === generation) loadPreview(g).catch(() => {}); }, 1000); }
+    else if ($('preview-status').textContent === '이 화면이 시작한 서비스를 종료하는 중…') previewStatus('');  // ended without a reason to show
     if (!session && previewData.sessions[0] && previewData.sessions[0].process_lost) previewStatus('DevRoster가 다시 시작되어 이전에 시작한 미리보기 서비스가 종료되었습니다. 서비스를 다시 시작해주세요.');
-    if (!previewData.browser_available) previewStatus('설치된 브라우저 실행기가 설정되지 않아 캡처할 수 없습니다. 변경 검토와 Studio 목업 검토는 계속 사용할 수 있습니다.');
+    if (!previewData.browser_available && !ending) previewStatus('설치된 브라우저 실행기가 설정되지 않아 캡처할 수 없습니다. 변경 검토와 Studio 목업 검토는 계속 사용할 수 있습니다.');
+    if (relaunch) previewStatus(last.ended_message + (previewData.browser_available ? '' : ' 캡처하려면 설치된 브라우저 실행기도 설정해주세요.'));
     threadList($('preview-threads'), previewData.threads, '아직 화면 코멘트가 없습니다.', thread => node('span', `${thread.anchor.path} · ${thread.anchor.element.testid || thread.anchor.element.text || thread.anchor.element.path}`, 'review-meta'));
     $('preview-decisions').replaceChildren(...previewData.decisions.map(d => node('p', `${d.decision === 'approved' ? '화면 확정' : '수정 요청'} · ${d.actor} · ${d.current ? '최신 캡처 기준' : '이전 캡처 기준 (현재 결정 아님)'}${d.design ? ' · 비교한 확정 디자인 ' + d.design.approval_id.slice(0, 12) : ''}${d.note ? ' · ' + d.note : ''}`, 'review-meta')));
     const latest = previewData.captures.find(c => c.current);
@@ -522,7 +530,10 @@
       cleared(form);
       if (success) success(result);
       await loadPreview(generation);
-    } catch (error) { failure(error, form); }
+    } catch (error) {
+      failure(error, form);
+      if (error && error.status === 409) await loadPreview(generation).catch(() => {});  // ended meanwhile (T-47): show it
+    }
     finally { restore(); }
   }
   async function load(keepFile = false) {
@@ -608,7 +619,13 @@
       prepared = await request('preview-prepare', {service: $('preview-service').value});
       $('preview-command').textContent = `실행 명령: ${prepared.service.argv.join(' ') || '(등록되지 않음)'} · 폴더: ${prepared.service.module}/${prepared.service.cwd} · 주소: ${prepared.service.origin} · 현재 ${prepared.running ? '실행 중' : '실행되지 않음'}. ${prepared.notice}`;
       $('preview-confirm').hidden = false;
+      if (relaunch === prepared.service.id) $('preview-start').querySelector('input[value=launch]').checked = true;
     } catch (error) { failure(error); }
+  });
+  $('preview-restart').addEventListener('click', () => {
+    if (!relaunch) return;
+    $('preview-service').value = relaunch;
+    $('preview-prepare').requestSubmit();
   });
   $('preview-start').addEventListener('submit', event => {
     event.preventDefault();

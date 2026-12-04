@@ -1,9 +1,11 @@
 """Capabilities and persistent capacity choose candidates; providers stay inside adapters."""
 
+import sqlite3
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 
+from agent_dev.adapters.cli_sandbox import CliSandboxRefused
 from agent_dev.domain.api_retry import MIN_TRY
 from agent_dev.domain.contracts import PhaseRequest, PhaseResult, ToolConnection
 from agent_dev.domain.errors import DomainError, ErrorCode
@@ -47,6 +49,20 @@ class CapabilityRunnerRegistry:
         self.cooldown_seconds = cooldown_seconds
         self.unsaved: dict[str, list] = {}  # attempt id -> call records the sink could not save
 
+
+    def _note_isolation(self, candidate, request, purpose):
+        """T-73: a CLI that ran without the isolation its approval prefers leaves an event, also
+        for a call with no live log (an optional review)."""
+        state = getattr(getattr(candidate.runner, "isolation", None), "state", "")
+        name = {"isolated": "CliSandboxIsolated", "refused": "CliSandboxRefused"}.get(state, "CliSandboxNotIsolated")
+        note = state in ("isolated", "refused") or getattr(candidate.runner, "isolation_note", "")
+        repository = getattr(self.safety, "repository", None)
+        if note and repository is not None:
+            try:  # a note only: a call is never lost because the note could not be saved
+                repository.event(request.task.task_id, name,
+                                 {"provider": candidate.connection.connection_id, "purpose": purpose, "node": request.phase_id})  # fmt: skip
+            except (DomainError, sqlite3.Error, OSError):
+                pass  # the phase's live log carries the same line
     def execute(self, request: PhaseRequest) -> PhaseResult:
         import json
 
@@ -116,7 +132,11 @@ class CapabilityRunnerRegistry:
                     call = replace(request, timeout_seconds=max(1, int(left)))
                 called = True
                 try:
-                    return self._execute_node(candidate.runner, call, node)
+                    try:
+                        result = self._execute_node(candidate.runner, call, node)
+                    finally:  # failed runs too (a login refused inside the isolation, a timeout)
+                        self._note_isolation(candidate, request, "phase")
+                    return result
                 except DomainError as exc:
                     last = exc
                     if exc.code == ErrorCode.EXTERNAL_TRANSIENT and retry + 1 < tries:
@@ -186,9 +206,12 @@ class CapabilityRunnerRegistry:
                 context=json.dumps(reviewed),
             )
             try:
-                response = candidate.runner.execute(review)
+                try:
+                    response = candidate.runner.execute(review)
+                finally:
+                    self._note_isolation(candidate, request, "cross_check")
             except DomainError as exc:
-                if required or str(exc) in {"SKILLS_CHANGED", "SKILL_UNAVAILABLE"}:
+                if required or str(exc) in {"SKILLS_CHANGED", "SKILL_UNAVAILABLE"} or isinstance(exc, CliSandboxRefused):
                     raise  # a skill lock stop is never an optional review's error (T-113)
                 return {
                     "state": "error",

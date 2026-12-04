@@ -47,13 +47,20 @@ KINDS = {
     "hook": {"keys": SYSTEM, "timeout": 60},
     "mcp_stdio": {"keys": SYSTEM + NETWORK, "timeout": 30},
     "check": {"keys": SYSTEM + NETWORK + TOOLCHAINS + ISOLATION, "timeout": 900},
-    "preview": {"keys": SYSTEM + NETWORK + TOOLCHAINS + ISOLATION, "timeout": None},
+    # A launched preview runs while it is used: no run time limit, but it ends after ``idle``
+    # seconds without a preview action (capture, comment, decision; T-47).
+    "preview": {"keys": SYSTEM + NETWORK + TOOLCHAINS + ISOLATION, "timeout": None, "idle": 1800},
     "git": {"keys": None, "timeout": 300},
 }
 
 
 def timeout(kind: str) -> float | None:
     return KINDS[kind]["timeout"]
+
+
+def idle_timeout(kind: str) -> float | None:
+    """Seconds without use after which a long-running kind is ended (None: never)."""
+    return KINDS[kind].get("idle")
 
 
 def environment(kind: str, source: Mapping[str, str], allowed=(), extra: Mapping[str, str] | None = None) -> dict:

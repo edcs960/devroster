@@ -9,7 +9,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from agent_dev.adapters import gate_sandbox, sandbox_env
+from agent_dev.adapters import gate_sandbox, sandbox_cache_use, sandbox_env, sandbox_ipc
 from agent_dev.adapters.bounded_process import run_bounded
 from agent_dev.adapters.dependency_links import DEPENDENCY_DIRS, is_link, link_dependencies
 from agent_dev.domain.content import redact
@@ -429,9 +429,13 @@ def cleanup(store, safety, task_id="", apply=False, only=None) -> dict[str, Any]
 def clear_sandbox_cache(store, config_root, apply=False) -> dict[str, Any]:
     """The isolation cache of this workspace (tool caches its isolated commands use, T-108): shown,
     and with apply removed so the next isolated command makes and fills it again. Never while a
-    task is running or verifying (its command may be using it)."""
+    task is running or verifying, nor while any isolated command holds it in use (a preview, a
+    hook started after its task: sandbox_cache_use, T-111). ``config_root`` is the workspace's
+    settings root, the one its commands use (WorkflowRuntime.root)."""
     spec = gate_sandbox.spec_maker(store, config_root, {}, {})(False, 0)
     cache, tmp = spec.cache, spec.tmp
+    if not cache:  # never a quiet "nothing there" when the commands' key could not be found
+        raise DomainError(ErrorCode.POLICY_VIOLATION, "이 작업 공간의 격리 캐시 위치를 알 수 없어 비우지 않았습니다.")
     busy = [row["id"] for row in store.db.rows("SELECT id FROM tasks WHERE state IN ('running','verifying')")]
     exists = bool(cache) and os.path.isdir(cache) or bool(tmp) and os.path.lexists(tmp)
     result: dict[str, Any] = {"cache": cache, "exists": exists, "busy_tasks": busy, "applied": False}
@@ -441,14 +445,18 @@ def clear_sandbox_cache(store, config_root, apply=False) -> dict[str, Any]:
         raise DomainError(ErrorCode.POLICY_VIOLATION, "실행 중이거나 검증 중인 작업이 있어 격리 캐시를 비우지 않았습니다: "
                           + ", ".join(busy))  # fmt: skip
     try:
-        sandbox_env.clear(cache)
-        if tmp and os.path.lexists(tmp):  # macOS: the project's own temporary folder and its record (T-110)
-            if os.path.islink(tmp) or not os.path.isdir(tmp):
-                raise OSError("프로젝트 임시 폴더가 폴더가 아닙니다(링크 등). 직접 확인하세요: " + tmp)
-            sandbox_env.remove_tree(tmp)
-        if cache:
-            (Path(spec.cache_root) / sandbox_env.STATE / f"{os.path.basename(cache)}.tmp.json").unlink(missing_ok=True)
+        held = sandbox_cache_use.hold_exclusive(sandbox_cache_use.lock_path(spec.cache_root, os.path.basename(cache)))
     except OSError as exc:
         raise DomainError(ErrorCode.POLICY_VIOLATION, str(exc)) from exc
+    if held is None:  # whatever the tasks' states: a preview or a hook after its task holds it too
+        raise DomainError(ErrorCode.POLICY_VIOLATION, "격리 캐시를 쓰는 명령(미리보기·훅·검증 등)이 실행 중이라 비우지 않았습니다.")
+    try:
+        sandbox_env.clear(cache)
+        if tmp:  # macOS: the project's own temporary folder and its record (T-110), under its lock
+            sandbox_ipc.clear_tmp(tmp, gate_sandbox.tmp_state(spec))
+    except OSError as exc:
+        raise DomainError(ErrorCode.POLICY_VIOLATION, str(exc)) from exc
+    finally:
+        held.close()
     return dict(result, exists=False, applied=True)
 

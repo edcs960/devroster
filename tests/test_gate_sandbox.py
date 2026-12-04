@@ -419,11 +419,13 @@ def test_a_missing_program_is_found_missing_before_wrapping(tmp_path, monkeypatc
 def test_wrapping_names_the_program_by_its_path(tmp_path, monkeypatch):
     tool(monkeypatch, "sandbox-exec")
     wrapped = G.wrap([sys.executable, "-c", "pass"], spec(tmp_path), env=dict(os.environ), cwd=tmp_path)
+    wrapped.release()
     assert wrapped.argv[0] == G.SANDBOX_EXEC and wrapped.argv[-3:] == [sys.executable, "-c", "pass"]
     assert wrapped.isolation == {"state": "isolated", "tool": "sandbox-exec", "network": False}
     monkeypatch.setattr(G.shutil, "which", lambda name, **k: "/usr/bin/bwrap" if name == "bwrap" else sys.executable)
     tool(monkeypatch, "bwrap")
     wrapped = G.wrap(["python3", "-c", "pass"], spec(tmp_path), env={"PATH": "/x"}, cwd=tmp_path)
+    wrapped.release()
     assert wrapped.argv[0] == "/usr/bin/bwrap" and wrapped.argv[-4:] == ["--", sys.executable, "-c", "pass"]
 
 
@@ -915,14 +917,17 @@ def test_temporary_files_and_java_go_to_the_projects_folder_only_when_it_is_safe
     assert I.darwin_env("", {}) == {} and I.darwin_env("/a b/k", {}) == {}  # never an empty or split value
 
 
-def test_only_a_jvms_own_attach_socket_matches():
-    from agent_dev.adapters import sandbox_ipc as I
-
-    pattern = re.compile(I.java_pid_pattern("/private/var/folders/a/b"))
-    assert pattern.match("/private/var/folders/a/b/T/.java_pid123")
-    for other in ("/private/var/folders/a/b/T/.java_pid1/x", "/private/var/folders/a/b/T/.java_pid1x",
-                  "/private/var/folders/a/b/C/.java_pid1", "/private/var/folders/a/bX/T/.java_pid1"):
-        assert not pattern.match(other), other
+def test_no_jvm_attach_socket_is_made_or_reached(tmp_path):
+    """T-120: a JVM's attach socket name cannot tell this command's JVM from one outside (an agent
+    loaded into a JVM outside the isolation, measured): no rule names it any more."""
+    s = dataclasses.replace(spec(tmp_path), user_tmp="/private/var/folders/a/b", tmp_root="/private/tmp/drs-1")
+    profile, params = G.darwin_profile(s)
+    named = [n for n, v in params.items() if "java_pid" in v]
+    assert named == ["JVM0", "JVM1"] and re.match(params["JVM0"], "/private/var/folders/xy/zz/T/.java_pid12.tmp")
+    assert re.match(params["JVM1"], "/private/var/folders/a/b/T/.attach_pid3")  # this user's folder, as known
+    rules = [line for line in profile.splitlines() if '(param "JVM0")' in line]
+    assert rules == ['(deny file-write* (regex (param "JVM0") (param "JVM1")))']  # only ever denied, never allowed or reached
+    assert not re.match(params["JVM0"], "/private/var/folders/xy/zz/T/other.sock")
 
 
 def test_the_macos_profile_reaches_out_only_where_planned(tmp_path):
@@ -1012,12 +1017,12 @@ def test_a_read_only_scanner_gets_no_temporary_folder_rules_and_reaches_nothing(
     assert not [line for line in tail if line.startswith(("(allow network-outbound", "(allow file-write"))]
     writable = dataclasses.replace(s, read_only=False)
     reopen = I.darwin_before_reopen(writable, group)
-    assert reopen[0].startswith("(deny file-read-data file-write* (DRS") and "(UTR literal" in reopen[-1]
+    assert reopen[0].startswith("(deny file-write* (regex") and "java_pid" in reopen[0]  # no JVM attach name made (T-120)
+    assert reopen[1].startswith("(deny file-read-data file-write* (DRS") and "(UTR literal" in reopen[-1]
     assert I.key_places("/h") == [os.path.join("/h", place) for place in I.KEY_PLACES]
     assert I.key_places("/h", "/u")[-1] == os.path.join("/u", "T", "gemini", "ide")
-    bare = dataclasses.replace(writable, user_tmp="", tmp_root="")  # neither folder known: no rule for them
-    assert I.darwin_before_reopen(bare, group) == []
-    assert not [line for line in I.darwin_tail(bare, group) if "JPID" in line]
+    bare = dataclasses.replace(writable, user_tmp="", tmp_root="")  # neither folder known: only the JVM names denied
+    assert [line for line in I.darwin_before_reopen(bare, group) if "java_pid" not in line] == []
     assert I.linux_args(s, lambda *a: None) == ["--unshare-ipc"]  # a scanner: nothing written, not even /tmp
 
 
@@ -1030,6 +1035,7 @@ def test_a_temporary_folder_that_cannot_be_checked_or_recorded_is_not_used(tmp_p
     blocker.write_text("x", encoding="utf-8")
     assert "준비하지 못함" in I.prepare_tmp(str(root), str(folder), blocker / "k.tmp.json")
     assert I._recently_made(str(tmp_path / "missing")) is True  # unreadable: treated as put there by someone
+    folder.mkdir(parents=True)  # the record's folder is checked first now (T-111): nothing made before it
     assert I._recently_made(str(folder)) is False
 
 
@@ -1043,9 +1049,12 @@ def test_a_pytest_gates_observation_folder_is_found_only_when_observe_made_it(tm
     assert observed_folder({"PYTHONPATH": "/x/elsewhere", "PYTEST_PLUGINS": "_devroster_observe_ab"}) == ""
 
 
-def test_a_pytest_gate_writes_its_observations_where_observe_put_the_plugin(tmp_path):
+def test_a_pytest_gate_writes_its_observations_where_observe_put_the_plugin(tmp_path, monkeypatch):
+    from agent_dev.adapters import verification
     from agent_dev.adapters.pytest_attestation import observe
     from agent_dev.adapters.verification import with_observation
+
+    monkeypatch.setattr(verification, "_outside_tmp", lambda parent: "")  # Linux played here: this temp folder stands for /tmp
 
     base = G.Spec(mode="prefer", writable=("/w",))
     with observe([sys.executable, "-m", "pytest"], {"PATH": os.path.dirname(sys.executable)}, tmp_path, tmp_path) as (env, _):
@@ -1075,3 +1084,117 @@ def test_an_observation_folder_replaced_by_a_link_refuses_the_gate(tmp_path):
     assert made.writable == ("/w",) and made.refused and str(target) not in made.writable
     elsewhere = {"PYTHONPATH": str(tmp_path / "devroster-pytest-x"), "PYTEST_PLUGINS": "_devroster_observe_ab"}
     assert "정해진 위치 밖" in with_observation(G.Spec(mode="prefer"), elsewhere, platform="linux").refused
+
+
+# --- T-73 1a: an AI CLI's own home (no caller yet) ---------------------------------------------
+
+
+def _cli(tmp_path):
+    mgmt = tmp_path / "mgmt"
+    claude, codex, skills = mgmt / "cli" / "claude", mgmt / "cli" / "codex", mgmt / "skills"
+    for folder in (claude, codex, skills):
+        folder.mkdir(parents=True)
+    (claude / "settings.json").write_text("{}", encoding="utf-8")
+    (skills / "SKILL.md").write_text("x", encoding="utf-8")
+    return claude, codex, skills
+
+
+def test_a_gate_spec_gets_no_cli_home_and_its_rules_are_unchanged(tmp_path):
+    claude, _, skills = _cli(tmp_path)
+    gate = spec(tmp_path)
+    assert gate.app_home == "" and gate.app_kept == () and gate.readable == ()
+    _, params = G.darwin_profile(gate)
+    assert not any(name.startswith(("A", "AK", "AL", "RD")) for name in params), params
+    assert all(op != "--bind-try" or not d.startswith(str((tmp_path / "mgmt").resolve())) for op, _, d in _mounts(G.bwrap_args(gate, environ={}, uid=None)))
+    cli = spec(tmp_path, kind="cli", app_home=claude, app_kept=[claude / "settings.json"], readable=[skills])
+    assert cli.cpu_seconds is None and G.Spec.from_json(cli.to_json()) == cli
+    # The same spec without the CLI fields is the gate spec: nothing else changed for a CLI.
+    plain = dataclasses.replace(cli, app_home="", app_kept=(), readable=(), kind="gate", cpu_seconds=gate.cpu_seconds)
+    assert plain == gate
+
+
+def test_only_the_cli_s_own_home_is_opened_again_and_devroster_s_files_in_it_stay_fixed(tmp_path):
+    claude, codex, skills = _cli(tmp_path)
+    kept = claude / "settings.json"
+    s = spec(tmp_path, kind="cli", network=True, app_home=claude, app_kept=[kept], readable=[skills])
+    profile, params = G.darwin_profile(s)
+    lines = profile.splitlines()
+    name = lambda value: next(k for k, v in params.items() if v == str(value))
+    deny_cli = next(i for i, line in enumerate(lines) if line.startswith("(deny file-read* file-write*") and f'"{name((tmp_path / "mgmt" / "cli").resolve())}"' in line)
+    allow = next(i for i, line in enumerate(lines) if line.startswith("(allow file-read* file-read-data file-write*") and f'"{name(claude.resolve())}"' in line)
+    keep = next(i for i, line in enumerate(lines) if line.startswith("(deny file-write*") and f'"{name(kept.resolve())}"' in line)
+    read = next(i for i, line in enumerate(lines) if line.startswith("(allow file-read* ") and f'"{name(skills.resolve())}"' in line)
+    assert deny_cli < allow < keep and deny_cli < read  # later rules win
+    assert not any(str(codex.resolve()) == v for v in params.values()), "another CLI's home is never named"
+    mounts = _mounts(G.bwrap_args(s, environ={}, uid=None))
+    order = [d for _, _, d in mounts]
+    cli_dir = str((tmp_path / "mgmt" / "cli").resolve())
+    assert ("--tmpfs", None, cli_dir) in mounts
+    assert order.index(cli_dir) < order.index(str(claude.resolve())) < order.index(str(kept.resolve()))
+    assert ("--bind", str(claude.resolve()), str(claude.resolve())) in mounts  # required: gone, it stops
+    assert ("--ro-bind", str(kept.resolve()), str(kept.resolve())) in mounts
+    assert ("--ro-bind", str(skills.resolve()), str(skills.resolve())) in mounts
+    assert str(codex.resolve()) not in order
+
+
+def test_a_cli_home_elsewhere_is_refused(tmp_path):
+    _cli(tmp_path)
+    for elsewhere in (tmp_path / "mgmt" / "cli", tmp_path / "home", tmp_path / "mgmt" / "cli" / "claude" / "deeper"):
+        elsewhere.mkdir(parents=True, exist_ok=True)
+        assert "AI CLI 홈" in spec(tmp_path, kind="cli", app_home=elsewhere).refused, elsewhere
+
+
+def test_kept_files_and_readable_places_are_checked_before_anything_is_opened(tmp_path):
+    claude, codex, skills = _cli(tmp_path)
+    (claude / ".gemini").mkdir()
+    (claude / ".gemini" / "DEVROSTER-a.md").write_text("x", encoding="utf-8")
+    (tmp_path / "mgmt" / "credentials").mkdir()
+    (tmp_path / "mgmt" / "credentials" / "key").write_text("K", encoding="utf-8")
+    ok = spec(tmp_path, kind="cli", app_home=claude, app_kept=[claude / ".gemini" / "DEVROSTER-a.md"], readable=[skills])
+    assert not ok.refused and ok.app_kept == (str((claude / ".gemini" / "DEVROSTER-a.md").resolve()),)
+    _, params = G.darwin_profile(ok)
+    pinned = {v for k, v in params.items() if k.startswith("AL")}
+    assert str((claude / ".gemini").resolve()) in pinned and str(claude.resolve()) in pinned  # not moved away and back
+    gemini = str((claude / ".gemini").resolve())
+    order = [d for _, _, d in _mounts(G.bwrap_args(ok, environ={}, uid=None))]
+    assert ("--bind", gemini, gemini) in _mounts(G.bwrap_args(ok, environ={}, uid=None))  # Linux: a mount point
+    assert order.index(str(claude.resolve())) < order.index(gemini) < order.index(ok.app_kept[0])
+    lines = G.darwin_profile(ok)[0].splitlines()
+    above = {v for k, v in G.darwin_profile(ok)[1].items() if k.startswith("RP")}
+    assert {str(skills.resolve()), str(skills.resolve().parent), str(tmp_path.resolve())} <= above  # not moved away and back
+    written = next(i for i, line in enumerate(lines) if line.startswith("(deny file-write*") and '(param "RW0")' in line)
+    assert written > next(i for i, line in enumerate(lines) if '(param "RD0")' in line)  # readable never written
+    # A readable place never overlaps what is written: inside it could be moved away and back,
+    # around it a deeper bind would write it again.
+    for place in (claude / ".gemini", claude):  # inside DevRoster's CLI folder: a protected place too
+        assert "위치와 겹침" in spec(tmp_path, kind="cli", app_home=claude, readable=[place]).refused, place
+    worktree = tmp_path / "wt" / "T" / "src"
+    worktree.mkdir(parents=True, exist_ok=True)
+    for place in (worktree, tmp_path / "wt"):
+        assert "쓰는 위치와 겹침" in spec(tmp_path, kind="cli", app_home=claude, readable=[place]).refused, place
+    assert "위치가 없음" in spec(tmp_path, kind="cli", app_home=claude, readable=[tmp_path / "nowhere"]).refused
+    (claude / "outside-link").symlink_to(tmp_path / "mgmt" / "credentials")
+    (claude / "linked-key").symlink_to(tmp_path / "mgmt" / "credentials" / "key")
+    for kept in (tmp_path / "mgmt" / "credentials" / "key",  # outside the home
+                 claude / "outside-link" / "key",  # through a link put there
+                 claude / "linked-key",  # a link itself
+                 claude / "missing.json",  # nothing there
+                 claude / ".." / "codex" / "x"):  # fmt: skip
+        assert "실제 파일이 아님" in spec(tmp_path, kind="cli", app_home=claude, app_kept=[kept]).refused, kept
+    for place in (tmp_path / "mgmt", tmp_path / "mgmt" / "cli", codex, tmp_path / "mgmt" / "credentials", tmp_path / "home"):
+        place.mkdir(parents=True, exist_ok=True)
+        assert "보호 위치와 겹침" in spec(tmp_path, kind="cli", app_home=claude, readable=[place]).refused, place
+    (tmp_path / "mgmt" / "cli" / "alias").symlink_to(codex)  # another CLI's home through a link
+    assert "실제 폴더가 아님" in spec(tmp_path, kind="cli", app_home=tmp_path / "mgmt" / "cli" / "alias").refused
+    assert "실제 폴더가 아님" in spec(tmp_path, kind="cli", app_home=tmp_path / "mgmt" / "cli" / "gone").refused
+    s = spec(tmp_path, kind="cli", app_home=claude)
+    assert not s.refused and not any(G.under(p, s.app_home) for p in s.protected_read if p != s.app_home)
+
+
+def test_a_cli_home_holding_a_protected_place_is_refused(tmp_path):
+    from agent_dev.adapters.sandbox_paths import cli_places
+
+    claude, _, _ = _cli(tmp_path)
+    inside = str((claude / "secret").resolve())
+    assert "보호 위치가 있음" in cli_places(tmp_path / "mgmt", claude, (), (), (inside,))[3]
+    assert cli_places(tmp_path / "mgmt", claude, (), (), (str((tmp_path / "mgmt" / "cli").resolve()),))[3] == ""

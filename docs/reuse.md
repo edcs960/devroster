@@ -1,6 +1,6 @@
 # 다른 프로젝트에서 사용하기
 
-DevRoster 0.6.0. Python 3.11+와 Git을 사용하는 로컬 개발 프로젝트용이다. 기본 명령은 `devroster`이고 `fa`·`agent-dev`는 같은 명령의 별칭이다. 특정 도메인의 역할 파일이나 폴더 구조를 요구하지 않는다.
+DevRoster 0.6.1. Python 3.11+와 Git을 사용하는 로컬 개발 프로젝트용이다. 기본 명령은 `devroster`이고 `fa`·`agent-dev`는 같은 명령의 별칭이다. 특정 도메인의 역할 파일이나 폴더 구조를 요구하지 않는다.
 
 **목차**
 
@@ -29,7 +29,7 @@ python -m venv .venv
 # macOS/Linux
 source .venv/bin/activate
 # Windows는 .venv/Scripts/activate 사용
-python -m pip install /path/to/devroster-0.6.0-py3-none-any.whl
+python -m pip install /path/to/devroster-0.6.1-py3-none-any.whl
 devroster init --root /path/to/my-project --name MyProject --preset python
 cd /path/to/my-project
 devroster doctor
@@ -45,7 +45,7 @@ devroster dashboard
 - 기존 wheel 설치를 업데이트할 때는 같은 버전의 실행 파일도 갱신되도록 다시 설치한다.
 
 ```sh
-python -m pip install --force-reinstall --no-deps /path/to/devroster-0.6.0-py3-none-any.whl
+python -m pip install --force-reinstall --no-deps /path/to/devroster-0.6.1-py3-none-any.whl
 ```
 
 **초기 상태**
@@ -332,6 +332,7 @@ git clone SOURCE_URL /path/to/source-checkout
 - **새 테스트**: project isolation/discovery, readonly doctor/query, auth 출력 보호, profile revision/relative worktree, backup/restore/revocation/tamper/secret/collision, HTTP 보안.
 - **회귀·정적 검사**: 전체 회귀와 scoped lint/type/schema/compile/wheel 검증.
 - **`scripts/smoke_wheel.py`**: clean venv에 wheel을 `--no-deps` 설치해 starter/new CLI가 legacy OpenAI 의존성 없이 동작하는지 확인. 두 프로젝트와 하위 cwd, fake phase runner/실제 local verification, bundle restore 검증. 기본 설치는 runtime dependencies가 없고 OpenAI는 선택 extra이다.
+- **`scripts/bench_watch.py`**: 합성 저장소(기본 추적 파일 10만·무시 파일 10만)에서 변경 감시 단계(`capture`, 무시 항목 감시, 검증 근거, 기준선 트리)의 시간을 재서 JSON으로 출력. 시험 스위트 밖 측정 도구이고, 결과는 [architecture.md](architecture.md)의 '변경 감시 비용'에 기록.
 - **브라우저**: 실제 브라우저로 desktop/mobile/API/data 렌더링, text-only evidence와 console 검사. 임시 fixture의 로컬 Codex login status probe 확인.
 - **실제 AI 실행**: `scripts/smoke_live.py --run`으로 따로 확인한다(아래). GitHub/Figma/scanner 연동, Windows/Linux 실 OS와 remote GitHub CI 실행은 미검증.
 - **CI 구성**: Ubuntu/macOS/Windows × Python3.11/3.14 portable 검사와 installed-wheel smoke를 구성했다.
@@ -392,6 +393,30 @@ devroster upgrade --recover --json              # 중단된 journal이 있을 �
 - 원본 config가 나중에 수정됐다면 자동 복구로 덮어쓰지 않고 수동 검토를 요구한다.
 - 검증된 ZIP은 복구 수단이며 bundle restore는 기존 승인 해제 정책을 따른다.
 - 지원하지 않는/newer workspace·schema는 거부한다.
+
+### 0.6.0에서 0.6.1로 올릴 때
+
+올리기 전에 `devroster backup create /safe/pre-0.6.1.zip`으로 통합 백업을 만든다. 0.6.1은 macOS 검증 격리의 보안 수정(격리 밖 Java 프로그램에 붙는 길 차단)을 담고 있어, **0.6.0으로 되돌리면 그 수정이 빠진다.** 아래 표에서 되돌린 경우를 적지 않은 것은 확인하지 않았다.
+
+| 바뀌는 것 | 올린 뒤 | 0.6.0으로 되돌리면 |
+|---|---|---|
+| macOS 격리 안 Java attach | macOS 격리 실행은 사용자 임시 폴더의 JVM attach 자리(HotSpot `.java_pid`·`.attach_pid`, OpenJ9 `.com_ibm_tools_attach`)를 소켓·링크·파일·폴더 어느 형태로도 만들지 못하고, 격리 밖 JVM의 attach 소켓에 접속하거나 지우거나 옮기지 못한다. 0.6.0에서는 격리 밖에서 attach를 받고 있는 JVM(진단 도구나 프로파일러가 한 번 붙은 JVM)에 격리된 명령이 에이전트를 올려 격리 밖 권한으로 코드를 실행하거나, 그 JVM의 attach 소켓을 사칭할 수 있었다. 그래서 격리 안에서는 JVM에 실행 중에 붙는 방식(Mockito inline mock maker의 self-attach, `jcmd`, 실행 중 붙는 프로파일러)이 동작하지 않으니 에이전트는 `-javaagent`로 붙인다(Mockito self-attach는 0.6.0에서도 격리 안에서 실패했다). 작업 폴더 안 소켓과 격리 밖 동작은 그대로다([격리 때문에 실패할 때](operations.md#격리-때문에-실패할-때)) | 격리된 명령이 격리 밖 JVM에 붙을 수 있는 문제가 다시 생긴다 |
+| MCP 실행 문법 | 실행 확인이 실행될 코드를 잴 수 있는 형태만 허용한다. uv는 `uv run --no-sync [--directory 폴더] 경로.py`만 되고(먼저 `uv sync`, 연결 환경변수의 `UV_*`·`VIRTUAL_ENV` 불가), `go run`·`java`·`dotnet`·`ruby`·Windows `py` 같은 호스트, `node --test`·`bun test`·`deno test`, `--watch`·`--hot`, 표에 없는 node·python 옵션(`--inspect` 등)은 거부한다. **이미 저장된 `uv run server.py` 같은 연결은 이전 버전의 확인을 인정하지 않고 옮기지도 않아** 오류로 보이니, 이유에 나온 대로 고쳐 다시 등록·확인한다([업그레이드 뒤 이전](operations.md#mcp-실행-확인), [ADR 0016](adr/0016-mcp-launch-grammar.md)) | 확인하지 않았다 |
+| Gemini 앱 홈 `.env` | 앱 전용 Gemini 홈의 `.gemini/.env`에서 로그인 이름과 프록시만 Gemini 실행에 들어간다. 그 밖의 이름(`NODE_OPTIONS` 등)은 빈 값으로 넘어가니 필요하면 앱 실행 환경에 둔다(앱 홈 `.env`의 `GOOGLE_GEMINI_BASE_URL`도 빈 값이 되어, 이전에 거부되던 설정이 같은 파일의 API 키로 기본 Gemini 주소에 연결될 수 있다. 앱 실행 환경에 둔 사용자 지정 주소는 계속 거부). Cloud Shell 로그인 판정이 실제 대입되는 프로젝트로 맞춰진다 | 확인하지 않았다 |
+| Gemini 실행별 정책 파일 | Gemini의 관리 정책(`--admin-policy`)·시스템 설정·무시 파일을 사용자 임시 폴더 대신 관리 폴더 안 실행별 폴더(권한 0700, 새 파일로만 만들고 실행 뒤 삭제, 강제 종료로 남은 폴더는 하루 지난 것부터 다음 실행이 지움)에 만든다. 사용자 임시 폴더에서는 다른 프로젝트의 검증 명령 등이 DevRoster의 쓰기와 Gemini의 읽기 사이에 파일을 바꿀 수 있었다. DevRoster가 CLI 홈에 두는 파일도 링크를 따라가지 않고 읽고 쓴다. **Windows에서는 작업 폴더와 관리 폴더가 다른 드라이브(또는 네트워크 공유)에 있으면 Gemini를 실행하지 않으니** 같은 드라이브에 둔다 | 0.6.0은 다시 사용자 임시 폴더에 정책 파일을 만든다(이 보안 보강이 빠짐) |
+| 격리 캐시 비우기 | 격리 명령마다 캐시를 준비하기 전부터 명령(과 그것이 시작한 프로세스)이 끝날 때까지 캐시 사용 잠금을 쥔다. 격리 캐시를 쓰는 명령(미리보기 서비스, 작업이 끝난 뒤 도는 훅, 검증 등)이 하나라도 실행 중이면 `devroster worktree cache-clear --apply`가 거부되니, 미리보기를 끄고 명령이 끝난 뒤 다시 한다. 멈춘 미리보기 감시 프로세스를 강제로 끝낸 경우에는 DevRoster를 다시 시작할 때까지 거부된다. 비우는 동안 시작한 명령은 기다렸다가 캐시를 다시 만들고, 30초를 넘기면 멈춘다. 캐시 위치를 알 수 없으면 오류로 알린다. 예전 배치(엔진 폴더에 설정)에서도 명령들이 쓰는 같은 캐시를 비운다. 캐시 뿌리의 `.locks`·`.state`는 격리 안에서 가린다([격리 캐시 비우기](operations.md#격리-캐시-비우기)) | 0.6.0은 실행·검증 중인 작업만 보고 거부하므로, 미리보기 등이 캐시를 쓰는 중에도 비울 수 있다 |
+| 격리 참고 기록 | 격리가 일부를 빼고 실행했으면(홈 안 임시 폴더 경로에 링크가 있어 다시 열지 않음, 너무 넓은 곳을 가리키는 비밀 폴더 링크를 가리지 않음, 사용자 임시 폴더 위치 모름) 검증 증거·미리보기 세션·AI CLI 실시간 로그에 `[격리 참고: …]` 줄이 남는다. 링크가 가리키는 절대 경로는 적지 않는다. macOS 사용자 임시 폴더 위치를 알아내지 못하면 30초 뒤 다시 묻는다([검증 격리](operations.md#검증-격리)) | - |
+| Linux pytest 관찰 폴더 | Linux에서 pytest 게이트의 관찰 폴더는 `TMPDIR`이 호스트 `/tmp` 아래일 때만 연다. **`TMPDIR`을 `/tmp` 밖(`/scratch`·`/var/tmp` 등)에 두었다면 pytest 게이트가 멈추니** `/tmp` 아래의 링크 없는 자기 소유 폴더나 `/tmp` 자체로 지정한다. 위 폴더가 다른 사용자 소유이거나 누구나 쓸 수 있는데 sticky 비트가 없어도 거부한다(다른 구성원이 없는 자기 전용 그룹 쓰기는 허용). macOS는 영향이 없다([격리 때문에 실패할 때](operations.md#격리-때문에-실패할-때)) | 0.6.0은 `/tmp` 밖 관찰 폴더도 연다(이 보안 보강이 빠짐) |
+| Linux 아직 없는 보호 위치 | 보호 위치가 아직 없으면(예: 홈 안 링크가 가리키는 홈 밖 dotfiles) bubblewrap이 묶지 못하므로, 가장 가까운 있는 상위 폴더를 격리 안에서 읽기 전용으로 묶는다. 그 폴더에 쓰는 검증 명령은 격리 안에서 실패할 수 있다. 상위 폴더가 홈 안·최상위·공용 폴더이거나 작업 폴더·캐시·임시 폴더·AI CLI 홈을 담는 경우 등은 묶지 않는다([격리 때문에 실패할 때](operations.md#격리-때문에-실패할-때)) | - |
+| Linux 네트워크 허용 명령 알림 | Linux에서 **네트워크 허용**을 켠 격리 명령(네트워크 허용 검증 명령·훅, 미리보기 서비스, AI CLI 격리)은 호스트 네트워크를 그대로 써서 localhost 서비스·디버그 포트·추상 유닉스 소켓(X11 등)에 닿는다. 이번 버전은 이를 증거·미리보기·AI CLI 로그에 `[격리 참고: …]`로 알리기만 하고 막지는 않는다([README의 남은 위험](../README.md#남은-위험)) | - |
+| AI CLI 격리(실험) | 프로젝트 프로필 최상위 `cli_sandbox`(`off` 기본·`prefer`·`require`)가 새로 생겼다. 기본값 `off`는 저장하지 않아 기존 설정은 그대로이고 동작도 바뀌지 않는다. 켜면 새로 승인한 작업의 Claude·Gemini 작업 단계를 OS 격리 안에서 실행한다(Codex는 아직 연결 전이라 `require`는 AI 호출 전에 멈춤). 지금은 `devroster project profile`의 JSON으로만 바꾼다. 격리 안 Gemini는 홈에 쓰지 못해 로그인 갱신(OAuth)이 되지 않아 멈출 수 있고, macOS 구독 로그인 Claude는 키체인을 읽지 못해 실패할 수 있다([운영 가이드](operations.md)의 'AI CLI 격리(실험)') | `cli_sandbox`를 저장한 프로필은 0.6.0이 승인할 때 알 수 없는 설정(`Unknown profile configuration key.`)으로 거부한다(코드에서 확인). 되돌리기 전에 그 항목을 지운다. 0.6.1에서 승인한 작업을 0.6.0이 이어서 실행하는지는 확인하지 않았다 |
+| 미리보기 유휴 종료 | DevRoster가 띄운 미리보기 서비스는 그 세션의 캡처·요소 코멘트·화면 검토 결정이 30분 동안 없으면 종료된다(브라우저로 서비스에 직접 접속한 것은 세지 않음). 다음 동작 때 이유와 **다시 켜기**가 나오고, 처음 시작할 때처럼 실행 정보를 확인한 뒤 다시 시작한다. 연결만 한 서비스는 종료하지 않는다([훅과 미리보기](operations.md#훅과-미리보기), [변경 검토](web-user-guide.md#6-변경-검토)) | - |
+| 실행 전 확인의 하루 상한 | 계획 승인·빠른 수정·실행·이어서 실행의 실행 전 확인에 오늘 종량제 추정 사용과 하루 상한 한 줄이 나온다. 이미 닿았거나 읽지 못하면 경고로 보이지만 승인은 막지 않는다([하루 상한으로 멈췄을 때](operations.md#하루-상한으로-멈췄을-때)) | - |
+| 스킬 확인 안내 | 작업 폴더의 `.ai/skills`가 바뀌어 멈출 때 바뀐 파일 목록이 작업 시작 커밋과 비교해 이미 커밋한 변경도 보여 준다. 실행 전 확인에 프로젝트 폴더 `.ai/skills`의 커밋하지 않은 수정 개수 안내가, 스킬 사본 경로가 너무 길면 `DEVROSTER_HOME`을 짧은 경로로 옮기라는 안내가 나온다([스킬 확인으로 멈췄을 때](operations.md#스킬-확인으로-멈췄을-때)) | - |
+| 확인 창 `Ctrl+Enter` | 되돌릴 수 있는 확인 창(Studio의 문서 다시 생성·템플릿이나 파일 내용으로 바꾸기, 설정의 저장 전 역할 삭제·검증 명령을 기본 명령으로 바꾸기)은 `Ctrl+Enter`로 확인된다. 되돌릴 수 없는 확인은 버튼을 직접 눌러야 한다([웹 사용 가이드](web-user-guide.md#새-웹-작업실-빠른-시작)) | - |
+
+- 작업 공간 형식(`engine_version` 0.3.0)과 DB schema(4)는 바뀌지 않으므로 `devroster upgrade`는 필요 없다.
+- 이번 버전에도 남은 위험이 있다. [README의 남은 위험](../README.md#남은-위험)을 확인하고 신뢰하는 저장소에서만 쓴다.
 
 ### 0.5.1에서 0.6.0으로 올릴 때
 

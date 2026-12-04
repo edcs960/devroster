@@ -75,7 +75,12 @@ def _setting_project(db):
     if not db.rows("SELECT name FROM sqlite_master WHERE name='workspace_settings'"):
         return None
     rows = db.rows("SELECT settings_json FROM workspace_settings WHERE id=1")
-    return json.loads(rows[0]["settings_json"]).get("project_id") if rows else None
+    if not rows:
+        return None
+    try:  # which project's cap applies cannot be told: never read as "no cap" (T-116)
+        return json.loads(rows[0]["settings_json"]).get("project_id")
+    except (ValueError, AttributeError, TypeError) as exc:
+        raise DailyCapUnreadable(str(exc)) from exc
 
 
 def cap_setting(db, marker_project=None):

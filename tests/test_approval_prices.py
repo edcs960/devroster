@@ -352,3 +352,144 @@ def test_console_quick_preview_has_the_isolation_line(tmp_path, monkeypatch):
     assert "'필수'" in value["sandbox_warning"]
     assert any(note.startswith("검증 격리: 필수 · 이 컴퓨터: 격리 없이") for note in value["notes"])
 
+
+
+def test_console_preview_shows_today_s_spend_against_the_daily_cap(monkeypatch, workspace):  # noqa: F811
+    """T-116: a line about the daily cap on checks that lead to AI calls, from the current settings."""
+    from agent_dev.adapters import agent_console
+
+    _first, result = prepared(workspace)
+    console = AgentConsole(workspace[0])
+    ask = {"operation": "plan.approve", "fields": {"plan_id": result["plan_id"]}, "options": {}}
+    views = iter([{"state": "set", "cap": 10.0, "spent": 3.2, "currency": "USD", "reached": False, "unknown_calls": 1},
+                  {"state": "set", "cap": 10.0, "spent": 10.4, "currency": "USD", "reached": True},
+                  {"state": "none"}])  # fmt: skip
+    monkeypatch.setattr(agent_console, "today_view", lambda root: next(views))
+    first = console.preview(ask)
+    assert "하루 상한 $10.00, 오늘 종량제 $3.20" in first["cost_guard"] and "비용 모름 1회 제외" in first["cost_guard"]
+    assert "현재 설정을 따릅니다" in first["cost_guard"] and first["cost_guard_warn"] is False
+    reached = console.preview(ask)
+    assert reached["cost_guard_warn"] is True and "이미 닿았습니다" in reached["cost_guard"]
+    assert reached["preview_digest"] == first["preview_digest"]  # the approval does not depend on it
+    assert console.preview(ask)["cost_guard"].startswith("하루 상한 없음")
+    assert "cost_guard" not in console.preview({"operation": "preset.list", "fields": {}, "options": {}})
+
+    def broken(root):
+        raise ValueError("bad")
+
+    monkeypatch.setattr(agent_console, "today_view", broken)
+    shaky = console.preview(ask)
+    assert shaky["cost_guard_warn"] is True and "확인하지 못했습니다" in shaky["cost_guard"]
+
+
+def test_daily_cap_line_uses_the_usage_screen_amounts():
+    from agent_dev.domain.daily_cap import guard_line, money
+
+    assert money(13000, "KRW") == "₩13,000" and money(0.0123, "USD") == "$0.0123" and money(12.5, "USD") == "$12.50"
+    assert money(0, "USD") == "$0.00" and money(1000.5, "KRW") == "₩1,001"  # as /usage (usage.js) shows them
+    assert money(1.125, "USD") == "$1.13" and money(0.1, "USD") == "$0.10" and money(1234.567, "USD") == "$1,234.57"
+    named = guard_line({"state": "set", "cap": 5, "spent": 1, "currency": "USD", "reached": False, "project_id": "Q"})
+    assert "기준 프로젝트 Q" in named["text"]  # several projects: the smallest cap's project is named
+    line = guard_line({"state": "set", "cap": 13000, "spent": 4200, "currency": "KRW", "reached": False,
+                       "unconverted_calls": 2, "unreadable_tasks": 1})  # fmt: skip
+    assert "₩13,000" in line["text"] and "환산 못 한 통화 2회, 읽지 못한 작업 1개 제외" in line["text"]
+    assert guard_line({"state": "unreadable"})["warn"] and guard_line(None)["warn"]
+
+
+def test_skill_edits_not_committed_are_named_before_approval(tmp_path, monkeypatch, workspace):  # noqa: F811
+    """T-117: the approval copies the project's skills as they are, the branch starts from the commit."""
+    import os
+    import subprocess
+
+    repo = tmp_path / "repo"
+    (repo / ".ai" / "skills" / "a").mkdir(parents=True)
+    env = {"PATH": os.environ.get("PATH", ""), "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+    run = lambda *a: subprocess.run(["git", *a], cwd=repo, env=env, check=True, capture_output=True)
+    run("init", "-q")
+    (repo / ".ai" / "skills" / "a" / "SKILL.md").write_text("v1", encoding="utf-8")
+    run("add", "-A")
+    run("-c", "user.name=t", "-c", "user.email=t@localhost", "commit", "-qm", "init")
+    marker = tmp_path / "fsmonitor-ran"
+    hook = tmp_path / "monitor.sh"
+    hook.write_text(f"#!/bin/sh\ntouch {marker}\n", encoding="utf-8")
+    hook.chmod(0o755)
+    run("config", "core.fsmonitor", str(hook))  # a repository's own command: never run by DevRoster
+    assert approval_prices.skills_preview(repo) == ""  # nothing pending
+    (repo / ".ai" / "skills" / "a" / "SKILL.md").write_text("v2", encoding="utf-8")
+    (repo / ".ai" / "skills" / "b").mkdir()
+    (repo / ".ai" / "skills" / "b" / "SKILL.md").write_text("new", encoding="utf-8")
+    line = approval_prices.skills_preview(repo)
+    assert "커밋하지 않은 스킬 수정 2개" in line and "브랜치" in line
+    assert not marker.exists()
+    assert approval_prices.skills_preview(tmp_path / "none") == ""
+    _first, result = prepared(workspace)
+    console = AgentConsole(workspace[0])
+    seen = []
+    monkeypatch.setattr(approval_prices, "skills_preview", lambda root: seen.append(root) or "SKILL-NOTE")
+    value = console.preview({"operation": "plan.approve", "fields": {"plan_id": result["plan_id"]}, "options": {}})
+    assert "SKILL-NOTE" in value["notes"] and seen == [console.workspace]  # where the copies come from
+
+
+def test_skill_changes_never_runs_a_repository_s_filter(tmp_path):
+    """T-117: status/diff against the work folder would run a clean filter set by the repository."""
+    import os
+    import subprocess
+
+    from agent_dev.adapters.skill_lock import skill_changes
+
+    repo = tmp_path / "repo"
+    (repo / ".ai" / "skills" / "a").mkdir(parents=True)
+    env = {"PATH": os.environ.get("PATH", ""), "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+    run = lambda *a: subprocess.run(["git", *a], cwd=repo, env=env, check=True, capture_output=True)
+    run("init", "-q")
+    (repo / ".gitattributes").write_text(".ai/skills/** filter=probe\n", encoding="utf-8")
+    (repo / ".ai" / "skills" / "a" / "SKILL.md").write_text("v1", encoding="utf-8")
+    (repo / ".ai" / "skills" / "a" / "old.md").write_text("old", encoding="utf-8")
+    run("add", "-A")
+    run("-c", "user.name=t", "-c", "user.email=t@localhost", "commit", "-qm", "init")
+    marker = tmp_path / "filter-ran"
+    probe = tmp_path / "probe.sh"
+    probe.write_text(f"#!/bin/sh\ntouch {marker}\ncat\n", encoding="utf-8")
+    probe.chmod(0o755)
+    run("config", "filter.probe.clean", str(probe))
+    run("config", "core.fsmonitor", str(probe))
+    assert skill_changes(repo) == []
+    (repo / ".ai" / "skills" / "a" / "SKILL.md").write_text("v2", encoding="utf-8")
+    (repo / ".ai" / "skills" / "a" / "old.md").unlink()
+    (repo / ".ai" / "skills" / "b 한글").mkdir()
+    (repo / ".ai" / "skills" / "b 한글" / "SKILL.md").write_text("new", encoding="utf-8")
+    assert sorted(skill_changes(repo)) == [".ai/skills/a/SKILL.md", ".ai/skills/a/old.md", ".ai/skills/b 한글/SKILL.md"]
+    assert not marker.exists()  # neither the clean filter nor fsmonitor ran
+    assert skill_changes(tmp_path / "not-a-repo") is None
+
+
+@pytest.mark.skipif(not hasattr(__import__("os"), "mkfifo"), reason="POSIX FIFO")
+def test_skill_changes_never_blocks_on_a_pipe_and_never_fetches(tmp_path, monkeypatch):
+    import os
+    import subprocess
+
+    from agent_dev.adapters import skill_lock
+
+    repo = tmp_path / "repo"
+    (repo / ".ai" / "skills" / "a").mkdir(parents=True)
+    env = {"PATH": os.environ.get("PATH", ""), "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+    run = lambda *a: subprocess.run(["git", *a], cwd=repo, env=env, check=True, capture_output=True)
+    run("init", "-q")
+    (repo / ".ai" / "skills" / "a" / "SKILL.md").write_text("v1", encoding="utf-8")
+    run("add", "-A")
+    run("-c", "user.name=t", "-c", "user.email=t@localhost", "commit", "-qm", "init")
+    (repo / ".ai" / "skills" / "a" / "SKILL.md").unlink()
+    os.mkfifo(repo / ".ai" / "skills" / "a" / "SKILL.md")  # a pipe where a skill file was
+    assert skill_lock.skill_changes(repo) == [".ai/skills/a/SKILL.md"]  # listed, never read
+    seen = []
+    real = subprocess.run
+
+    def spy(*args, **kwargs):
+        seen.append(kwargs.get("env") or {})
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(skill_lock.subprocess, "run", spy)
+    skill_lock.skill_changes(repo)
+    assert seen and all(e.get("GIT_NO_LAZY_FETCH") == "1" and e.get("GIT_ALLOW_PROTOCOL") == "" for e in seen)
+    monkeypatch.setattr(skill_lock, "LIST_FILES", 0)
+    assert skill_lock.skill_changes(repo) is None  # too many to read in time: cannot tell

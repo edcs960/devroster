@@ -22,7 +22,7 @@ jobs:
           python-version: ${{ matrix.python }}
       - run: python -m pip install -e '.[dev,ci]'
       - name: Verification isolation tool (bubblewrap, T-60)
-        run: sudo apt-get update && sudo apt-get install -y bubblewrap && bwrap --die-with-parent --new-session --unshare-pid --unshare-net --dev-bind / / --proc /proc -- true
+        run: sudo apt-get update && sudo apt-get install -y bubblewrap && bwrap --die-with-parent --new-session --unshare-pid --unshare-net --dev-bind / / --proc /proc -- true && sudo install -d -o "$(id -un)" /srv/devroster-outside-tmp
       - name: Domain, application and adapter lint
         run: ruff check agent_dev tests scripts
       - name: Typing baseline (pyright, Linux, macOS and Windows branches)
@@ -30,6 +30,7 @@ jobs:
       - name: Unit, regression, crash, security, migration and rollback
         env:
           DEVROSTER_SANDBOX_TESTS: required  # isolation tests fail instead of skipping (T-60)
+          DEVROSTER_TEST_OUTSIDE_TMP: /srv/devroster-outside-tmp  # a folder outside the home and /tmp (T-111)
         run: python -m pytest -q -n auto --dist loadgroup --cov --cov-report= --junitxml=test-results.xml
       - name: Coverage floors (total and security-boundary modules)
         run: python scripts/coverage_floor.py
@@ -66,7 +67,7 @@ jobs:
         env:
           DEVROSTER_SANDBOX_TESTS: ${{ matrix.os != 'windows-latest' && 'required' || '' }}
         timeout-minutes: 20
-        run: python -m pytest -v -o faulthandler_timeout=240 tests/test_core_io.py tests/test_reusable_workspace.py tests/test_reuse_next.py tests/test_workflow_sqlite.py tests/test_studio.py tests/test_project_setup.py tests/test_model_routing.py tests/test_multi_ai.py tests/test_mcp_client.py tests/test_mcp_modern.py tests/test_integrated_backup.py tests/test_platform_web.py tests/test_windows_launch.py tests/test_worktree_windows.py tests/test_source_windows_reads.py tests/test_interrupted_changes.py tests/test_worktree_cleanup.py tests/test_coverage_floor.py tests/test_cli_argv_uniqueness.py tests/test_cli_help_cache.py tests/test_gemini_login.py tests/test_sensitive_paths.py tests/test_project_roots.py tests/test_untrusted_repository.py tests/test_cli_process_lifecycle.py tests/test_process_group_fallback.py tests/test_process_registry.py tests/test_cli_lifecycle_integration.py tests/test_ignored_changes.py tests/test_unchecked_attempts.py tests/test_unchecked_sessions.py tests/test_gate_sandbox.py tests/test_gate_sandbox_os.py tests/test_gate_sandbox_hooks.py tests/test_folder_identity.py tests/test_gemini_policy.py tests/test_workspace_trust.py tests/test_trust_pinning.py tests/test_gemini_env.py tests/test_dotenv_format.py tests/test_env_names.py tests/test_messenger.py tests/test_messenger_trust.py tests/test_ai_import_trust.py tests/test_runner_trust_invariants.py tests/test_trust_followups.py tests/test_ai_hooks.py tests/test_prompt_injection.py tests/test_prompt_injection_paths.py tests/test_prompt_injection_runs.py tests/test_skill_loading.py tests/test_skill_lock.py tests/test_launch_approval.py --junitxml=portable-results.xml
+        run: python -m pytest -v -o faulthandler_timeout=240 tests/test_core_io.py tests/test_reusable_workspace.py tests/test_reuse_next.py tests/test_workflow_sqlite.py tests/test_studio.py tests/test_project_setup.py tests/test_model_routing.py tests/test_multi_ai.py tests/test_mcp_client.py tests/test_mcp_modern.py tests/test_integrated_backup.py tests/test_platform_web.py tests/test_windows_launch.py tests/test_worktree_windows.py tests/test_source_windows_reads.py tests/test_interrupted_changes.py tests/test_worktree_cleanup.py tests/test_coverage_floor.py tests/test_cli_argv_uniqueness.py tests/test_cli_help_cache.py tests/test_gemini_login.py tests/test_sensitive_paths.py tests/test_project_roots.py tests/test_untrusted_repository.py tests/test_cli_process_lifecycle.py tests/test_process_group_fallback.py tests/test_process_registry.py tests/test_cli_lifecycle_integration.py tests/test_ignored_changes.py tests/test_unchecked_attempts.py tests/test_unchecked_sessions.py tests/test_gate_sandbox.py tests/test_gate_sandbox_os.py tests/test_cli_sandbox_os.py tests/test_cli_sandbox_home.py tests/test_gate_sandbox_hooks.py tests/test_folder_identity.py tests/test_gemini_policy.py tests/test_workspace_trust.py tests/test_trust_pinning.py tests/test_gemini_env.py tests/test_dotenv_format.py tests/test_env_names.py tests/test_messenger.py tests/test_messenger_trust.py tests/test_ai_import_trust.py tests/test_runner_trust_invariants.py tests/test_trust_followups.py tests/test_ai_hooks.py tests/test_prompt_injection.py tests/test_prompt_injection_paths.py tests/test_prompt_injection_runs.py tests/test_skill_loading.py tests/test_skill_lock.py tests/test_launch_approval.py tests/test_launch_grammar.py --junitxml=portable-results.xml
       - name: Crash injection (T-54) — Linux runs it in the main job
         if: ${{ !cancelled() && matrix.os != 'ubuntu-latest' }}
         timeout-minutes: 15

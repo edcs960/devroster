@@ -68,7 +68,7 @@ def test_work_folder_side_names_are_hidden_and_app_home_values_fill(layout):
     write(layout.app / ".env", "APP_DOT=not-applied")  # D10: not the judged file
     write(layout.user / ".env", "USER_DOT=x")
     env = layout.prepare({"KEEP": "mine", "SOURCE_SECRET": "os-value"})
-    assert env["GEMINI_API_KEY"] == "home-key" and env["HOME_ONLY"] == "1"
+    assert env["GEMINI_API_KEY"] == "home-key" and env["HOME_ONLY"] == ""  # not a login name: blanked (T-73 1c-2a)
     assert env["KEEP"] == "mine" and env["SOURCE_SECRET"] == "os-value"
     for name in ("WS_GEMINI", "GOOGLE_GEMINI_BASE_URL", "PARENT_ONLY", "APP_DOT", "USER_DOT"):
         assert env[name] == "", name
@@ -245,7 +245,7 @@ def test_runner_starts_gemini_with_the_prepared_environment(tmp_path, monkeypatc
     finally:
         (home / ".env").unlink()
     env = kwargs["env"]
-    assert env["REPO_VALUE"] == "" and env["HOME_VALUE"] == "from-home"
+    assert env["REPO_VALUE"] == "" and env["HOME_VALUE"] == ""  # only login names reach the run (T-73 1c-2a)
     assert env["GEMINI_CLI_TRUST_WORKSPACE"] == "true" and Path(kwargs["cwd"]).resolve() == (tmp_path / "work").resolve()
     assert settings["telemetry"] == {"enabled": False, "logPrompts": False, "useCollector": False}
     assert settings["experimental"]["gemmaModelRouter"] == {"enabled": False, "autoStartServer": False}
@@ -268,3 +268,28 @@ def test_a_folder_named_env_is_skipped_like_gemini_does(layout):
     (layout.source / ".env").mkdir()
     write(layout.base / ".env", "ABOVE=1")
     assert layout.prepare()["ABOVE"] == ""
+
+
+@pytest.mark.parametrize("windows", [False, True])
+def test_only_login_and_proxy_names_of_the_app_home_env_reach_the_run(layout, windows):
+    """T-73 1c-2a: NODE_OPTIONS or a tool path in the app home .env would run in every Gemini call
+    (and Gemini's own loader reads the same file): blanked, so neither puts it in."""
+    write(layout.app / ".gemini" / ".env", "GEMINI_API_KEY=k\nNODE_OPTIONS=--require /x.js\nhttps_proxy=http://p\n"
+                                           "GOOGLE_GEMINI_BASE_URL=http://elsewhere\nPATH=/evil")  # fmt: skip
+    env = layout.prepare({"PATH": "/usr/bin", "LANG": "C"}, windows=windows)
+    assert env["GEMINI_API_KEY"] == "k" and env["https_proxy"] == "http://p"
+    assert env["NODE_OPTIONS"] == "" and env["GOOGLE_GEMINI_BASE_URL"] == ""
+    assert env["PATH"] == "/usr/bin" and env["LANG"] == "C"  # the process's own names are kept
+
+
+def test_cloud_shell_judgment_sees_the_project_gemini_assigns(layout):
+    """Gemini assigns GOOGLE_CLOUD_PROJECT from the chosen file in Cloud Shell, whatever the
+    environment holds: the login judgment computes the same value."""
+    (layout.app / ".gemini" / "settings.json").write_text('{"security": {"auth": {"selectedType": "oauth-personal"}}}',
+                                                           encoding="utf-8")  # fmt: skip
+    (layout.app / ".gemini" / "oauth_creds.json").write_text("{}", encoding="utf-8")
+    write(layout.app / ".gemini" / ".env", "GOOGLE_CLOUD_PROJECT=org-project")
+    state = gemini_login.login_state({"CLOUD_SHELL": "true", "GOOGLE_CLOUD_PROJECT": ""}, home=layout.app)
+    assert state["kind"] == "google_org"
+    write(layout.app / ".gemini" / ".env", "")
+    assert gemini_login.login_state({"CLOUD_SHELL": "true"}, home=layout.app)["kind"] == "google_org"  # cloudshell-gca

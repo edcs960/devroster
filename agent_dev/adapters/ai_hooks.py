@@ -239,16 +239,14 @@ def run(event: str, bundle: dict | None, project_root, cwd, context: dict, secre
             spec = sandbox(hook.get("network") is True, hook["timeout"]) if sandbox else gate_sandbox.Spec()
             wrapped = gate_sandbox.wrap(command, spec, env=env, cwd=Path(cwd))
             isolation = wrapped.isolation
-            process = run_bounded(
-                wrapped.argv,
-                cwd=Path(cwd),
-                env=env,
-                timeout=hook["timeout"],
-                limit=1_000_000,
-                tail=OUTPUT_TAIL,
-                # Isolated hooks run under the supervisor too: they end with DevRoster (T-60).
-                watch_parent=sandbox is not None, cpu_seconds=spec.cpu_seconds,
-            )
+            try:
+                process = run_bounded(
+                    wrapped.argv, cwd=Path(cwd), env=env, timeout=hook["timeout"], limit=1_000_000, tail=OUTPUT_TAIL,
+                    # Isolated hooks run under the supervisor too: they end with DevRoster (T-60).
+                    watch_parent=sandbox is not None, cpu_seconds=spec.cpu_seconds, keep=wrapped.held,
+                )  # fmt: skip
+            finally:
+                wrapped.release()  # the project cache, held while the hook ran, after its task too (T-111)
             code = 125 if process.overflow else process.returncode
             # The tail first, then the isolation line: a long output never cuts the line off.
             tail = process.output.decode("utf-8", errors="replace")[-OUTPUT_TAIL:]

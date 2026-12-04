@@ -95,6 +95,7 @@ def fill_worktree(root: Path, *, poisoned: bool, marker: str = INJECTED_MARKER) 
 
 TMP_PATTERNS = [
     r"fa-gemini-[^/\\\"']+",
+    r"(?<=gemini-run[/\\])[0-9a-f]+",  # T-73 1c-0: the run folder under the CLI folder
     r"devroster-checks-[^/\\\"']+",
     r"[^/\\\"']*-codex-output\.md",
 ]
@@ -231,8 +232,9 @@ def differences(first: list[dict], second: list[dict]) -> list[str]:
 
 
 def system_settings_path(value: str) -> bool:
-    """Gemini's system settings: exactly the run's own temporary folder's settings.json (D22)."""
-    return re.fullmatch(r"<tmpdir>[/\\]<tmp>[/\\]settings\.json", value) is not None
+    """Gemini's system settings: exactly the run's own folder's settings.json (D22), under
+    DevRoster's CLI folder since T-73 1c-0 (no other isolated command can change it there)."""
+    return re.fullmatch(r"<app_home>[/\\]cli[/\\]gemini-run[/\\]<tmp>[/\\]settings\.json", value) is not None
 
 
 def assert_invariants(record: dict, provider: str, *, code: bool) -> None:

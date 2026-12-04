@@ -13,8 +13,16 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import secrets
+import shutil
+import stat
 import sys  # noqa: F401 - callers patch cli_home.sys.platform
+import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path, PureWindowsPath
+
+from agent_dev.core.io import replace_file
 
 HOME_OVERRIDE = "DEVROSTER_HOME"
 
@@ -37,18 +45,19 @@ def gemini_context_file() -> str:
     @imports), so a fixed name let a repository place one with its own instructions or an
     import of a secret file. The name is kept in the app's Gemini home and never in a repository.
     """
-    import secrets
-
     store = cli_homes()["GEMINI_CLI_HOME"] / "context-file-name"
-    try:
-        name = store.read_text(encoding="utf-8").strip()
-    except OSError:
-        name = ""
-    if not (name.startswith(GEMINI_CONTEXT_PREFIX) and name.endswith(".md") and len(name) == len(GEMINI_CONTEXT_PREFIX) + 23):
+    name = (read_private(store) or "").strip()
+    if not valid_context_name(name):
         name = GEMINI_CONTEXT_PREFIX + secrets.token_hex(10) + ".md"
-        store.parent.mkdir(parents=True, exist_ok=True)
-        store.write_text(name + "\n", encoding="utf-8")
+        write_private(store, name + "\n")
     return name
+def valid_context_name(name: str) -> bool:
+    """``DEVROSTER-<20 hex>.md``: the name gemini_context_file makes."""
+    hexpart = name[len(GEMINI_CONTEXT_PREFIX) : -len(".md")]
+    return (name.startswith(GEMINI_CONTEXT_PREFIX) and name.endswith(".md") and len(hexpart) == 20
+            and all(c in "0123456789abcdef" for c in hexpart))  # fmt: skip
+
+
 # Instruction files Claude Code discovers per directory (CLAUDE.md, AGENTS.md, rules).
 CLAUDE_MEMORY_FILES = (
     "CLAUDE.md",
@@ -76,10 +85,86 @@ def cli_homes() -> dict[str, Path]:
     }
 
 
-def _write_if_changed(path: Path, text: str) -> None:
+NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+
+
+def read_private(path: Path) -> str | None:
+    """A file DevRoster keeps in a CLI home, read only as a plain file: never through a link
+    and never held up by a FIFO put at its name (the homes are written by the CLIs). None
+    when it is not there or not a plain file."""
+    try:
+        fd = os.open(path, os.O_RDONLY | NOFOLLOW | getattr(os, "O_NONBLOCK", 0))
+    except OSError:
+        return None
+    with os.fdopen(fd, "rb") as handle:
+        if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+            return None
+        return handle.read().decode("utf-8", errors="replace")
+
+
+def write_private(path: Path, text: str) -> None:
+    """Write such a file: whole into a new file next to it (this user only), then renamed over
+    the name. A link or special file found at the name is replaced, never written through."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    if not path.is_file() or path.read_text(encoding="utf-8") != text:
-        path.write_text(text, encoding="utf-8")
+    if path.parent.is_symlink():
+        raise OSError(f"{path.parent}: 링크")
+    draft = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}")
+    fd = os.open(draft, os.O_WRONLY | os.O_CREAT | os.O_EXCL | NOFOLLOW, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(text.encode("utf-8"))
+        replace_file(draft, path)
+    finally:
+        if draft.exists():
+            draft.unlink()
+
+
+@contextmanager
+def run_folder(name: str) -> Iterator[Path]:
+    """A new folder (this user only) under DevRoster's CLI folder for one CLI call's input files
+    (Gemini's policy and settings): no isolated run reaches it (the CLI folder is protected in
+    every isolation), unlike the user's temporary folder. Removed afterwards."""
+    base = app_home() / "cli" / name
+    base.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if base.is_symlink() or not base.is_dir():
+        raise OSError(f"{base}: 실제 폴더가 아님")
+    _sweep(base)
+    folder = base / secrets.token_hex(8)
+    folder.mkdir(mode=0o700)
+    try:
+        yield folder
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+
+
+RUN_LEFTOVER_SECONDS = 24 * 3600
+
+
+def _sweep(base: Path) -> None:
+    """Folders a killed call left (the OS clears no such folder here): a day old, best effort."""
+    try:
+        entries = list(os.scandir(base))
+    except OSError:
+        return
+    for entry in entries:
+        try:
+            old = time.time() - entry.stat(follow_symlinks=False).st_mtime > RUN_LEFTOVER_SECONDS
+            if old and entry.is_dir(follow_symlinks=False) and len(entry.name) == 16:
+                shutil.rmtree(entry.path, ignore_errors=True)
+        except OSError:
+            continue
+
+
+def new_private(path: Path, text: str) -> None:
+    """A new file of a run folder: created, never opened through a name already there."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | NOFOLLOW, 0o600)
+    with os.fdopen(fd, "wb") as handle:
+        handle.write(text.encode("utf-8"))
+
+
+def _write_if_changed(path: Path, text: str) -> None:
+    if read_private(path) != text:
+        write_private(path, text)
 
 
 def isolation_variables() -> dict[str, str]:
