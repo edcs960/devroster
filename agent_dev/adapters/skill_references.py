@@ -11,6 +11,7 @@ runners, which cannot open files, get the files' text inline within ``API_REFERE
 from __future__ import annotations
 
 import contextlib
+import errno
 import hashlib
 import json
 import os
@@ -219,8 +220,21 @@ def freeze(cache: Path, source: Path, name: str, skill_text: str, references) ->
         with _locked(base / f".lock-{digest}"):  # approvals and rebuilds in other processes (T-113)
             return _freeze_locked(base, digest, final, source, name, skill_text, references)
     except OSError as exc:
-        raise DomainError(ErrorCode.POLICY_VIOLATION, f"스킬 사본을 만들지 못했습니다({exc.strerror or exc}). 관리 폴더의 skills/project를 확인한 뒤 다시 승인하세요.") from None
+        raise _copy_failed(exc) from None
 
+
+
+def _copy_failed(exc: OSError) -> DomainError:
+    """Why a skill copy could not be made, in Korean; a path too long for the system gets its own
+    advice (a deep DEVROSTER_HOME), never the system's English message (T-117)."""
+    path = str(exc.filename or "")
+    if exc.errno == errno.ENAMETOOLONG or getattr(exc, "winerror", None) == 206:
+        return DomainError(ErrorCode.POLICY_VIOLATION, f"관리 폴더 경로가 너무 길어({len(path)}자) 스킬 사본을 만들지 못했습니다. "
+                           "DEVROSTER_HOME을 짧은 경로로 옮긴 뒤 다시 승인하세요.")  # fmt: skip
+    if getattr(exc, "winerror", None) == 3 and len(path) >= 240:  # "path not found": too long, or really missing
+        return DomainError(ErrorCode.POLICY_VIOLATION, f"스킬 사본 경로를 찾지 못했습니다({len(path)}자). 경로가 너무 길거나 "
+                           "관리 폴더의 일부가 없어졌을 수 있습니다. DEVROSTER_HOME 위치를 확인한 뒤 다시 승인하세요.")  # fmt: skip
+    return DomainError(ErrorCode.POLICY_VIOLATION, f"스킬 사본을 만들지 못했습니다({exc.strerror or exc}). 관리 폴더의 skills/project를 확인한 뒤 다시 승인하세요.")
 
 @contextlib.contextmanager
 def _locked(path: Path, wait: float = 30.0):
@@ -274,7 +288,7 @@ def _freeze_locked(base, digest, final, source, name, skill_text, references) ->
         finally:
             shutil.rmtree(staging.parent, ignore_errors=True)
     except OSError as exc:
-        raise DomainError(ErrorCode.POLICY_VIOLATION, f"스킬 사본을 만들지 못했습니다({exc.strerror or exc}). 관리 폴더의 skills/project를 확인한 뒤 다시 승인하세요.") from None
+        raise _copy_failed(exc) from None
     if not verified(final, skill_text, references):
         raise DomainError(ErrorCode.POLICY_VIOLATION, "스킬 참고 파일 사본을 확인하지 못했습니다. 다시 승인하세요.")
     return {"folder": str(final), "frozen_digest": digest}

@@ -336,3 +336,14 @@ def test_a_studio_db_that_cannot_be_reached_is_not_counted_as_none(tmp_path, mon
         spend.today()
     assert daily_spend.studio_usage(None, 0) == ([], {})
     assert daily_spend.studio_usage(tmp_path / "missing.db", 0) == ([], {})  # truly absent: none yet
+
+
+@pytest.mark.parametrize("stored", ["[]", "{not json", "null"])
+def test_a_workspace_setting_that_cannot_be_read_is_unreadable_not_no_cap(tmp_path, stored):
+    """T-116: which project's cap applies cannot be told, so the approval screen warns (as the gate stops)."""
+    runtime = runtime_with(tmp_path, {"price_book": PRICE, "daily_cap": 5.0})
+    with runtime.store.db.transaction() as connection:
+        connection.execute("INSERT INTO workspace_settings(id,revision,settings_json) VALUES(1,1,?)", (stored,))
+    with pytest.raises(daily_spend.DailyCapUnreadable):
+        daily_spend.cap_setting(runtime.store.db)
+    assert daily_spend.today_view(runtime.root) == {"state": "unreadable"}

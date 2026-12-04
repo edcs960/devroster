@@ -123,10 +123,11 @@ class SnapshotPhaseCatalog:
                 spec = sandbox(item.get("network") is True, timeout)
                 wrapped = gate_sandbox.wrap(args, spec, env=process_env, cwd=cwd)
                 isolation = wrapped.isolation
-                code, text = run_gate(
-                    wrapped.argv, cwd, process_env, timeout, self.repository.db.path, lease,
-                    cpu_seconds=spec.cpu_seconds,
-                )
+                try:
+                    code, text = run_gate(wrapped.argv, cwd, process_env, timeout, self.repository.db.path, lease,
+                                          cpu_seconds=spec.cpu_seconds, keep=wrapped.held)  # fmt: skip
+                finally:
+                    wrapped.release()  # the project cache, held while the gate ran (T-111)
                 text = gate_sandbox.with_evidence(text, isolation, code != 0)  # output it produced only
             except subprocess.TimeoutExpired:
                 code, text = 124, "Verification timeout."

@@ -1,9 +1,8 @@
 """Isolated execution of project code that DevRoster runs itself (T-60, audit #3).
 
 Verification gates (the final gate and DAG verification nodes) and the check commands a role
-calls during a step run project code — tests, builds and the AI-written code they import. They
-ran with the user's own rights: the "check" environment policy kept other environment variables
-away, but the home folder's secrets, DevRoster's own state and the network stayed reachable.
+calls during a step run project code (tests, builds, the AI-written code they import) with the
+user's own rights: the home folder's secrets, DevRoster's state and the network were reachable.
 
 Here each such command is wrapped:
 
@@ -32,12 +31,17 @@ import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
-from agent_dev.adapters import sandbox_env, sandbox_ipc
+from agent_dev.adapters import sandbox_cache_use, sandbox_cli_home, sandbox_env, sandbox_ipc
 from agent_dev.adapters.sandbox_paths import (
+    NOTE_LINUX_NETWORK,
+    NOTE_USER_TMP,
+    cli_places,
+    missing_guards,
     pins,
     protect,
+    reopen_temporary,
     secret_links,
-    too_wide,
+    secret_targets,
     under,
     worktree_problem,
 )
@@ -78,8 +82,8 @@ CHECK_REFUSED = (
 BLOCKED_HINT = (
     "격리 실행에서 막힌 접근(파일 쓰기·네트워크)이 원인일 수 있습니다. 격리 실행은 홈 폴더와 정해 둔 위치에 "
     "쓰지 못하고, 도구 캐시는 DevRoster가 프로젝트별 폴더로 돌립니다. 홈에 직접 쓰는 테스트는 임시 폴더를 쓰게 "
-    "바꾸고, xcodebuild는 -derivedDataPath, SwiftPM은 --cache-path를 작업 폴더 안으로 지정하세요. 폴더·소켓은 "
-    "작업 폴더·캐시·임시 폴더 안에서만 만들 수 있으니 /tmp 경로를 직접 쓰지 말고 TMPDIR을 쓰세요. 이 컴퓨터에서 "
+    "바꾸고, xcodebuild는 -derivedDataPath, SwiftPM은 --cache-path를 작업 폴더 안으로 지정하세요. macOS에서는 폴더·"
+    "소켓을 작업 폴더·캐시·임시 폴더 안에서만 만들 수 있으니 /tmp 경로를 직접 쓰지 말고 TMPDIR을 쓰세요. 이 컴퓨터에서 "
     "실행 중인 다른 프로그램(소켓·디버그 포트)과 시스템 서비스(앱 열기·클립보드 등)에는 닿지 못할 수 있습니다. "
     "네트워크가 필요한 명령이면 설정에서 그 명령의 '네트워크 허용'을 켜세요."
 )
@@ -139,6 +143,18 @@ class Spec:
     user_tmp: str = ""  # macOS: the folder of the user's temporary folders (T-110)
     tmp_root: str = ""  # macOS: the folder of each project's temporary folder (not written)
     tmp: str = ""  # macOS: this project's temporary folder (TMPDIR; written)
+    # T-73 (kind "cli"): an AI CLI's own home inside the protected CLI folder, read and written
+    # again (its login refreshes there); the files DevRoster put in it are not written; `readable`
+    # are protected places read again, never written (settings, approved skills). With `app_own`
+    # (this task's session folder) the home is narrowed and `app_hidden` hidden (sandbox_cli_home).
+    app_home: str = ""
+    app_kept: tuple = ()
+    readable: tuple = ()
+    app_own: str = ""
+    app_hidden: tuple = ()
+    app_tool: str = ""  # "gemini": the home read only, `app_read` its files (T-73 1c)
+    app_read: tuple = ()
+    notes: tuple = ()  # what was left out and why, said with the evidence (T-111)
 
     def to_json(self) -> dict:
         return asdict(self)
@@ -149,7 +165,7 @@ class Spec:
             return cls()
         known = {k: value[k] for k in cls.__dataclass_fields__ if k in value}
         for key in ("writable", "protected_write", "protected_read", "content_read", "docker", "pinned", "home",
-                    "reopen"):  # fmt: skip
+                    "reopen", "app_kept", "readable", "app_hidden", "app_read", "notes"):  # fmt: skip
             if key in known:
                 known[key] = tuple(str(p) for p in known[key])
         return cls(**known)
@@ -159,6 +175,17 @@ class Spec:
 class Wrapped:
     argv: list
     isolation: dict
+    held: sandbox_cache_use.Hold | None = None  # the project cache held in use until release()
+
+    @property
+    def fds(self) -> tuple:
+        """For the supervisor that ends the command: the cache held until the command is gone."""
+        return sandbox_cache_use.fds(self.held)
+
+    def release(self) -> None:
+        """Once the command and what it started are gone: a clear may remove the cache again."""
+        if self.held is not None:
+            self.held.close()
 
 
 # ---- settings and snapshot (D-29) -------------------------------------------------------------
@@ -266,7 +293,7 @@ def _uniq(paths) -> tuple:
 
 def spec_for(resolved, *, bindings, locations=None, db_path=None, kind="gate", network=False, timeout=900,
              home=None, management=None, default_home=None, extra_write=(), environ=None, passwd_home=None,
-             tempdir=None, memo=None, user_tmp=None) -> Spec:  # fmt: skip
+             tempdir=None, memo=None, user_tmp=None, app_home=None, app_kept=(), readable=(), app_own=None, app_tool="") -> Spec:  # fmt: skip
     """The isolation of one command of this task (§4.3). ``locations`` may be None (unknown)."""
     from agent_dev.domain.sensitive_paths import HOME_SECRET_FILES, HOME_SECRET_PATHS
 
@@ -282,7 +309,9 @@ def spec_for(resolved, *, bindings, locations=None, db_path=None, kind="gate", n
     management = Path(management)
     read = [home / item for item in HOME_SECRET_PATHS] + [home / item for item in HOME_SECRET_FILES]
     read += [management / "cli", management / "credentials"]
-    read += sandbox_ipc.key_places(home, sandbox_ipc.user_tmp() if user_tmp is None else user_tmp)
+    user_tmp = sandbox_ipc.user_tmp() if user_tmp is None else user_tmp
+    notes = ([NOTE_USER_TMP] if sys.platform == "darwin" and not user_tmp else []) + ([NOTE_LINUX_NETWORK] if network and sys.platform.startswith("linux") else [])  # fmt: skip
+    read += sandbox_ipc.key_places(home, user_tmp)
     content = [management]
     write = [management, default_home]
     if locations is not None:
@@ -299,7 +328,7 @@ def spec_for(resolved, *, bindings, locations=None, db_path=None, kind="gate", n
     linked = secret_links(home, [name for name in HOME_SECRET_PATHS if name not in HOME_SECRET_FILES])
     limits = (resolved or {}).get("verification") or {}
     cpu = None
-    if isinstance(limits, dict) and limits.get("cpu_limit") and kind != "preview":
+    if isinstance(limits, dict) and limits.get("cpu_limit") and kind not in ("preview", "cli"):
         cpu = max(1, int(timeout)) * (os.cpu_count() or 1)
     sockets = [home / p[2:] if p.startswith("~/") else Path(p) for p in DOCKER_SOCKETS]
     docker = tuple(dict.fromkeys([_real(p) for p in sockets] + [str(p) for p in sockets]))
@@ -320,7 +349,9 @@ def spec_for(resolved, *, bindings, locations=None, db_path=None, kind="gate", n
     if "outbound" not in memo:
         memo["outbound"] = sandbox_env.outbound(homes, Path(home), environ, keep=(*worktrees, cache, temporary, tmp))
     write += list(memo["outbound"])
-    read += [t for t in protect(linked, links) if not too_wide(t, keep)]
+    targets, wide = secret_targets(linked, links, keep, home)
+    # The caches' locks and records: never taken or read from inside (another project held up, T-111).
+    read, notes = read + targets + ([os.path.join(root, d) for d in (sandbox_env.LOCKS, sandbox_env.STATE)] if root else []), notes + wide
     protected_read, content_read = protect(read, links), protect(content, links)
     protected_write = protect(write, links)
     worktree_root = locations.worktree_root if locations is not None else None
@@ -337,16 +368,29 @@ def spec_for(resolved, *, bindings, locations=None, db_path=None, kind="gate", n
         refused = "홈 폴더가 / 이거나 작업 폴더·캐시 폴더 안에 있음"  # the folders opened again would open it
     # A temporary folder inside the home is written again, unless a link on its way could have been
     # put there from inside (moved away and replaced, it would open whatever the link points at).
-    raw = tempdir or tempfile.gettempdir()
-    in_home = any(Path(temporary).is_relative_to(h) for h in homes)
-    reopen = (temporary,) if in_home and not worktree_problem(os.path.abspath(raw)) else ()
+    reopen, why_tmp = reopen_temporary(temporary, tempdir or tempfile.gettempdir(), homes)
+    notes += [why_tmp] if why_tmp else []
+    app, app_kept, readable, why = cli_places(management, app_home, app_kept, readable, protected_read,
+                                              opened=(*writable, *reopen, cache, tmp))  # fmt: skip
+    # app_own None: the whole home (1a). Given, even empty (a name too long to know), it is checked:
+    # an empty one is refused, never the whole home opened instead.
+    own, app_hidden, why_own = (sandbox_cli_home.places(app_home, app, app_own, app_kept) if app and app_own is not None
+                                else ("", (), ""))  # fmt: skip
+    app_read, why_tool = ((), f"{app_tool}: 모르는 AI CLI") if app_tool not in sandbox_cli_home.TOOLS else ((), "")
+    if app and app_tool == "gemini":
+        app_read, why_tool = sandbox_cli_home.gemini_reads(app_home, app) if app_own is None else ((), "Gemini는 세션 폴더 없이 실행")
+    if app and app_tool == "gemini" and NOTE_USER_TMP in notes:  # its IDE token would not be protected
+        why_tool = why_tool or "사용자 임시 폴더 위치를 알지 못해 Gemini IDE 연동 토큰을 보호할 수 없음"
+    refused = refused or why or why_own or why_tool
     return Spec(
         mode=mode, network=bool(network), kind=kind, cpu_seconds=cpu, docker=docker, writable=writable,
         protected_read=protected_read, content_read=content_read, protected_write=protected_write,
         pinned=pins(protected_read + content_read + protected_write + ((root,) if root else ()), links),
         refused=refused,
         home=homes, cache=cache, cache_root=root, reopen=reopen, tmp_root=tmp_root, tmp=tmp,
-        user_tmp=sandbox_ipc.user_tmp() if user_tmp is None else user_tmp,
+        user_tmp=user_tmp, notes=tuple(dict.fromkeys(notes)),
+        app_home=app, app_kept=app_kept, readable=readable, app_own=own, app_hidden=app_hidden,
+        app_tool=app_tool if app else "", app_read=app_read,
     )  # fmt: skip
 
 
@@ -354,19 +398,19 @@ def spec_maker(repository, config_root, resolved, bindings, *, kind="gate", extr
     """spec(network, timeout) for this task's commands (the workspace paths read once)."""
     locations = None
     if config_root:
-        from agent_dev.adapters.workspace_locator import workspace_locations
+        from agent_dev.adapters.workspace_locator import settings_root, workspace_locations
 
-        try:
-            locations = workspace_locations(Path(config_root))
+        try:  # a legacy layout's project folder resolves to its engine folder: one cache key for all (T-111)
+            locations = workspace_locations(settings_root(Path(config_root)))
         except (DomainError, OSError):
             locations = None  # the management folder and the bindings are still protected
     db_path = getattr(getattr(repository, "db", None), "path", None)
     memo: dict = {}
 
-    def spec(network, timeout):
+    def spec(network, timeout, **cli):  # cli: app_home, app_own, readable (T-73)
         return spec_for(
             resolved, bindings=bindings, locations=locations, db_path=db_path, kind=kind,
-            network=network, timeout=timeout, extra_write=extra_write, memo=memo,
+            network=network, timeout=timeout, extra_write=extra_write, memo=memo, **cli,
         )  # fmt: skip
 
     return spec
@@ -464,6 +508,7 @@ def darwin_profile(spec: Spec) -> tuple[str, dict]:
             lines.append(f"(deny file-read* file-write* {group('S', secret)})")
         if kept:
             lines.append(f"(deny file-write* {group('K', kept)})")
+    lines += sandbox_cli_home.darwin(spec, group)
     lines.append('(deny mach-lookup (global-name "com.apple.SecurityServer") (global-name "com.apple.securityd.xpc"))')
     lines += sandbox_ipc.darwin_tail(spec, group)
     return "\n".join(lines) + "\n", params
@@ -524,6 +569,9 @@ def bwrap_args(spec: Spec, *, environ=None, uid=_AUTO) -> list:
     for path in (os.path.realpath(p) for p in spec.docker):
         if os.path.exists(path) and not os.path.isdir(path):
             mount(path, "--ro-bind-try", "/dev/null", path)
+    made = (*spec.writable, *spec.reopen, spec.cache, spec.tmp, spec.app_home)  # last: never in place of a hiding
+    for folder in () if spec.read_only else missing_guards(spec.protected_read + spec.protected_write, made, spec.home, list(mounts)):
+        mount(folder, "--ro-bind-try", folder, folder)
     hidden = [path for path, operation in mounts.items() if operation[0] == "--tmpfs"]
     covered = list(mounts)
     opened = (*spec.writable, *spec.reopen, *((spec.cache,) if spec.cache else ()))
@@ -552,12 +600,14 @@ def bwrap_args(spec: Spec, *, environ=None, uid=_AUTO) -> list:
             if not source.exists():
                 source = Path(spec.cache_root) / sandbox_env.EMPTY if os.path.isdir(link) else Path("/dev/null")
             mount(link, "--ro-bind-try", str(source), link)
+    again: list = []  # T-73: the CLI's own home brought back under the hidden CLI folder
+    sandbox_cli_home.linux(spec, mounts, again)
     # Shallower first: a later mount must never sit above an earlier one, or it would bring the
     # host's folder back over it (H4). Equal depths keep the order above.
-    # Nothing is bound under a hidden secret folder: the bind would bring the host's files back.
-    ordered = sorted((p for p in mounts if not any(p != h and under(p, h) for h in hidden)),
+    # Nothing else is bound under a hidden secret folder: the bind would bring the host's files back.
+    ordered = sorted((p for p in mounts if p in again or not any(p != h and under(p, h) for h in hidden)),
                      key=lambda p: len(Path(p).parts))  # fmt: skip
-    return args + [part for path in ordered for part in mounts[path]]
+    return args + [part for path in ordered for part in mounts[path]] + sandbox_cli_home.linux_after(spec, hidden)
 
 
 # ---- availability -----------------------------------------------------------------------------
@@ -657,18 +707,34 @@ def wrap(command, spec: Spec, *, env, cwd) -> Wrapped:
         return Wrapped(list(command), {"state": "unavailable", "reason": reason})
     _refuse(spec)  # isolation would run: a changed worktree or cache runs nothing
     program = [_executable(command, env, cwd), *command[1:]]
-    isolation = {"state": "isolated", "tool": tool, "network": spec.network}
-    spec, values, note = _with_cache(spec, env or {})
-    if note:
-        isolation["cache"] = note
-    if tool == "sandbox-exec":
-        profile, params = darwin_profile(spec)
-        defines = [part for name, value in params.items() for part in ("-D", f"{name}={value}")]
-        return Wrapped([SANDBOX_EXEC, *defines, "-p", profile, *sandbox_env.darwin_prefix(values), *program],
-                       isolation)  # fmt: skip
-    # The host's own environment decides which runtime folder to hide (the command's is reduced).
-    args = [*bwrap_args(spec), *sandbox_env.bwrap_env(values)]
-    return Wrapped([shutil.which("bwrap") or "bwrap", *args, "--", *program], isolation)
+    isolation = {"state": "isolated", "tool": tool, "network": spec.network, **({"notes": list(spec.notes)} if spec.notes else {})}
+    # The project cache held in use from before it is prepared until the caller releases it (the
+    # command ended): a clear never removes it, or the temporary folder, under a command (T-111).
+    held = _hold(spec)
+    try:
+        spec, values, note = _with_cache(spec, env or {})
+        if note:
+            isolation["cache"] = note
+        if tool == "sandbox-exec":
+            profile, params = darwin_profile(spec)
+            defines = [part for name, value in params.items() for part in ("-D", f"{name}={value}")]
+            argv = [SANDBOX_EXEC, *defines, "-p", profile, *sandbox_env.darwin_prefix(values), *program]
+        else:  # the host's own environment decides which runtime folder to hide (the command's is reduced)
+            argv = [shutil.which("bwrap") or "bwrap", *bwrap_args(spec), *sandbox_env.bwrap_env(values), "--", *program]
+    except BaseException:
+        if held is not None:
+            held.close()
+        raise
+    return Wrapped(argv, isolation, held)
+
+
+def _hold(spec: Spec):
+    if not spec.cache or spec.read_only:
+        return None
+    try:
+        return sandbox_cache_use.hold_shared(sandbox_cache_use.lock_path(spec.cache_root, os.path.basename(spec.cache)))
+    except OSError as exc:
+        raise SandboxUnavailable(f"{sandbox_env.PREPARE_FAILED}: {exc}", CACHE_FAILED) from None
 
 
 def _with_cache(spec: Spec, env) -> tuple:
@@ -683,8 +749,7 @@ def _with_cache(spec: Spec, env) -> tuple:
         failed = why.startswith(sandbox_env.PREPARE_FAILED)
         raise SandboxUnavailable(why, CACHE_FAILED if failed else REFUSED_CACHE)
     if spec.tmp:  # macOS: the project's own temporary folder (sockets are reached only there, T-110)
-        why = sandbox_ipc.prepare_tmp(spec.tmp_root, spec.tmp, Path(spec.cache_root) / sandbox_env.STATE
-                                      / f"{os.path.basename(spec.cache)}.tmp.json")  # fmt: skip
+        why = sandbox_ipc.prepare_tmp(spec.tmp_root, spec.tmp, tmp_state(spec))
         if why:
             raise SandboxUnavailable(why, CACHE_FAILED if "준비하지 못함" in why else REFUSED_CACHE)
     values, elsewhere = sandbox_env.environment(spec.cache, env, home=home, network=spec.network,
@@ -698,6 +763,11 @@ def _with_cache(spec: Spec, env) -> tuple:
     return spec, values, note
 
 
+def tmp_state(spec: Spec) -> Path:
+    """Where the project's temporary folder is recorded (outside isolation)."""
+    return Path(spec.cache_root) / sandbox_env.STATE / f"{os.path.basename(spec.cache)}.tmp.json"
+
+
 def evidence_line(isolation) -> str:
     """The first evidence line (Korean, shown to the user)."""
     state = (isolation or {}).get("state")
@@ -705,7 +775,8 @@ def evidence_line(isolation) -> str:
         tool = "macOS sandbox-exec" if isolation.get("tool") == "sandbox-exec" else "bubblewrap"
         net = "네트워크 허용(이 명령)" if isolation.get("network") else "네트워크 차단"
         cache = f"\n{isolation['cache']}" if isolation.get("cache") else ""
-        return f"[격리 실행: {tool} · {net}]{cache}"
+        notes = "".join(f"\n[격리 참고: {note}]" for note in isolation.get("notes", ()))
+        return f"[격리 실행: {tool} · {net}]{cache}{notes}"
     if state == "unavailable":
         return f"[격리 없이 실행: {isolation.get('reason')}. 홈 폴더 파일과 네트워크에 접근할 수 있었습니다.]"
     return ""

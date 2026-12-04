@@ -23,7 +23,13 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable
 from pathlib import Path
 
-from agent_dev.adapters.gemini_login import Unreadable, app_home_env, text_of, windows_names
+from agent_dev.adapters.gemini_login import (
+    Unreadable,
+    app_home_env,
+    run_env,
+    text_of,
+    windows_names,
+)
 from agent_dev.core.io import UnsafeFile, read_regular_file
 from agent_dev.domain import dotenv_format
 from agent_dev.domain.env_names import fill_missing, lookup
@@ -126,7 +132,7 @@ def prepared_environment(
         own = app_home_env(gemini_home)
     except Unreadable:
         raise DomainError(ErrorCode.AUTH_REQUIRED, text_of("unreadable")) from None
-    prepared = fill_missing(env, own, windows=windows)
+    prepared = fill_missing(env, run_env(own), windows=windows)  # other names blanked (T-73 1c-2a)
     for path in _masked_files(workspaces, gemini_home, user_home, ancestors):
         names = _names(path)
         if names:

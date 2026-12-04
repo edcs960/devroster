@@ -2,11 +2,14 @@
 const $ = id => document.getElementById(id);
 let taskRows=[], selectedTask=null,pinned=false;
 let token='', catalog=[], selected=null, checked=null, submitting=false, pollBusy=false, context={}, inputGeneration=0, previewRequest=0;
+// T-93: a check (preview) asked for and not answered yet, and whether a poll already asked again for it.
+let previewPending=false, previewRetry=false, previewRetried=false;
 const states={queued:'대기',running:'실행 중',completed:'완료',failed:'실패',cancelled:'취소됨',interrupted:'중단됨'};
 function node(tag,text,cls){const el=document.createElement(tag);if(text!==undefined)el.textContent=text;if(cls)el.className=cls;return el;}
 function error(e){$('error').hidden=false;$('error').textContent=e.message||String(e);}
 async function api(action,payload){const response=await fetch('/api/agent/'+action,payload===undefined?{cache:'no-store'}:{method:'POST',headers:{'Content-Type':'application/json','X-Local-Token':token},body:JSON.stringify(payload)});const value=await response.json();if(!response.ok||value.error)throw new Error(value.error||'요청을 처리하지 못했습니다.');return value;}
-function invalidate() {inputGeneration++;checked=null;$('preview').hidden=true;$('execute').disabled=true;}
+// Also forgets a check still being made: its answer is dropped, and only a new one may be asked again (T-93).
+function invalidate() {inputGeneration++;checked=null;previewPending=false;$('preview').hidden=true;$('execute').disabled=true;}
 function payload(){const fields={},options={};selected.fields.forEach(f=>fields[f.name]=$('field-'+f.name).value);selected.options.forEach(name=>{const el=$('option-'+name);if(el.type==='checkbox')options[name]=el.checked;else if(el.value)options[name]=el.type==='number'?Number(el.value):el.value;});return {operation:selected.id,fields,options};}
 const preparationReason='준비 모드에서는 AI 실행을 할 수 없습니다. 프로젝트 설정의 AI 도구에서 기본 AI를 활성화하고 인증을 확인해주세요.';
 const aiBlocked=()=>!!context.preparation_mode&&['task.run','task.resume','task.quick'].includes(selected?.id);
@@ -87,6 +90,15 @@ function unavailable(id,task){
  return '';
 }
 function showEditor(on){$('operation-editor').hidden=!on;}
+// T-93: the task changed while its check was asked for or shown. A check being made is asked for
+// again once (it only reads the local state; the server checks again on 실행); an open one, or a
+// second change, is closed with a note and the check button shown, so nothing vanishes silently.
+function recheck(task,pending){
+ const UI=globalThis.DevRosterUI,reason=selected?(aiBlocked()?preparationReason:unavailable(selected.id,task)):'';
+ if(reason){UI?.toast(reason,{type:'info'});return;}
+ if(pending&&pinned&&!previewRetried){previewRetried=true;previewRetry=true;UI?.toast('작업 상태가 바뀌어 다시 확인합니다.',{type:'info'});$('form').requestSubmit();return;}
+ showEditor(true);UI?.toast('작업 상태가 바뀌었습니다. 입력·범위 확인을 다시 눌러주세요.',{type:'info'});
+}
 function renderActions(task){
  const box=$('task-actions'),primary=$('primary-action'),hint=$('primary-hint');
  box.hidden=!task;hint.hidden=true;hint.textContent='';if(!task)return;
@@ -192,10 +204,12 @@ function taskTable(value){
    const changed=current.state!==selectedTask.state||JSON.stringify(current.next||null)!==JSON.stringify(selectedTask.next||null);selectedTask=current;
    $('selected-title').textContent=current.title;$('selected-state').textContent=current.label||stateLabels[current.state]||current.state;
    if(changed){
+    const pending=previewPending,open=!$('preview').hidden;
     invalidate();
     if(selected?.id.startsWith('task.')&&!pinned)chooseDefault(current);
     renderActions(current);
     watchExecution(current.id).catch(error);
+    if((pending||open)&&!submitting)recheck(current,pending);
    }
    if(current.next&&(changed||['blocked','running'].includes(current.state)))steps.poll().catch(error);
   }else{
@@ -256,17 +270,19 @@ $('primary-action').addEventListener('click',()=>startAction($('primary-action')
 $('form').addEventListener('submit',async e=>{
  e.preventDefault();if(!selected||submitting)return;if(aiBlocked()){error(new Error(preparationReason));return;}
  invalidate();const generation=inputGeneration,request=++previewRequest,input=payload();
+ if(!previewRetry)previewRetried=false;previewRetry=false;previewPending=true;
  $('preview-button').disabled=true;$('error').hidden=true;
  try{
   const value=await api('preview',input);
   if(generation!==inputGeneration||request!==previewRequest||JSON.stringify(input)!==JSON.stringify(payload()))return;
   checked={...input,preview_digest:value.preview_digest,request_id:crypto.randomUUID()};
   $('preview-summary').replaceChildren(node('p',value.label),node('p','프로젝트: '+value.project),...value.notes.map(t=>node('p',t)));
+  if(value.cost_guard){const line=node('p',value.cost_guard,value.cost_guard_warn?'preview-warning':undefined);if(value.cost_guard_warn)line.setAttribute('role','note');$('preview-summary').append(line);}  // T-116
   for(const text of [value.price_warning,value.trust_warning,value.sandbox_warning]){if(!text)continue;const warn=node('p',text,'preview-warning');warn.setAttribute('role','note');$('preview-summary').append(warn);}
   if(value.quick_fix){const design=node('pre',value.quick_fix.design,'quick-fix-design');$('preview-summary').append(node('h4','만들어질 설계 문서'),design);}
   $('preview-detail').textContent=JSON.stringify(value,null,2);$('preview').hidden=false;$('preview').tabIndex=-1;$('preview').focus();$('execute').disabled=false;
  }catch(e){if(generation===inputGeneration&&request===previewRequest)error(e);}
- finally{if(request===previewRequest)$('preview-button').disabled=aiBlocked();}
+ finally{if(request===previewRequest){previewPending=false;$('preview-button').disabled=aiBlocked();}}
 });
 $('preview-cancel').addEventListener('click',()=>{invalidate();($('primary-action').hidden||$('task-actions').hidden?$('operation-editor'):$('primary-action')).focus();});
 $('execute').addEventListener('click',async()=>{

@@ -24,6 +24,7 @@ from agent_dev.adapters.process_group import (  # re-exported: stdio_transport a
     signal_owned_group,
     terminate_tree,
 )
+from agent_dev.adapters.sandbox_cache_use import fds, guard_args
 from agent_dev.domain.errors import DomainError, ErrorCode
 
 logger = logging.getLogger(__name__)
@@ -97,20 +98,22 @@ def _status(fd, deadline):
 
 
 def run_bounded(command, *, cwd, env, timeout, limit, tail=None, stderr=subprocess.STDOUT,
-                watch_parent=False, record_dir=None, cpu_seconds=None):  # fmt: skip
+                watch_parent=False, record_dir=None, cpu_seconds=None, keep=None):  # fmt: skip
     """Keep a prefix, or a tail, and terminate on deadline or total byte limit.
 
     ``watch_parent`` (POSIX): the command runs under a supervisor that ends it when this process
     dies, so a check or the final gate never outlives DevRoster or the check server (T-39).
     ``record_dir``: a wait entry there exists until the command group is gone (D22).
     ``cpu_seconds`` (POSIX, supervised only): RLIMIT_CPU for the command (T-60).
+    ``keep`` (supervised only): the isolation cache's use lock (T-111): a copy held by the
+    supervisor until the command group is gone, and taken again by it for the command.
     """
     if os.name != "nt":
         wait_options()  # Fail before spawning if safe group pinning is unavailable.
     deadline = time.monotonic() + timeout
     supervised = watch_parent and os.name != "nt"
     if supervised:
-        process, job = _supervised(command, cwd, env, stderr, deadline, timeout, record_dir, cpu_seconds)
+        process, job = _supervised(command, cwd, env, stderr, deadline, timeout, record_dir, cpu_seconds, keep)
     else:
         process, job = spawn(
             command, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
@@ -204,19 +207,19 @@ def run_bounded(command, *, cwd, env, timeout, limit, tail=None, stderr=subproce
     )
 
 
-def _supervised(command, cwd, env, stderr, deadline, timeout, record_dir, cpu_seconds=None):
+def _supervised(command, cwd, env, stderr, deadline, timeout, record_dir, cpu_seconds=None, keep=None):
     """Start ``command`` under process_guard's parent mode and wait for its start status."""
     entry = _wait_entry(record_dir) if record_dir else None
     read_end, write_end = os.pipe()
     guard = [
         sys.executable, "-E", "-s", str(SUPERVISOR), "--parent", str(os.getpid()),
         "--status-fd", str(write_end), *(["--record", str(entry)] if entry else []),
-        *(["--cpu-seconds", str(int(cpu_seconds))] if cpu_seconds else []), "--", *command,
+        *(["--cpu-seconds", str(int(cpu_seconds))] if cpu_seconds else []), *guard_args(keep), "--", *command,
     ]  # fmt: skip
     try:
         process, job = spawn(
             guard, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-            stderr=stderr, start_new_session=True, pass_fds=(write_end,),
+            stderr=stderr, start_new_session=True, pass_fds=(write_end, *fds(keep)),
         )  # fmt: skip
     except BaseException:
         os.close(read_end)

@@ -22,6 +22,7 @@ import json
 import os
 import stat
 import subprocess
+import time
 from pathlib import Path
 from typing import Any
 
@@ -31,6 +32,7 @@ from agent_dev.domain.content import digest, redact
 from agent_dev.domain.errors import DomainError, ErrorCode
 
 SKILLS = Path(".ai") / "skills"
+LIST_FILES, LIST_BYTES, LIST_SECONDS = 2000, 20 * 1024 * 1024, 5.0  # the changed-files list (T-117)
 ABSENT = "absent"
 MAX_FILES = 2000
 MAX_BYTES = 20 * 1024 * 1024
@@ -78,6 +80,64 @@ def fingerprint(folder: Path) -> str | None:
     # JSON rows: a name with spaces can never pass for another row (T-113 review).
     return hashlib.sha256(json.dumps(rows, ensure_ascii=False).encode("utf-8")).hexdigest()
 
+
+def skill_changes(folder, base=None) -> list | None:
+    """Paths under ``.ai/skills`` that differ from ``base`` (or HEAD): committed since ``base``
+    (tree against tree), the work folder against HEAD and files git does not track. Never a git
+    command that converts work files: ``status``/``diff`` against the work folder run a
+    repository's clean filters and fsmonitor (T-117), so the work files are hashed here. None when
+    git cannot tell (not a repository, unknown commit) or the folder is too big to read in time.
+    No fetch either: a missing object is never fetched from a promisor remote (its transport and
+    credential helpers would run)."""
+    env = {"PATH": os.environ.get("PATH", ""), "GIT_TERMINAL_PROMPT": "0", "GIT_OPTIONAL_LOCKS": "0",
+           "GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": ""}  # fmt: skip
+    deadline = time.monotonic() + LIST_SECONDS
+
+    def git(*args):
+        try:
+            done = subprocess.run(["git", "-c", "core.fsmonitor=false", *args], cwd=str(folder), capture_output=True,
+                                  timeout=5, check=False, env=env)  # fmt: skip
+        except (OSError, subprocess.SubprocessError):
+            return None
+        return done.stdout.decode("utf-8", errors="replace") if done.returncode == 0 else None
+
+    kind = (git("rev-parse", "--show-object-format") or "sha1").strip() or "sha1"
+    tree = git("ls-tree", "-r", "-z", "HEAD", "--", str(SKILLS))
+    if tree is None:
+        return None
+    changed = []
+    if base:
+        committed = git("diff", "--no-ext-diff", "--no-textconv", "--name-only", "-z", base, "HEAD", "--", str(SKILLS))
+        if committed is None:
+            return None
+        changed += committed.split("\0")
+    known = {}
+    for entry in tree.split("\0"):
+        meta, _, path = entry.partition("\t")
+        if path and len(meta.split()) == 3:
+            known[path] = meta.split()[2]
+    if len(known) > LIST_FILES:
+        return None
+    read = 0
+    for path, blob in known.items():
+        if time.monotonic() > deadline:
+            return None
+        file = Path(folder) / path
+        try:
+            data = os.readlink(file).encode() if file.is_symlink() else skill_references.regular_bytes(file, LIST_BYTES - read)
+        except OSError:
+            data = None
+        if data is None:
+            if file.is_symlink() or not os.path.lexists(file) or not file.is_file():
+                changed.append(path)  # gone, or no longer a regular file (a pipe is never read)
+                continue
+            return None  # too much to read: cannot tell
+        read += len(data)
+        if hashlib.new(kind, b"blob %d\0" % len(data) + data).hexdigest() != blob:
+            changed.append(path)
+    others = git("ls-files", "-z", "--others", "--exclude-standard", "--", str(SKILLS))
+    changed += (others or "").split("\0")
+    return list(dict.fromkeys(p for p in changed if p))
 
 def _raise(error):
     raise error  # an unreadable sub-folder makes the whole fingerprint unknown
@@ -224,19 +284,19 @@ class SkillLock:
         return False
 
     def _files(self, resolved, changed):
-        """Up to 10 changed paths per module for the reason shown to the user."""
+        """Up to 10 changed paths per module for the reason shown to the user: against the commit the
+        worktree started from, so a change a role or hook already committed is listed too (T-117)."""
         result = {}
         for module in changed:
-            worktree = (resolved.get("repositories", {}).get(module) or {}).get("worktree")
-            try:
-                out = subprocess.run(
-                    ["git", "status", "--porcelain", "--untracked-files=all", "--", str(SKILLS)],
-                    cwd=worktree, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10,
-                    check=False, env={"PATH": os.environ.get("PATH", ""), "GIT_TERMINAL_PROMPT": "0"},
-                ).stdout if worktree else ""  # fmt: skip
-            except (OSError, subprocess.SubprocessError):
-                out = ""
-            result[module] = [line[3:] for line in out.splitlines() if line[3:]][:10]
+            binding = resolved.get("repositories", {}).get(module) or {}
+            worktree = binding.get("worktree")
+            if not worktree:
+                result[module] = []
+                continue
+            names = skill_changes(worktree, binding.get("base_commit"))
+            if names is None and binding.get("base_commit"):  # a start commit git no longer has
+                names = skill_changes(worktree)
+            result[module] = (names or [])[:10] or ["무시 파일 등 목록에 나오지 않는 변경"]
         return result
 
     def _record(self, task_id, summary):

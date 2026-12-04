@@ -648,7 +648,9 @@
     return !!(await ask('저장하지 않은 변경이 있습니다',what+' 수정 내용이 아직 저장되지 않았습니다. 이동하면 변경 내용이 사라집니다.','변경 버리고 이동','계속 편집'));
   }
   // Shared confirmation dialog; falls back to the browser dialog if the shared module is missing.
-  function ask(title, body, confirm, cancel='취소') {return UI?UI.confirmAction(title,body,confirm,{cancel}):Promise.resolve(window.confirm(title+'\n'+body));}
+  // Dangerous by default; a check that only replaces unsaved input or saves a new version passes
+  // {danger:false} so Ctrl+Enter confirms it (D-09, T-71).
+  function ask(title, body, confirm, cancel='취소', opts={}) {return UI?UI.confirmAction(title,body,confirm,{cancel,...opts}):Promise.resolve(window.confirm(title+'\n'+body));}
   function reset() {dropWording();studioLoadGeneration++;invalidateJourney();$('journey-editor').hidden=true;$('journey-result').replaceChildren();journeySelection=null;clearTimeout(state.timer);state.data=null;state.specDraft=null;state.specDirty=false;state.briefDirty=false;state.history=false;state.screen='';state.element='';$('title').value='';$('brief').value='';$('projects').value='';notice('');setStep('brief');}
   // T-22 2/2: after a wording edit of a handed-off project, point at the development side.
   function showWordingFollowup(data) {
@@ -677,12 +679,12 @@
   $('projects').addEventListener('change',async()=>{const id=$('projects').value;if(!(await confirmDiscard())){$('projects').value=state.data?.project.id || '';return;}await navigate(async()=>{if(id)await load(id);else reset();});});
   ['title','brief'].forEach(id=>$(id).addEventListener('input',()=>{state.briefDirty=true;syncButtons();}));
   $('template').addEventListener('click',()=>saveFile(new Blob([state.template],{type:'text/markdown;charset=utf-8'}),'프로젝트_기획서_템플릿.md'));
-  $('use-template').addEventListener('click',async()=>{if($('brief').value.trim() && !(await ask('작성 중인 내용을 템플릿으로 바꿀까요?','현재 기획서 내용이 템플릿으로 대체됩니다. 저장하기 전까지는 마지막 저장본이 그대로 남아 있습니다.','템플릿으로 바꾸기')))return;$('brief').value=state.template;state.briefDirty=true;syncButtons();});
+  $('use-template').addEventListener('click',async()=>{if($('brief').value.trim() && !(await ask('작성 중인 내용을 템플릿으로 바꿀까요?','현재 기획서 내용이 템플릿으로 대체됩니다. 저장하기 전까지는 마지막 저장본이 그대로 남아 있습니다.','템플릿으로 바꾸기',undefined,{danger:false})))return;$('brief').value=state.template;state.briefDirty=true;syncButtons();});
   $('upload').addEventListener('change',async()=>{
     const file=$('upload').files[0];if(!file)return;
     try {if(!/\.(md|markdown|txt)$/i.test(file.name) || file.size>500000)throw new Error('500KB 이하의 Markdown·텍스트 파일을 선택해주세요.');
       const value=new TextDecoder('utf-8',{fatal:true}).decode(await file.arrayBuffer());if(value.length>120000)throw new Error('기획서 내용을 120,000자 이하로 줄여주세요.');
-      if($('brief').value.trim() && !(await ask('작성 중인 내용을 파일 내용으로 바꿀까요?','‘'+file.name+'’의 내용이 현재 기획서를 대체합니다.','파일 내용으로 바꾸기')))return;
+      if($('brief').value.trim() && !(await ask('작성 중인 내용을 파일 내용으로 바꿀까요?','‘'+file.name+'’의 내용이 현재 기획서를 대체합니다.','파일 내용으로 바꾸기',undefined,{danger:false})))return;
       $('brief').value=value;if(!$('title').value)$('title').value=file.name.replace(/\.[^.]+$/,'');state.briefDirty=true;syncButtons();notice('파일을 가져왔습니다. 기획서를 저장한 뒤 명세서를 생성해주세요.');
     }catch(e){notice(e.message,true);}finally{$('upload').value='';}
   });
@@ -698,7 +700,7 @@
     $('routing-hint').textContent=automatic?(selected?.routing?.mode==='auto'?'균형형 자동 선택: 명세·위험 검토 high, 일반 작업 medium, 단순 작업 low. 등록한 지원 강도와 상한 안에서 선택합니다.':'프로젝트에 저장한 고정 모델·추론 강도를 사용합니다.'):'이번 생성에만 모델·추론 강도를 직접 지정합니다.';
   }
   const generate=(kind,extra={})=>{if(state.preparationMode){notice(preparationReason,true);return Promise.resolve(false);}const optional=kind==='specs'?chosenOptionalGroups():null;return mutate('generate',{kind,...extra,...(optional?{optional_groups:optional}:{}),provider:$('provider').value,...($('auto-routing').checked?{}:{model:$('model').value,effort:$('effort').value})},{message:kind==='spec_documents'?'선택한 문서를 다시 생성합니다. 완료되면 새 버전으로 열립니다.':'AI 생성을 시작했습니다. 완료되면 검토 화면으로 이동합니다.'});};
-  $('regenerate-document').addEventListener('click',async()=>{const name=state.document;if(!name||$('regenerate-document').disabled)return;if(!await ask('이 문서 다시 생성',name+' 문서만 AI로 다시 씁니다. 다른 문서와 요구사항은 그대로이고, 결과는 새 명세 버전으로 저장됩니다.','다시 생성'))return;if(await generate('spec_documents',{documents:[name],note:$('document-note').value.trim()}))$('document-note').value='';});
+  $('regenerate-document').addEventListener('click',async()=>{const name=state.document;if(!name||$('regenerate-document').disabled)return;if(!await ask('이 문서 다시 생성',name+' 문서만 AI로 다시 씁니다. 다른 문서와 요구사항은 그대로이고, 결과는 새 명세 버전으로 저장됩니다.','다시 생성',undefined,{danger:false}))return;if(await generate('spec_documents',{documents:[name],note:$('document-note').value.trim()}))$('document-note').value='';});
   $('provider').addEventListener('change',syncRouting);
   $('auto-routing').addEventListener('change',syncRouting);
   $('generate-spec').addEventListener('click',()=>{if(state.specDirty){notice('명세서 수정 내용을 먼저 저장해주세요.',true);return;}generate('specs');});

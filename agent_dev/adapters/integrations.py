@@ -170,7 +170,7 @@ class Integrations:
         elif row["transport"] == "stdio":
             if not row["command"] and row["enabled"]:
                 invalid("설치된 MCP 실행 파일과 인수가 필요합니다.")
-            reason = launch_policy.blocked(row["command"]) if row["command"] else ""
+            reason = launch_policy.blocked(row["command"], environment=row["environment_keys"]) if row["command"] else ""
             if reason:
                 invalid(reason)
         else:
@@ -273,7 +273,7 @@ class Integrations:
         from agent_dev.adapters import workspace_trust
 
         stored = workspace_trust.command_approval_item(self.store.config, row["id"])
-        blocked = launch_policy.blocked(row["command"], measured["real_path"])
+        blocked = launch_policy.blocked(row["command"], measured["real_path"], row.get("environment_keys", ()))
         usable = bool(executable) and not blocked and not measured["problem"]
         # Confirmed before T-114 (no contents in the digest): accepted, recorded at the first launch (U2).
         legacy = usable and bool(stored) and stored.get("digest") == digest(base) and not stored.get("base")

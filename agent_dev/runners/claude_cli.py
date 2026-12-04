@@ -99,18 +99,22 @@ class ClaudeCliRunner:
         return args + self._no_skills()
 
     def _no_skills(self) -> list[str]:
-        """``--disable-slash-commands`` ("Disable all skills") when this Claude Code knows it."""
-        from agent_dev.runners.common import cli_help
+        """``--disable-slash-commands`` ("Disable all skills") when this Claude Code knows it. In
+        the OS isolation (T-73) the probe never runs, inside or outside it: an earlier answer is
+        used, else the option is left out (project skills are already off, no settings source)."""
+        from agent_dev.runners.common import cli_help, cli_help_stored
         from agent_dev.runners.process import pin_executable
 
         env = isolated_environment(self.process_env)
         try:
             # The same absolute file the run starts (D14): never one found in the work folder.
             pinned = pin_executable([self.command], env)[0]
-            found = cli_help(pinned, ["--help"], env=env, timeout=10)
+            isolated = getattr(self, "cli_wrap", None)
+            found = cli_help_stored(pinned, ["--help"], env=env) if isolated else cli_help(pinned, ["--help"], env=env, timeout=10)
         except (DomainError, OSError, subprocess.TimeoutExpired):
             return []  # the run itself reports a missing CLI
-        return ["--disable-slash-commands"] if found.returncode == 0 and "--disable-slash-commands" in found.stdout else []
+        known = found is not None and found.returncode == 0 and "--disable-slash-commands" in found.stdout
+        return ["--disable-slash-commands"] if known else []
 
     def check_extra_args(self) -> None:
         """The isolation options appear once, from isolation_args(); extra_args (changed by

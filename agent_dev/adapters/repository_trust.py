@@ -19,6 +19,7 @@ import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
 
+from agent_dev.adapters import cli_sandbox
 from agent_dev.domain.errors import DomainError, ErrorCode
 
 CODEX = "codex_cli"
@@ -128,6 +129,7 @@ def studio_trust_scope(config_root, setup_factory) -> TrustScope | None:
 
 def check_profile(profile) -> None:
     """A stored profile: the key is absent, or exactly ``{"untrusted": true}`` (null refused)."""
+    cli_sandbox.check_profile(profile)  # T-73: the AI CLI isolation setting too
     if isinstance(profile, dict) and PROFILE_KEY in profile:
         if profile[PROFILE_KEY] is None:
             raise DomainError(ErrorCode.INVALID_INPUT, SHAPE_REFUSED)
@@ -142,6 +144,7 @@ def check_snapshot_inputs(profile, override) -> None:
     if isinstance(override, dict) and PROFILE_KEY in override:
         raise DomainError(ErrorCode.POLICY_VIOLATION, OVERRIDE_REFUSED)
     gate_sandbox.check_override(override)
+    cli_sandbox.check_override(override)  # T-73: never set or cleared per task
     gate_sandbox.check_profile(profile)
     check_profile(profile)
 
@@ -153,7 +156,7 @@ def with_isolation(resolved: dict) -> dict:
 
     if isinstance(resolved.get("verification"), dict):
         resolved["verification"] = gate_sandbox.snapshot_verification(resolved["verification"])
-    return resolved
+    return cli_sandbox.snapshot(resolved)  # T-73: the AI CLI isolation mode, named
 
 
 def attach(registry, db_path, project_id, resolved):

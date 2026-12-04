@@ -61,13 +61,16 @@ def run_check(check):
     try:
         wrapped = gate_sandbox.wrap(check["command"], spec, env=env, cwd=check["cwd"])
         isolation = wrapped.isolation
-        process = run_bounded(
-            wrapped.argv, cwd=check["cwd"], env=env, timeout=max(1, int(check.get("timeout", 900))),
-            limit=2_000_000, tail=OUTPUT_TAIL, cpu_seconds=spec.cpu_seconds,
-            # The check ends with this server, however it dies; the runner waits for the entry in
-            # record_dir to disappear before it inspects the role's changes (T-39, D10·D22).
-            watch_parent=True, record_dir=check.get("record_dir"),
-        )
+        try:
+            process = run_bounded(
+                wrapped.argv, cwd=check["cwd"], env=env, timeout=max(1, int(check.get("timeout", 900))),
+                limit=2_000_000, tail=OUTPUT_TAIL, cpu_seconds=spec.cpu_seconds,
+                # The check ends with this server, however it dies; the runner waits for the entry in
+                # record_dir to disappear before it inspects the role's changes (T-39, D10·D22).
+                watch_parent=True, record_dir=check.get("record_dir"), keep=wrapped.held,
+            )
+        finally:
+            wrapped.release()  # the project cache, held while the check ran (T-111)
         code = 125 if process.overflow else process.returncode
         output = gate_sandbox.with_evidence(process.output.decode("utf-8", errors="replace"), isolation, code != 0)
     except subprocess.TimeoutExpired:

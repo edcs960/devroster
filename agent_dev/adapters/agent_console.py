@@ -17,6 +17,7 @@ from typing import Any, NoReturn
 
 from agent_dev.adapters import own_commits
 from agent_dev.adapters.command_line import dispatch, parser
+from agent_dev.adapters.daily_spend import today_view
 from agent_dev.adapters.state.sqlite.database import Database
 from agent_dev.adapters.state.sqlite.safety import ExecutionSafety
 from agent_dev.adapters.state.sqlite.store import WorkflowRepository
@@ -24,8 +25,12 @@ from agent_dev.adapters.task_queries import TaskQueries
 from agent_dev.adapters.workflow_runtime import project_root
 from agent_dev.adapters.workspace import configuration_root
 from agent_dev.adapters.worktrees import foreign_commits
+from agent_dev.domain import daily_cap
 from agent_dev.domain.content import canonical, digest, redact
 from agent_dev.domain.errors import DomainError, ErrorCode
+
+# Checks that lead to AI calls: the approval screen shows the daily cap for them (T-116).
+COST_OPERATIONS = ("plan.approve", "task.quick", "task.run", "task.resume")
 
 GROUPS = {
     "task": "작업 실행",
@@ -494,7 +499,7 @@ class AgentConsole:
             ),
             "notes": ["기존 서비스의 승인·스냅샷·검증 조건이 그대로 적용됩니다."],
         }
-        price_check, trust_check, sandbox_check = None, "", None
+        price_check, trust_check, sandbox_check, skills_check = None, "", None, ""
         if op["namespace"] == "backup":
             from agent_dev.adapters.backup import EXCLUDED, physical_sources
 
@@ -545,6 +550,7 @@ class AgentConsole:
                 Database(self.db_path, read_only=True), profile=json.loads(row["content_json"]) if row else {},
                 override={"workflow": {"document": plan["graph"]}},
             )  # fmt: skip
+            skills_check = approval_prices.skills_preview(self.workspace)
             result["notes"] = [
                 "확인하면 아래 설계와 작업 1개짜리 계획을 만들고, 이 확인을 설계·계획 승인으로 기록한 뒤 바로 실행합니다.",
                 "흐름: " + " → ".join(plan["role_names"]) + " → 검증 (" + (", ".join(plan["verification_gates"]) or "검증 명령 없음") + ")",
@@ -558,6 +564,7 @@ class AgentConsole:
                 price_check = approval_prices.preview_plan(Database(self.db_path, read_only=True), plan_id)
                 trust_check = approval_prices.trust_preview(Database(self.db_path, read_only=True), plan_id)
                 sandbox_check = approval_prices.sandbox_preview(Database(self.db_path, read_only=True), plan_id)
+                skills_check = approval_prices.skills_preview(self.workspace)
         if price_check is not None:  # D-03: a warning only; the approval stays available.
             from agent_dev.adapters import approval_prices
 
@@ -568,6 +575,15 @@ class AgentConsole:
             result["notes"].append(redact(sandbox_check["note"], self.secrets))  # names are user text
             if sandbox_check["warning"]:
                 result["sandbox_warning"] = redact(sandbox_check["warning"], self.secrets)
+        if skills_check:  # T-117: project skill edits not committed reach the roles only as the copy
+            result["notes"].append(skills_check)
+        if op["id"] in COST_OPERATIONS:  # T-116: today's pay-per-use spend against the daily cap
+            try:
+                line = daily_cap.guard_line(today_view(self.root))
+            except (DomainError, OSError, ValueError, KeyError, TypeError, AttributeError):  # a note only (D-03)
+                line = daily_cap.guard_line({"state": "unreadable"})
+            result["cost_guard"] = redact(line["text"], self.secrets)
+            result["cost_guard_warn"] = line["warn"]
         if op["id"] == "task.publish":
             result["notes"].append(
                 "선택한 저장소에 게시합니다. 프로젝트 게시 권한과 검증 완료 조건이 필요합니다."

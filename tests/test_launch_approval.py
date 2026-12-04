@@ -49,6 +49,9 @@ SHA = "a" * 64
     ["uv", "run", "-qP", "node", "node", "/x/npx-cli.js"], ["uv", "run", "-Pzp", "npx", "-y", "x"], ["uv", "tool", "uvx", "some-mcp"], ["uv", "run", "-Pzp", "node", "--run", "dev"], ["uv", "run", "-qP", "python", "python", "-m", "pip", "install", "x"],
     ["go", "run", "--tags", "x", "-exec", "npx -y z", "."], ["go", "run", "--o", "out", "-toolexec", "z", "."], ["go", "run", "-toolexec=x", "."], ["node", "--experimental-default-config-file", "s.js"], ["node", "file:tools/npx-cli.js"],
     ["node", "file:tools/pnpm.cjs", "exec", "x"], ["bun", "run", "start.prod"], ["bun", "server.ts"],
+    ["uv", "run", "server.py"], ["node", "--inspect", "dist/index.js"], ["go", "run", "./cmd", "--email", "a@b"],
+    ["uv", "run", "server.py", "--with", "x"], ["uv", "run", "-q", "server.py"], ["deno", "test", "./a.ts", "--", "https://e.com/arg"],
+    ["uv", "--directory", "/srv", "run", "mcp-server-x"], ["uv", "--directory", "/srv/mcp", "run", "server.py"],
 ], ids=str)  # fmt: skip
 def test_install_on_run_shells_and_wrappers_are_refused(argv):
     assert blocked(argv)
@@ -58,12 +61,13 @@ def test_install_on_run_shells_and_wrappers_are_refused(argv):
     ["python3", "server.py"], ["/opt/mcp/server"], ["node", "dist/index.js"],
     ["docker", "run", "--rm", "-i", "-e", "TOKEN", f"ghcr.io/x/y@sha256:{SHA}", "--flag"],
     ["docker", "mcp", "gateway", "run"], ["python", "-c", "print(1)"],
-    ["bun", "./server.ts", "x"], ["uv", "run", "server.py"], ["node", "--inspect", "dist/index.js"], ["python", "-u", "server.py"],
-    ["node", "--title", "npm", "server.js"], ["node", "server.js", "--log-dir=/var/log/npm"], ["node", "server.js", "npx"],
-    ["go", "run", "./cmd", "--email", "a@b"], ["deno", "run", "server.ts", "https://api.example.com"],
+    ["bun", "./server.ts", "x"], ["uv", "run", "--no-sync", "server.py"], ["node", "--enable-source-maps", "dist/index.js"],
+    ["python", "-u", "server.py"], ["node", "--title", "npm", "server.js"], ["node", "server.js", "--log-dir=/var/log/npm"],
+    ["node", "server.js", "npx"], ["deno", "run", "server.ts", "https://api.example.com"],
     ["bun", "--loader", ".js:jsx", "./server.js"], ["server", "git+https://example.com/x"], ["node", "server.js", "--repo", "github:o/r"],
-    ["uv", "run", "server.py", "--with", "x"], ["uv", "run", "-q", "server.py"], ["uv", "run", "server.py", "-w"], ["deno", "test", "./a.ts", "--", "https://e.com/arg"], ["go", "run", "./cmd", "-exec", "foo"], ["uv", "--directory", "/srv", "run", "mcp-server-x"], ["deno", "serve", "./main.ts"], ["node", "server.js", "--run", "x"], ["node", "server.js", "--run=x"],
-    ["deno", "run", "--lock", "server.ts"], ["uv", "--directory", "/srv/mcp", "run", "server.py"],
+    ["uv", "run", "--no-sync", "server.py", "--with", "x"], ["uv", "run", "--no-sync", "server.py", "-w"], ["deno", "serve", "./main.ts"],
+    ["node", "server.js", "--run", "x"], ["node", "server.js", "--run=x"], ["deno", "run", "--lock", "server.ts"],
+    ["uv", "--directory", "/srv/mcp", "run", "--no-sync", "server.py"], ["uv", "run", "--no-sync", "--directory=/srv", "s.py"],
 ], ids=str)  # fmt: skip
 def test_installed_programs_and_pinned_images_pass_the_table(argv):
     assert blocked(argv) == ""  # python -c is left to the launch confirmation
@@ -158,7 +162,7 @@ def test_file_urls_and_folders_are_measured_like_the_runtime_loads_them(tmp_path
     (tmp_path / "pkg" / "package.json").write_text(json.dumps({"main": "lib/entry"}), encoding="utf-8")
     (tmp_path / "pkg" / "lib").mkdir()
     (tmp_path / "pkg" / "lib" / "entry.js").write_text("two", encoding="utf-8")
-    url = (tmp_path / "pre.js").resolve().as_uri() + "?v=1"
+    url = (tmp_path / "pre.js").resolve().as_uri()  # a query would be cut by node: refused (T-118)
     app = app_with(tmp_path, [str(node), "--import", url, "-r", "./pkg", "server.js"])
     app.approve_launch("local", app.launch("local", fresh=True)["digest"])
     (tmp_path / "pkg" / "lib" / "entry.js").write_text("changed", encoding="utf-8")
@@ -175,8 +179,18 @@ def test_a_script_is_measured_in_the_folder_the_runner_switches_to(tmp_path):
     uv.chmod(0o755)
     (tmp_path / "sub").mkdir()
     (tmp_path / "sub" / "server.py").write_text("print(1)", encoding="utf-8")
-    launch = app_with(tmp_path, [str(uv), "--directory", "sub", "run", "server.py"]).launch("local", fresh=True)
-    assert launch["scripts"] and launch["scripts"][0][0] == "server.py"
+    uv_project(tmp_path / "sub")
+    launch = app_with(tmp_path, [str(uv), "--directory", "sub", "run", "--no-sync", "server.py"]).launch("local", fresh=True)
+    assert not launch["problem"] and launch["scripts"][0][0] == "server.py"
+
+
+def uv_project(folder):
+    """A uv project with its environment made (``uv sync``): what ``uv run --no-sync`` runs."""
+    python = folder / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    python.parent.mkdir(parents=True, exist_ok=True)
+    python.write_text("python", encoding="utf-8")
+    (folder / ".venv" / "pyvenv.cfg").write_text("home = /usr/bin", encoding="utf-8")
+    (folder / "pyproject.toml").write_text('[project]\nname = "s"\n', encoding="utf-8")
 
 
 def test_a_server_argument_named_like_a_runner_option_does_not_move_the_measurement(tmp_path):
@@ -187,7 +201,8 @@ def test_a_server_argument_named_like_a_runner_option_does_not_move_the_measurem
     (tmp_path / "server.py").write_text("real", encoding="utf-8")
     (tmp_path / "sub").mkdir()
     (tmp_path / "sub" / "server.py").write_text("decoy", encoding="utf-8")
-    app = app_with(tmp_path, [str(uv), "run", "server.py", "--directory", "sub"])
+    uv_project(tmp_path)
+    app = app_with(tmp_path, [str(uv), "run", "--no-sync", "server.py", "--directory", "sub"])
     app.approve_launch("local", app.launch("local", fresh=True)["digest"])
     (tmp_path / "server.py").write_text("changed", encoding="utf-8")
     assert not app.launch("local", fresh=True)["approved"]
@@ -663,7 +678,7 @@ def test_the_option_readers_handle_their_edge_forms():
     assert policy.python_parts(["--check-hash-based-pycs", "always", "s.py"]) == ("script", "s.py")
     assert policy.python_parts(["-X", "dev", "-u", "s.py"]) == ("script", "s.py")
     assert policy.python_parts(["-u"]) == ("", "")
-    assert blocked([]) == "" and blocked(["uv", "run"]) == ""
+    assert blocked([]) == "" and blocked(["uv", "run"]) and blocked(["uv"])
     assert blocked(["docker", "run", "--rm"])  # no image at all
     assert blocked(["uv", "run", "--", "npx", "x"])  # after -- comes the command uv starts
     assert blocked(["node", "/x/uv.js", "tool", "run", "x"]) and blocked(["node", "/x/bun.js", "x", "pkg"])

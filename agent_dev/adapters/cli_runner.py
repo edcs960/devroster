@@ -8,7 +8,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from agent_dev.adapters import live_log, skill_references
+from agent_dev.adapters import cli_sandbox, live_log, skill_references
 from agent_dev.core.models import AgentConfig, PipelineStep, Task
 from agent_dev.domain import runner_failure
 from agent_dev.domain.content import outbound_text, redact
@@ -104,7 +104,11 @@ class CliRunnerAdapter:
             raise DomainError(ErrorCode.CAPABILITY_UNAVAILABLE, "알 수 없는 AI 도구입니다. 프로젝트 설정에서 AI 도구를 다시 고른 뒤 새로 승인하세요.")
         # Approved verification commands a Claude code role may run while working (check_server).
         self.project_checks = list(config.pop("project_checks", []) or [])
+        self.cli_sandbox = cli_sandbox.mode_of({cli_sandbox.KEY: config.pop("cli_sandbox", "off")})  # T-73, approved
+        self.cli_spec = config.pop("cli_spec", None)  # its isolation maker (Claude, mode not off)
+        self.isolation = cli_sandbox.Decision()
         self.provider, self.runner = provider, factories[provider](config)
+        self.instruction = getattr(self.runner, "inline_instruction", None)
         # Codex reads outside the workspace already and --add-dir would grant writes there.
         self.runner.add_dirs = approved_dirs + (
             [] if provider == "codex_cli" else skill_dirs + design_dirs
@@ -321,8 +325,23 @@ class CliRunnerAdapter:
             for line in lines:
                 log.note("[알림] " + redact(line, log.secrets)[:200])  # masked before the cut
 
+    def _isolated(self, failure, isolated):
+        """A Gemini failure once its isolated run started, said so (code, kind kept); else as is."""
+        ran = isolated and self.provider == "gemini_cli" and getattr(self.runner, "call_started", False)
+        return cli_sandbox.isolated_failure(failure, self.provider) if ran else failure
+
     def _execute(self, request):
         import json
+
+        # T-73: decided before anything of the CLI runs (its --help probe included); a required
+        # isolation that is not possible stops here, before any AI call.
+        self.isolation, self.isolation_note, self.runner.cli_wrap = cli_sandbox.Decision(), "", None
+        if hasattr(self.runner, "call_started"):  # never the last call's: every gate below runs before it is set
+            self.runner.call_started = False
+        self.isolation = decision = cli_sandbox.decide(self.cli_sandbox, self.provider, self.cli_spec)
+        isolated = decision.state == "isolated"
+        self.isolation_note = decision.note if decision.state == "unisolated" else ""
+        self.runner.cli_wrap = cli_sandbox.wrapper(self.cli_spec, self.runner, self.provider) if isolated else None
 
         from agent_dev.adapters.role_execution import capture, enforce
 
@@ -365,7 +384,11 @@ class CliRunnerAdapter:
             # Settings are not loaded, so "dontAsk" would deny every Edit/Write call. Code roles
             # auto-accept edits; their paths are still checked against the role policy below.
             self.runner.permission_mode = "acceptEdits" if code_allowed else "dontAsk"
-        self._checks_folder = self._attach_checks(code_allowed)
+        # Isolated: the check server would run outside it, so no check tool (said to the CLI and the log).
+        self._checks_folder = None if isolated else self._attach_checks(code_allowed)
+        unchecked = isolated and code_allowed and self.provider == "claude_cli" and bool(self.project_checks)
+        if self.instruction is not None:
+            self.runner.inline_instruction = self.instruction + (cli_sandbox.CHECKS_NOTE if unchecked else "")
         if hasattr(self.runner, "sandbox"):
             self.runner.sandbox = "workspace-write" if code_allowed else "read-only"
         # Only this provider's own session ids are resumable; anything else starts fresh.
@@ -382,6 +405,10 @@ class CliRunnerAdapter:
         if resumable:
             self.runner.resume_session_id = resume_id
         self.runner.live_log = self._live_log(request, bindings)
+        if decision.note and self.runner.live_log is not None:
+            self.runner.live_log.note(decision.note)
+            if unchecked:
+                self.runner.live_log.note(cli_sandbox.CHECKS_LOG)
         sent = self._outbound(request.context)
         try:
             try:
@@ -389,10 +416,16 @@ class CliRunnerAdapter:
                 output = self._call(task, agent, step, prompt, request)
             except (ClaudeResumeUnavailableError, CodexResumeUnavailableError):
                 output = self._restart(task, agent, step, request, sent)
+            except cli_sandbox.CliSandboxRefused:
+                self.isolation = cli_sandbox.Decision("refused", decision.note)  # no AI call happened
+                raise
+            finally:
+                if isolated:  # a login file the isolated run made a link stops the step (and is removed)
+                    cli_sandbox.check_after(self.runner)
         except (ClaudeUsageLimitError, CodexUsageLimitError, GeminiUsageLimitError):
-            raise runner_failure.quota(self.provider) from None
+            raise self._isolated(runner_failure.quota(self.provider), isolated) from None
         except subprocess.TimeoutExpired:
-            raise runner_failure.timeout(self.provider) from None
+            raise self._isolated(runner_failure.timeout(self.provider), isolated) from None
         except CliRunFailed as exc:
             # Classified from the exit code and the CLI's own error output, never its answer
             # (T-33); the raw text stays in the masked live log only.
@@ -402,10 +435,22 @@ class CliRunnerAdapter:
                 log=self.runner.live_log is not None,
             )  # fmt: skip
             self._note_failure(failure, exc)
-            raise failure from None
+            raise (cli_sandbox.isolated_failure(failure, self.provider) if isolated else failure) from None
+        except cli_sandbox.CliSandboxRefused:
+            raise
+        except DomainError as error:
+            # Gemini judges a login itself after the run: said once, code kept, only once it ran isolated.
+            if str(error) in {"SKILLS_CHANGED", "SKILL_UNAVAILABLE"}:
+                raise  # a skill lock stop keeps its exact text (runner_registry)
+            said = self._isolated(error, isolated)
+            if said is error:
+                raise
+            raise said from None
         except (RuntimeError, OSError, ValueError):
             # Not the tool's own exit: the work folder, a settings file or the answer file.
-            raise runner_failure.unknown(self.provider, log=self.runner.live_log is not None) from None
+            failure = runner_failure.unknown(self.provider, log=self.runner.live_log is not None)
+            ran = isolated and getattr(self.runner, "call_started", False)  # said only once it ran isolated
+            raise (cli_sandbox.isolated_failure(failure, self.provider) if ran else failure) from None
         if len(output) > 2_000_000:
             raise DomainError(ErrorCode.INVALID_INPUT, "AI 도구 응답이 2MB를 넘어 결과를 쓰지 않았습니다. 작업 범위를 줄여 다시 실행하세요.")
         self._settle_checks()  # before the inspection: no check may still change files

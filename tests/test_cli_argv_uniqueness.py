@@ -373,3 +373,113 @@ def test_codex_argv_is_the_same_whatever_the_help_says(tmp_path, monkeypatch):
         assert keys.count("approval_policy") == 1 and 'approval_policy="never"' in argv
         assert "-a" not in argv and "--ask-for-approval" not in argv
     assert argvs[0] == argvs[1] and not asked
+
+
+def test_an_isolated_claude_runs_wrapped_with_no_help_probe_and_no_check_tool(runtime, tmp_path, monkeypatch, fake_cli):
+    """T-73 1b-2b: the probe would run outside the isolation and the check server too."""
+    from agent_dev.adapters import cli_sandbox, gate_sandbox
+    from agent_dev.runners import common
+
+    common.clear_cli_help_cache()
+    monkeypatch.setattr(gate_sandbox, "available", lambda: ("sandbox-exec", ""))
+    seen = []
+
+    def wrapper(maker, runner, provider):
+        def wrap(command, env):
+            seen.append(list(command))
+            return ["/usr/bin/sandbox-exec", "-p", "P", *command], dict(env, DISABLE_AUTOUPDATER="1")
+
+        return wrap
+
+    monkeypatch.setattr(cli_sandbox, "wrapper", wrapper)
+    checks = [{"name": "unit", "command": ["pytest"], "cwd": str(tmp_path), "timeout": 60}]
+    config = {"project_checks": checks, "cli_sandbox": "prefer", "cli_spec": object()}
+    adapter, request = adapter_call(runtime, tmp_path, monkeypatch, "claude_cli", "developer", config)
+    argv = Popen.calls[-1]
+    assert argv[:3] == ["/usr/bin/sandbox-exec", "-p", "P"] and argv[3:] == seen[-1]
+    assert "--allowedTools" not in argv and "--disable-slash-commands" not in argv and fake_cli == []
+    assert adapter.isolation.state == "isolated" and adapter.runner.inline_instruction.endswith(cli_sandbox.CHECKS_NOTE)
+    adapter.cli_sandbox = "off"  # the next call as before: plain argv, the note gone
+    Popen.calls.clear()
+    adapter.execute(request)
+    assert Popen.calls[-1][0] != "/usr/bin/sandbox-exec" and cli_sandbox.CHECKS_NOTE not in adapter.runner.inline_instruction
+
+
+def test_an_isolated_gemini_checks_and_runs_inside_with_its_own_sandbox_off(runtime, tmp_path, monkeypatch, fake_cli):
+    """T-73 1c-2b: guard -> isolation -> gemini, its --help check inside too (never outside)."""
+    from agent_dev.adapters import cli_sandbox, gate_sandbox
+
+    monkeypatch.setattr(gate_sandbox, "available", lambda: ("sandbox-exec", ""))
+    seen = []
+
+    def wrapper(maker, runner, provider):
+        def wrap(command, env):
+            settings = json.loads(Path(env["GEMINI_CLI_SYSTEM_SETTINGS_PATH"]).read_text(encoding="utf-8"))
+            seen.append((provider, list(command), settings["tools"].get("sandbox")))
+            return ["/usr/bin/sandbox-exec", "-p", "P", *command], dict(env, GEMINI_SANDBOX="false")
+
+        return wrap
+
+    monkeypatch.setattr(cli_sandbox, "wrapper", wrapper)
+    answers = {"--help": ("Usage: gemini --admin-policy <file>", "")}
+    monkeypatch.setattr(Popen, "communicate", lambda self, *a, **k: answers.get(Popen.calls[-1][-1], ('{"response": "x"}', "")))
+    adapter, _request = adapter_call(runtime, tmp_path, monkeypatch, "gemini_cli", "developer", {"cli_sandbox": "require", "cli_spec": object()})
+    calls = [provider_argv(c) for c in Popen.calls]
+    assert [c[:3] for c in calls] == [["/usr/bin/sandbox-exec", "-p", "P"]] * 2 and fake_cli == []
+    assert calls[0][3:][1:] == ["--help"] and calls[1][3:] == seen[1][1]
+    check("gemini_cli", calls[1][3:])
+    assert [s[0] for s in seen] == ["gemini_cli"] * 2 and seen[0][2] is seen[1][2] is False
+    assert adapter.isolation.state == "isolated"
+
+
+def test_a_gemini_login_judged_after_an_isolated_run_says_it_ran_isolated(runtime, tmp_path, monkeypatch, fake_cli):
+    from agent_dev.adapters import cli_sandbox, gate_sandbox
+
+    monkeypatch.setattr(gate_sandbox, "available", lambda: ("sandbox-exec", ""))
+    monkeypatch.setattr(cli_sandbox, "wrapper", lambda maker, runner, provider: lambda command, env: (command, env))
+    adapter, request = adapter_call(runtime, tmp_path, monkeypatch, "gemini_cli", "developer",
+                                    {"cli_sandbox": "prefer", "cli_spec": object()})  # fmt: skip
+    said = []
+    for started in (True, False):
+        def run(*args, started=started):
+            adapter.runner.call_started = started
+            raise DomainError(ErrorCode.AUTH_REQUIRED, "Gemini 로그인이 필요합니다.")
+
+        monkeypatch.setattr(adapter.runner, "run", run)
+        with pytest.raises(DomainError) as raised:
+            adapter.execute(request)
+        said.append(raised.value)
+    assert said[0].code == said[1].code == ErrorCode.AUTH_REQUIRED
+    assert "홈에 쓰지 못해" in str(said[0]) and str(said[1]) == "Gemini 로그인이 필요합니다."  # only once it ran
+
+
+def test_a_stop_before_the_call_never_takes_the_last_call_s_wording(runtime, tmp_path, monkeypatch, fake_cli):
+    """1c-2b review: a reused adapter starts every call with call_started False (a skill lock stop
+    keeps its exact text); a timeout or quota once the isolated run started is said so."""
+    from agent_dev.adapters import cli_sandbox, gate_sandbox
+    from agent_dev.domain import runner_failure
+
+    monkeypatch.setattr(gate_sandbox, "available", lambda: ("sandbox-exec", ""))
+    monkeypatch.setattr(cli_sandbox, "wrapper", lambda maker, runner, provider: lambda command, env: (command, env))
+    adapter, request = adapter_call(runtime, tmp_path, monkeypatch, "gemini_cli", "developer",
+                                    {"cli_sandbox": "prefer", "cli_spec": object()})  # fmt: skip
+    adapter.runner.call_started = True  # left by the last call
+
+    def locked():
+        raise DomainError(ErrorCode.POLICY_VIOLATION, "SKILLS_CHANGED")
+
+    adapter.skill_gate = locked
+    with pytest.raises(DomainError) as raised:
+        adapter.execute(request)
+    assert str(raised.value) == "SKILLS_CHANGED"
+    adapter.skill_gate = None
+
+    def timed_out(*args):
+        adapter.runner.call_started = True
+        raise subprocess.TimeoutExpired(["gemini"], 1)
+
+    monkeypatch.setattr(adapter.runner, "run", timed_out)
+    with pytest.raises(DomainError) as raised:
+        adapter.execute(request)
+    plain = runner_failure.timeout("gemini_cli")
+    assert raised.value.code == plain.code and raised.value.kind == plain.kind and "홈에 쓰지 못해" in str(raised.value)

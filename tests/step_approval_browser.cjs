@@ -38,14 +38,56 @@ const {chromium}=require(process.argv[2]);
   await page.locator('#step-panel [data-action=resume]').waitFor();
   assert.equal(posts,1,'one decision, one request');
   // Approval records only: 이어서 실행 selects task.resume and stops at the confirmation panel.
-  // The work room's 3-second poll then reports the task's new state and invalidates any preview
-  // made before it; under a loaded parallel run that report can arrive after the click. Let one
-  // poll pass first so the preview below is not dropped by it (T-91).
-  await page.waitForResponse(r=>/\/api\/agent\/tasks/.test(r.url()),{timeout:10000});
+  // T-93: the 3-second poll may report the task's change while that check is being made. Held here
+  // on purpose: the check is asked for again once, with a note, instead of vanishing silently.
+  // Each check request gets its own arrival signal and, when listed in `holding`, its own gate.
+  let previewCalls=0;const signals=new Map();
+  const signal=(kind,n)=>{const key=kind+n;if(!signals.has(key)){let open;const done=new Promise(r=>{open=r;});signals.set(key,{done,open});}return signals.get(key);};
+  const holding=new Set([1,3,4]);
+  await page.route('**/api/agent/preview',async route=>{const n=++previewCalls;signal('in',n).open();if(holding.has(n))await signal('go',n).done;await route.continue();});
+  let marker=0;
+  const changeTask=async()=>{  // the next poll reports DAG with a changed note (a state change seen late)
+   marker++;const note='T-93 '+marker;
+   await page.unroute('**/api/agent/tasks');
+   await page.route('**/api/agent/tasks',async route=>{const response=await route.fetch();const body=await response.json();
+    for(const t of body.tasks)if(t.id==='DAG'&&t.next)t.next.note=note;await route.fulfill({response,json:body});});
+   await page.waitForFunction(()=>!pollBusy);await page.evaluate(()=>refresh());
+  };
+  const toast=text=>page.locator('.toast',{hasText:text}).first().waitFor();
+  // The approval itself is a change the poll reports; let the room see it first, so the only
+  // change during the held check below is the one this test makes.
+  await page.waitForFunction(()=>selectedTask?.next?.id!=='step-approval'&&!pollBusy,null,{timeout:15000});
   await page.locator('#step-panel [data-action=resume]').click();
   await page.waitForFunction(()=>document.getElementById('task-operation').value==='task.resume');
+  await signal('in',1).done;  // the first check is out and held
+  await changeTask();
+  await toast('작업 상태가 바뀌어 다시 확인합니다');
+  await signal('in',2).done;
+  signal('go',1).open();
   await page.locator('#preview').waitFor();
-  assert.equal(await page.locator('#execute').isVisible(),true,'nothing runs until 실행 is pressed');
+  await page.waitForFunction(()=>!previewPending);
+  assert.equal(previewCalls,2,'asked again once');
+  assert.equal(await page.locator('#execute').isEnabled(),true,'nothing runs until 실행 is pressed');
+  assert.equal(await page.locator('#task-operation').inputValue(),'task.resume');
+  // T-116: the check for a run says where today's pay-per-use spend stands against the daily cap.
+  assert.match(await page.locator('#preview-summary').textContent(),/하루 상한/);
+  for(const width of [1440,1024,768,390]){await page.setViewportSize({width,height:960});
+   assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=document.documentElement.clientWidth),`no overflow at ${width}`);}
+  await page.setViewportSize({width:1440,height:960});
+  // A second change while the asked-again check is still out: no third request, the check button is shown.
+  await page.locator('#preview-cancel').click();
+  await page.locator('#step-panel [data-action=resume]').click();
+  await signal('in',3).done;
+  await changeTask();  // asks again once (a new check by the user starts a new allowance)
+  await signal('in',4).done;
+  await changeTask();
+  await toast('입력·범위 확인을 다시 눌러주세요');
+  signal('go',3).open();signal('go',4).open();
+  await page.waitForFunction(()=>!previewPending&&!document.getElementById('preview-button').disabled);
+  assert.equal(previewCalls,4,'one ask-again per check');
+  assert.equal(await page.locator('#operation-editor').isVisible(),true);
+  assert.equal(await page.locator('#preview').isHidden(),true);
+  await page.unroute('**/api/agent/preview');await page.unroute('**/api/agent/tasks');
 
   // A failed request (network) keeps the memo when the same step still waits.
   await openTask('DAG2');

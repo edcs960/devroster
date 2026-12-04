@@ -16,6 +16,7 @@ import sys
 import threading
 import time
 import uuid
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -438,8 +439,11 @@ def test_the_cache_folder_and_its_neighbours_stay_as_made(place):
     spec = place.spec()
     G.wrap([sys.executable, "-c", "pass"], spec, env={}, cwd=place.worktree)  # makes the folder
     neighbour = os.path.join(spec.cache_root, "0" * 16)
-    code, out = run(place, WRITE, os.path.join(neighbour, "x"), os.path.join(spec.cache_root, ".state", "x.json"))
-    assert code == 0 and out.split()[::2] == ["blocked", "blocked"], out
+    state = os.path.join(spec.cache_root, ".state", "x.json")
+    code, out = run(place, WRITE, os.path.join(neighbour, "x"), state)
+    # The records are hidden (T-111): macOS denies, Linux shows an empty folder whose writes are thrown away.
+    assert code == 0 and out.split()[0] == "blocked" and not os.path.exists(state), out
+    assert out.split()[2] == "blocked" if sys.platform == "darwin" else out.split()[-1] in ("blocked", "wrote"), out
     code, out = run(place, MOVE, spec.cache, spec.cache + "-moved")
     assert code == 0 and out.strip().startswith("blocked"), out
     code, out = run(place, MOVE, os.path.join(spec.cache, "gradle"), os.path.join(spec.cache, "g2"))
@@ -643,3 +647,121 @@ def test_a_protected_folder_in_the_users_temporary_folder_stays_in_place(place):
     result = run_bounded(wrapped.argv, cwd=place.worktree, env={}, timeout=30, limit=10_000)
     assert result.returncode == 0 and result.output.decode().strip().startswith("blocked"), result.output
     assert records.is_dir()
+
+
+# --- T-73 1a: an AI CLI in isolation, its own home written (a fake CLI; nothing calls this yet) --
+
+FAKE_CLI = r'''
+import json, os, sys
+home, other, kept, skills = sys.argv[1:5]
+out = {}
+def attempt(name, action):
+    try:
+        out[name] = action()
+    except OSError as error:
+        out[name] = "blocked"
+attempt("other_login", lambda: open(os.path.join(other, "auth.json")).read())
+attempt("own_login", lambda: open(os.path.join(home, "token.json")).read())
+def refresh():  # a login refresh: a new file put in place by rename
+    with open(os.path.join(home, "token.json.tmp"), "w") as f:
+        f.write("REFRESHED")
+    os.replace(os.path.join(home, "token.json.tmp"), os.path.join(home, "token.json"))
+    return "ok"
+attempt("refresh", refresh)
+attempt("kept_write", lambda: open(kept, "a").write("x"))
+attempt("kept_replace", lambda: os.replace(os.path.join(home, "token.json"), kept))
+attempt("skill_read", lambda: open(os.path.join(skills, "SKILL.md")).read())
+attempt("skill_write", lambda: open(os.path.join(skills, "SKILL.md"), "a").write("x"))
+attempt("home_moved", lambda: os.rename(home, home + "-moved"))
+deep = os.path.join(home, ".gemini")
+def swap():  # move the folder holding a kept file away, write the file, move it back
+    os.rename(deep, deep + "-away")
+    open(os.path.join(deep + "-away", "DEVROSTER-a.md"), "a").write("x")
+    os.rename(deep + "-away", deep)
+    return "swapped"
+attempt("deep_swap", swap)
+attempt("deep_write", lambda: open(os.path.join(deep, "DEVROSTER-a.md"), "a").write("x"))
+attempt("deep_other", lambda: open(os.path.join(deep, "oauth.json"), "w").write("NEW"))
+attempt("new_folder", lambda: os.mkdir(os.path.join(home, "sessions")) or "made")
+attempt("own_rename", lambda: os.replace(os.path.join(deep, "oauth.json"), os.path.join(deep, "oauth.old")) or "moved")
+print(json.dumps(out))
+'''
+
+
+def test_a_cli_reads_and_refreshes_only_its_own_login_and_cannot_change_devroster_s_files(place):
+    claude, codex, skills = place.mgmt / "cli" / "claude", place.mgmt / "cli" / "codex", place.mgmt / "skills"
+    for folder in (claude, codex, skills):
+        folder.mkdir(parents=True, exist_ok=True)
+    (claude / "token.json").write_text("OWN", encoding="utf-8")
+    (claude / "settings.json").write_text("{}", encoding="utf-8")
+    (claude / ".gemini").mkdir()
+    (claude / ".gemini" / "DEVROSTER-a.md").write_text("RULES", encoding="utf-8")
+    (codex / "auth.json").write_text("OTHER", encoding="utf-8")
+    (skills / "SKILL.md").write_text("SKILL", encoding="utf-8")
+    base = place.spec(network=True)
+    spec = G.spec_for({"verification": {"sandbox": "require"}}, bindings={"src": {"worktree": str(place.worktree),
+                      "path": str(place.source), "common_dir": str(place.source / ".git")}},
+                      locations=None, home=place.home, management=place.mgmt, default_home=place.root / "defhome",
+                      network=True, timeout=2, kind="cli", app_home=claude,
+                      app_kept=[claude / "settings.json", claude / ".gemini" / "DEVROSTER-a.md"],
+                      readable=[skills])  # fmt: skip
+    assert spec.app_home and not spec.refused and base.app_home == ""
+    env = {"PATH": os.environ.get("PATH", ""), "HOME": str(place.home)}
+    wrapped = G.wrap([sys.executable, "-c", FAKE_CLI, str(claude), str(codex), str(claude / "settings.json"), str(skills)],
+                     spec, env=env, cwd=place.worktree)  # fmt: skip
+    assert wrapped.isolation["state"] == "isolated"
+    result = run_bounded(wrapped.argv, cwd=place.worktree, env=env, timeout=30, limit=100_000, watch_parent=True)
+    out = json.loads(result.output.decode("utf-8", errors="replace").strip().splitlines()[-1])
+    assert out["other_login"] == "blocked" and out["own_login"] == "OWN" and out["refresh"] == "ok", out
+    assert out["kept_write"] == out["kept_replace"] == out["skill_write"] == out["home_moved"] == "blocked", out
+    assert out["skill_read"] == "SKILL", out
+    assert out["deep_swap"] == out["deep_write"] == "blocked" and out["deep_other"] == 3, out  # the CLI's own file is written
+    assert out["new_folder"] == "made" and out["own_rename"] == "moved", out  # its own work in its home is not held
+    assert (claude / ".gemini" / "DEVROSTER-a.md").read_text(encoding="utf-8") == "RULES"
+    assert (claude / "token.json").read_text(encoding="utf-8") == "REFRESHED"
+    assert (claude / "settings.json").read_text(encoding="utf-8") == "{}" and claude.is_dir()
+
+
+@darwin_only
+def test_a_jvm_outside_is_never_reached_through_its_attach_socket(place, short):
+    """T-120: a JVM outside the isolation listening for attach (jcmd, an agent load) is not reached,
+    its socket is not removed or moved, and no attach socket is made to pose as one; the worktree's
+    own sockets still work."""
+    folder = os.path.join(short, "T")
+    os.mkdir(folder, 0o700)
+    theirs = os.path.join(folder, ".java_pid999999")
+    server = _server(theirs)
+    spec = dataclasses.replace(place.spec(), user_tmp=short)
+    code_text = ("import os,socket,sys\nt,mine=sys.argv[1:3]\n"
+                 "def connect():\n    s=socket.socket(socket.AF_UNIX); s.connect(t)\n"
+                 "for name,act in (('connect',connect),('unlink',lambda: os.unlink(t)),('rename',lambda: os.rename(t,t+'0')),"
+                 "('pose',lambda: socket.socket(socket.AF_UNIX).bind(mine)),('pose_tmp',lambda: socket.socket(socket.AF_UNIX).bind(mine+'.tmp')),"
+                 "('work',lambda: socket.socket(socket.AF_UNIX).bind('w.sock')),('link',lambda: os.symlink(os.path.abspath('w.sock'), mine)),"
+                 "('file',lambda: open(mine,'w').close()),('attach_file',lambda: open(os.path.join(os.path.dirname(mine),'.attach_pid4242'),'w').close())):\n"
+                 "    try: act(); print(name,'done')\n    except OSError as e: print(name,'blocked')")  # fmt: skip
+    env = {"PATH": os.environ.get("PATH", ""), "HOME": str(place.home)}
+    try:
+        wrapped = G.wrap([sys.executable, "-c", code_text, theirs, os.path.join(folder, ".java_pid4242")], spec,
+                         env=env, cwd=place.worktree)  # fmt: skip
+        result = run_bounded(wrapped.argv, cwd=place.worktree, env=env, timeout=30, limit=100_000, watch_parent=True)
+        out = result.output.decode("utf-8", errors="replace").splitlines()
+        assert out == ["connect blocked", "unlink blocked", "rename blocked", "pose blocked", "pose_tmp blocked", "work done",
+                       "link blocked", "file blocked", "attach_file blocked"], out  # no link posing as a JVM's socket
+        assert os.path.exists(theirs) and not os.path.exists(os.path.join(folder, ".java_pid4242"))
+    finally:
+        server.close()
+
+
+def test_a_home_link_to_a_file_not_made_yet_cannot_make_it_from_inside(place):
+    """T-111 (C1): bwrap cannot bind a target that does not exist; its nearest folder is read-only
+    instead, so the file a later shell would run is not made through the link or directly. The
+    worktree stays writable (macOS denies the path itself)."""
+    outside = os.environ.get("DEVROSTER_TEST_OUTSIDE_TMP", "")
+    if TOOL == "bwrap" and not outside:  # under /tmp the isolation's own /tmp hides it: no guard tested
+        pytest.skip("Linux: needs DEVROSTER_TEST_OUTSIDE_TMP, a folder outside the home and /tmp (CI makes one)")
+    away = (Path(outside) if TOOL == "bwrap" else place.root.parent) / f"{place.root.name}-dots"
+    (away / "dots").mkdir(parents=True)
+    (place.home / ".zshrc_extra").symlink_to(away / "dots" / "zshrc")  # target missing
+    code, out = run(place, WRITE, place.home / ".zshrc_extra", away / "dots" / "zshrc", place.worktree / "ok")
+    assert code == 0 and out.split() == ["blocked", out.split()[1], "blocked", out.split()[3], "wrote"], out
+    assert not (away / "dots" / "zshrc").exists() and (place.worktree / "ok").exists()

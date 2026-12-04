@@ -24,8 +24,11 @@ import re
 import stat
 import subprocess
 import sys
-from functools import cache
+import time
 from pathlib import Path
+
+from agent_dev.adapters.sandbox_env import remove_tree
+from agent_dev.core.io import locked, replace_file
 
 TMP_OVERRIDE = "DEVROSTER_SANDBOX_TMP"  # tests and unusual setups: the root of the temporary folders
 SYSLOG = "/private/var/run/syslog"
@@ -64,11 +67,32 @@ LINUX_FOLDERS = ("/run/screen",)
 SIGNALS = ("(deny signal)", "(allow signal (target same-sandbox))", "(allow signal (signal-number 0))")
 
 
-@cache
-def user_tmp() -> str:
-    """The folder holding this user's temporary folders (``/private/var/folders/<a>/<b>``), or ""."""
+_USER_TMP: dict = {}
+USER_TMP_RETRY = 30.0  # seconds before asking getconf again after it failed (T-111)
+# The only shape a user temporary folder may take when it is read from TMPDIR instead of getconf.
+USER_TMP_SHAPE = re.compile(r"/private/var/folders/[A-Za-z0-9_+-]{2}/[A-Za-z0-9_+-]+/T")
+
+
+def user_tmp(*, clock=time.monotonic, environ=None) -> str:
+    """The folder holding this user's temporary folders (``/private/var/folders/<a>/<b>``), or ""
+    when it is not known. A found value is kept; a failure is asked again after USER_TMP_RETRY.
+    When getconf fails, TMPDIR is used only if it is exactly such a folder of this user (0700, no
+    link but /var's own): never a guess that would open a wider place (TMPDIR=/tmp)."""
     if sys.platform != "darwin":
         return ""
+    if _USER_TMP.get("value"):
+        return _USER_TMP["value"]
+    if clock() - _USER_TMP.get("failed", -USER_TMP_RETRY) < USER_TMP_RETRY:
+        return ""
+    value = _getconf() or _from_tmpdir(os.environ if environ is None else environ)
+    if value:
+        _USER_TMP["value"] = value
+    else:
+        _USER_TMP["failed"] = clock()
+    return value
+
+
+def _getconf() -> str:
     try:
         done = subprocess.run(["/usr/bin/getconf", "DARWIN_USER_TEMP_DIR"], capture_output=True, text=True,
                               encoding="utf-8", timeout=5, check=False, env={"PATH": "/usr/bin:/bin"})  # fmt: skip
@@ -76,6 +100,23 @@ def user_tmp() -> str:
         return ""
     value = done.stdout.strip().rstrip("/")
     return os.path.realpath(os.path.dirname(value)) if done.returncode == 0 and value else ""
+
+
+def _from_tmpdir(environ) -> str:
+    given = (environ.get("TMPDIR") or "").rstrip("/")
+    if not given or not os.path.isabs(given):
+        return ""
+    real = os.path.realpath(given)
+    if given not in (real, real.removeprefix("/private")) or not USER_TMP_SHAPE.fullmatch(real):
+        return ""
+    try:
+        info = os.lstat(real)
+    except OSError:
+        return ""
+    getuid = getattr(os, "getuid", None)
+    if not stat.S_ISDIR(info.st_mode) or getuid is None or info.st_uid != getuid() or stat.S_IMODE(info.st_mode) != 0o700:
+        return ""
+    return os.path.dirname(real)
 
 
 def tmp_root(environ=None) -> str:
@@ -89,18 +130,41 @@ def tmp_root(environ=None) -> str:
     return f"/private/tmp/drs-{getuid()}"
 
 
-def java_pid_pattern(folder: str) -> str:
-    """Only the attach socket a JVM makes for itself in the user's temporary folder (U6)."""
-    return "^" + re.escape(folder) + "/T/\\.java_pid[0-9]+$"
-
-
 # ---- the project's temporary folder -----------------------------------------------------------
+
+
+TMP_LOCK_WAIT = 30.0
 
 
 def prepare_tmp(root: str, folder: str, state: Path) -> str:
     """Make ``root`` and ``folder`` (0700, this user's, no link) if missing and check them; the
     folder's inode is kept in ``state`` (outside isolation) so a replaced one is refused. Returns
-    why not ("" when it may be used). A folder the system cleaned away is made again."""
+    why not ("" when it may be used). A folder the system cleaned away is made again. One at a
+    time per project (T-111): two commands starting together, or a clear, never see each other's
+    half-made folder or record."""
+    try:
+        state.parent.mkdir(parents=True, exist_ok=True)
+        with locked(state, timeout=TMP_LOCK_WAIT):
+            return _prepare_tmp(root, folder, state)
+    except TimeoutError:
+        return "임시 폴더를 준비하지 못함: 다른 실행이 준비하는 중"
+    except OSError as exc:
+        return f"임시 폴더를 준비하지 못함: {exc.strerror or exc}"
+
+
+def clear_tmp(folder: str, state: Path) -> None:
+    """Remove the project's temporary folder and its record under the same lock (OSError if it is
+    not a real folder: never followed)."""
+    state.parent.mkdir(parents=True, exist_ok=True)
+    with locked(state, timeout=TMP_LOCK_WAIT):
+        if os.path.lexists(folder):
+            if os.path.islink(folder) or not os.path.isdir(folder):
+                raise OSError("프로젝트 임시 폴더가 폴더가 아닙니다(링크 등). 직접 확인하세요: " + folder)
+            remove_tree(folder)
+        state.unlink(missing_ok=True)
+
+
+def _prepare_tmp(root: str, folder: str, state: Path) -> str:
     try:
         for path in (root, folder):
             try:
@@ -121,8 +185,9 @@ def prepare_tmp(root: str, folder: str, state: Path) -> str:
         if known != inode:
             if known is not None and _recently_made(folder):
                 return f"임시 폴더가 처음 만든 상태와 다름: {folder}"
-            state.parent.mkdir(parents=True, exist_ok=True)
-            state.write_text(json.dumps({"inode": inode}), encoding="utf-8")
+            draft = state.with_name(f"{state.name}.{os.getpid()}.draft")
+            draft.write_text(json.dumps({"inode": inode}), encoding="utf-8")
+            replace_file(draft, state)  # never seen half written
     except OSError as exc:
         return f"임시 폴더를 준비하지 못함: {exc.strerror or exc}"
     return ""
@@ -177,11 +242,20 @@ PIN_OPS = ("file-write-acl file-write-create file-write-flags file-write-mode fi
            "file-write-xattr")  # fmt: skip — every file-write-* operation but file-write-data
 
 
+# A JVM's attach rendezvous in a user temporary folder (HotSpot's .java_pid<n> socket and the
+# .attach_pid<n> file, OpenJ9's .com_ibm_tools_attach folder): nothing of these names is made there
+# from inside, not even a link, so no JVM outside is posed as or held up (T-120). Every user's
+# folder, whether this user's is known or not (SBPL regex: plain groups only).
+JVM_ATTACH = r"^/private/var/folders/[^/]+/[^/]+/T/\.(java_pid|attach_pid|com_ibm_tools_attach)"
+
+
 def darwin_before_reopen(spec, group) -> list:
     """Other projects' temporary folders, and the user's temporary folders themselves, kept as they are."""
     lines = []
     if spec.read_only:
         return lines
+    own = (f"^{re.escape(spec.user_tmp)}/T/\\.(java_pid|attach_pid|com_ibm_tools_attach)",) if spec.user_tmp else ()
+    lines.append(f"(deny file-write* (regex {group('JVM', (JVM_ATTACH, *own), 'param-only')}))")
     if spec.tmp_root:
         lines.append(f"(deny file-read-data file-write* {group('DRS', (spec.tmp_root,))})")
         lines.append(f"(allow file-read-data {group('DRL', (spec.tmp_root,), 'literal')})")
@@ -193,18 +267,16 @@ def darwin_before_reopen(spec, group) -> list:
 
 def darwin_tail(spec, group) -> list:
     """After the file rules: signals, services, mounts, sockets and the network."""
-    lines = []
-    if spec.user_tmp and not spec.read_only:
-        lines.append(f'(allow file-write* (require-all (vnode-type SOCKET) (regex {group_regex(group, spec)})))')
-    lines += [*SIGNALS, *OPERATIONS[:4], *SERVICES, *OPERATIONS[4:]]
+    # No JVM attach socket in the user's temporary folder, made or reached (T-120): its name cannot
+    # tell this command's JVM from one outside, so allowing it let a command load an agent into a JVM
+    # running outside the isolation (measured). Java agents are given with -javaagent instead.
+    lines = [*SIGNALS, *OPERATIONS[:4], *SERVICES, *OPERATIONS[4:]]
     lines.append("(deny network-outbound (remote unix-socket))")
     if not spec.read_only:
         reach = (*spec.writable, *((spec.cache,) if spec.cache else ()), *((spec.tmp,) if spec.tmp else ()))
         for path in reach:
             lines.append(f"(allow network-outbound (remote unix-socket {group('US', (path,))}))")
         lines.append(f'(allow network-outbound (remote unix-socket (path-literal "{SYSLOG}")))')
-        if spec.user_tmp:
-            lines.append(f"(allow network-outbound (remote unix-socket (regex {group_regex(group, spec)})))")
     if spec.network and not spec.read_only:
         lines.append(f'(allow network-outbound (remote unix-socket (path-literal "{MDNS}")))')
     if not spec.network:
@@ -213,11 +285,6 @@ def darwin_tail(spec, group) -> list:
             lines.append('(allow network-outbound (remote ip "localhost:*"))')
     lines += [f'(deny network-outbound (remote ip "localhost:{port}"))' for port in DEBUG_PORTS]
     return lines
-
-
-def group_regex(group, spec) -> str:
-    """The JPID parameter, made once per profile."""
-    return group("JPID", (java_pid_pattern(spec.user_tmp),), "param-only")
 
 
 def key_places(home, user_folder: str = "") -> list:

@@ -10,7 +10,7 @@ import urllib.error
 import urllib.request
 
 import pytest
-from process_helpers import marked, namespaced, wait_unmarked
+from process_helpers import marked, namespaced, wait_gone, wait_unmarked
 
 from agent_dev.adapters import preview_host
 from agent_dev.adapters.workflow_runtime import WorkflowRuntime
@@ -474,3 +474,216 @@ def test_worker_port_blocks_do_not_overlap(monkeypatch):
     monkeypatch.setenv("PYTEST_XDIST_WORKER_COUNT", "30")
     with _pytest.raises(RuntimeError):
         worker_port()
+
+
+def _clock(monkeypatch, start=1000.0):
+    clock = [start]
+    monkeypatch.setattr(preview_host, "_now", lambda: clock[0])
+    return clock
+
+
+def _stopped_events(p, session_id):
+    rows = p["runtime"].store.db.rows("SELECT payload_json FROM events WHERE aggregate_id='T' AND kind='PreviewStopped'")
+    return [e for e in (json.loads(r["payload_json"]) for r in rows) if e.get("session_id") == session_id]
+
+
+def _gone(p):  # wait_gone never signals a process on Windows (os.kill there would end it)
+    return wait_unmarked(str(p["pidfile"]), 10) if namespaced() else wait_gone(pids(p))
+
+
+def test_an_unused_launched_service_ends_as_idle_once_and_says_why(preview, monkeypatch):
+    p = preview
+    clock = _clock(monkeypatch)
+    status, session = prepare_and_start(p, "launch")
+    assert status == 200 and session["owned"] is True
+    sid = session["session_id"]
+    clock[0] += 1799
+    assert preview_host._idle_sweep(sid) is False  # not yet
+    clock[0] += 1
+    assert preview_host._idle_sweep(sid) is True and _gone(p)
+    assert p["runtime"].store.db.rows("SELECT state FROM preview_sessions WHERE id=?", (sid,))[0]["state"] == "stopped"
+    assert _stopped_events(p, sid) == [{"session_id": sid, "reason": "idle"}]
+    status, result = call(p["server"], "/api/review/preview-stop", {"task": "T", "session_id": sid}, p["web"].token)
+    assert status == 200 and result["process_stopped"] is False and len(_stopped_events(p, sid)) == 1  # written once
+    status, data = call(p["server"], "/api/review/preview?task=T")
+    shown = next(s for s in data["sessions"] if s["id"] == sid)
+    assert shown["ended_reason"] == "idle" and "30분" in shown["ended_message"] and shown["service"] == "web"
+    status, _ = call(p["server"], "/api/review/preview-capture", {"task": "T", "session_id": sid, "generation": session["generation"]}, p["web"].token)
+    assert status == 409
+
+
+def test_a_used_or_capturing_service_is_not_ended_and_a_user_stop_comes_first(preview, monkeypatch):
+    p = preview
+    for key in preview_host.BROWSER_KEYS:
+        monkeypatch.delenv(key, raising=False)
+    clock = _clock(monkeypatch)
+    _, session = prepare_and_start(p, "launch")
+    sid = session["session_id"]
+    clock[0] += 1700
+    status, result = call(p["server"], "/api/review/preview-capture", {"task": "T", "session_id": sid, "generation": session["generation"]}, p["web"].token)
+    assert status == 200 and result["available"] is False  # a capture attempt counts as use
+    assert preview_host._OWNED[sid]["busy"] == 0  # released though the capture returned early
+    clock[0] += 1700
+    assert preview_host._idle_sweep(sid) is False
+    clock[0] += 100
+    with preview_host._LOCK:
+        preview_host._OWNED[sid]["busy"] = 1  # a capture still running
+    assert preview_host._idle_sweep(sid) is False
+    with preview_host._LOCK:
+        preview_host._OWNED[sid]["busy"] = 0
+    status, _ = call(p["server"], "/api/review/preview-stop", {"task": "T", "session_id": sid}, p["web"].token)
+    assert status == 200 and _gone(p)
+    assert preview_host._idle_sweep(sid) is False  # the user's stop came first: no idle reason afterwards
+    assert _stopped_events(p, sid) == [{"session_id": sid}]
+
+
+def test_a_service_being_ended_reads_as_ending_and_a_start_meanwhile_keeps_its_idle_reason(preview):
+    p = preview
+    _, session = prepare_and_start(p, "launch")
+    sid = session["session_id"]
+    owned = preview_host._claim(sid)  # an idle end has taken it and not finished yet
+    try:
+        _, data = call(p["server"], "/api/review/preview?task=T")
+        shown = next(s for s in data["sessions"] if s["id"] == sid)
+        assert shown["state"] == "ending" and shown["process_lost"] is False
+        status, other = prepare_and_start(p, "connect")  # the service still answers; the old row is left alone
+        assert status == 200
+        stored = p["runtime"].store.db.rows("SELECT state FROM preview_sessions WHERE id=?", (sid,))[0]["state"]
+        assert stored == "active"
+    finally:
+        preview_host._end(sid, owned, record=True, reason="idle")
+    assert _gone(p) and _stopped_events(p, sid) == [{"session_id": sid, "reason": "idle"}]
+    _, data = call(p["server"], "/api/review/preview?task=T")
+    assert next(s for s in data["sessions"] if s["id"] == sid)["ended_reason"] == "idle"
+    call(p["server"], "/api/review/preview-stop", {"task": "T", "session_id": other["session_id"]}, p["web"].token)
+
+
+def test_a_stop_during_an_idle_end_waits_and_keeps_the_idle_reason(preview):
+    p = preview
+    _, session = prepare_and_start(p, "launch")
+    sid = session["session_id"]
+    owned = preview_host._claim(sid, idle_only=False)  # the idle end has taken it
+    ender = threading.Thread(target=preview_host._end, args=(sid, owned), kwargs={"record": True, "reason": "idle"})
+    stopper = threading.Thread(target=call, args=(p["server"], "/api/review/preview-stop", {"task": "T", "session_id": sid}, p["web"].token))
+    stopper.start()  # waits for the idle end instead of writing its own stop first
+    ender.start()
+    stopper.join(30)
+    ender.join(30)
+    assert _gone(p) and _stopped_events(p, sid) == [{"session_id": sid, "reason": "idle"}]
+
+
+def test_a_stop_that_outwaits_an_idle_end_writes_nothing_and_says_so(preview, monkeypatch):
+    p = preview
+    monkeypatch.setattr(preview_host, "ENDING_WAIT", 0.05)
+    _, session = prepare_and_start(p, "launch")
+    sid = session["session_id"]
+    owned = preview_host._claim(sid)  # the idle end holds it and does not finish in time
+    try:
+        status, result = call(p["server"], "/api/review/preview-stop", {"task": "T", "session_id": sid}, p["web"].token)
+        assert status != 200 and "아직 종료하는 중" in json.dumps(result, ensure_ascii=False)
+        assert p["runtime"].store.db.rows("SELECT state FROM preview_sessions WHERE id=?", (sid,))[0]["state"] == "active"
+        assert _stopped_events(p, sid) == []
+    finally:
+        preview_host._end(sid, owned, record=True, reason="idle")
+    assert _gone(p) and _stopped_events(p, sid) == [{"session_id": sid, "reason": "idle"}]
+
+
+def test_a_start_and_a_shutdown_wait_for_a_service_still_ending(monkeypatch):
+    from agent_dev.domain import exec_policy
+
+    assert exec_policy.idle_timeout("preview") == 1800 and exec_policy.idle_timeout("hook") is None
+    monkeypatch.setattr(preview_host, "ENDING_WAIT", 0.05)
+    ended = threading.Event()
+    monkeypatch.setitem(preview_host._ENDING, "s", {"origin": "http://127.0.0.1:1", "owner": "o", "ended": ended})
+    preview_host._wait_ending("http://127.0.0.1:2")  # another service: no wait
+    with pytest.raises(DomainError, match="아직 종료하는 중"):
+        preview_host._wait_ending("http://127.0.0.1:1")
+    ended.set()
+    preview_host._wait_ending("http://127.0.0.1:1")
+    preview_host.shutdown("o")  # returns once the ending one has ended
+
+
+def test_the_review_screen_offers_a_restart_after_an_idle_end(preview, monkeypatch):
+    import shutil
+    from pathlib import Path
+
+    module = os.environ.get("AGENT_DEV_TEST_PLAYWRIGHT_MODULE")
+    executable = os.environ.get("AGENT_DEV_TEST_BROWSER_EXECUTABLE")
+    if not module or not executable or not shutil.which("node"):
+        pytest.skip("Opt in to installed Playwright/browser; no installation.")
+    p = preview
+    clock = _clock(monkeypatch)
+    status, session = prepare_and_start(p, "launch")
+    assert status == 200
+    script = Path(__file__).with_name("preview_idle_browser.cjs")
+    node = subprocess.Popen(["node", str(script), module, executable, f"http://127.0.0.1:{p['server'].server_port}"],
+                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            text=True, encoding="utf-8", errors="replace")  # fmt: skip
+    try:
+        assert node.stdout.readline().strip() == "ready", node.stderr.read()
+        clock[0] += 1800
+        owned = preview_host._claim(session["session_id"], idle_only=True)  # an idle end, held mid-way
+        assert owned is not None
+        node.stdin.write("go\n")
+        node.stdin.flush()
+        try:
+            assert node.stdout.readline().strip() == "ending", node.stderr.read()
+        finally:
+            preview_host._end(session["session_id"], owned, record=True, reason="idle")
+        node.stdin.write("done\n")
+        node.stdin.flush()
+        out, err = node.communicate(timeout=120)
+        assert node.returncode == 0, out + err
+    finally:
+        if node.poll() is None:
+            node.kill()
+        call(p["server"], "/api/review/preview-stop", {"task": "T", "session_id": session["session_id"]}, p["web"].token)
+
+
+def test_a_launched_service_says_what_its_isolation_left_out_masked(preview, monkeypatch):
+    """T-111: the notes of the isolation reach the session, its event and the screen's data, masked
+    (a secret folder link's name may be a registered value)."""
+    from agent_dev.adapters import gate_sandbox, preview_host
+    from agent_dev.adapters.sandbox_paths import NOTE_WIDE_LINK
+
+    real = gate_sandbox.wrap
+    note = NOTE_WIDE_LINK.format(name="~/.ssh/hidden-key-name")
+    many = [note] + [f"참고 {i}" for i in range(11)]  # every note kept when read back (no cut at ten)
+
+    def wrap(command, spec, *, env, cwd):
+        made = real(command, spec, env=env, cwd=cwd)
+        return gate_sandbox.Wrapped(made.argv, dict(made.isolation, notes=many))
+
+    monkeypatch.setattr(gate_sandbox, "wrap", wrap)
+    monkeypatch.setattr(preview_host.PreviewContext, "public", lambda self, text: text.replace("hidden-key-name", "[가림]"))
+    p = preview
+    status, session = prepare_and_start(p, "launch")
+    masked = [n.replace("hidden-key-name", "[가림]") for n in many]
+    assert status == 200 and session["isolation_notes"] == masked, session
+    rows = p["runtime"].store.db.rows("SELECT payload_json FROM events WHERE aggregate_id='T' AND kind='PreviewStarted'")
+    assert json.loads(rows[-1]["payload_json"])["isolation_notes"]
+    status, data = call(p["server"], "/api/review/preview?task=T", None, p["web"].token)
+    shown = next(s for s in data["sessions"] if s["id"] == session["session_id"])
+    assert status == 200 and shown["isolation_notes"] == masked and "hidden-key-name" not in json.dumps(data)
+    call(p["server"], "/api/review/preview-stop", {"task": "T", "session_id": session["session_id"]}, p["web"].token)
+
+
+def test_a_launched_service_holds_the_project_cache_until_it_is_gone(preview, monkeypatch):
+    """T-111: a preview runs whatever its task's state: the cache it uses is held until its guard ends."""
+    from agent_dev.adapters import gate_sandbox
+
+    real, made = gate_sandbox.wrap, []
+    monkeypatch.setattr(gate_sandbox, "wrap", lambda *a, **k: made.append(real(*a, **k)) or made[-1])
+    p = preview
+    status, session = prepare_and_start(p, "launch")
+    assert status == 200
+    held = made[-1].held
+    if held is None:  # not isolated here (no cache to hold)
+        call(p["server"], "/api/review/preview-stop", {"task": "T", "session_id": session["session_id"]}, p["web"].token)
+        pytest.skip("this machine runs the preview without an isolation cache")
+    assert held.fd >= 0  # held while the service runs
+    call(p["server"], "/api/review/preview-stop", {"task": "T", "session_id": session["session_id"]}, p["web"].token)
+    deadline = time.time() + 10
+    while held.fd >= 0:
+        assert time.time() < deadline, "the cache stayed held after the service ended"
+        time.sleep(0.05)

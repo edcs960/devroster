@@ -13,9 +13,11 @@ import json
 import os
 import re
 import shutil
+import sys
 import tomllib
 from pathlib import Path
 
+from agent_dev.domain.launch_grammar import python_safe_path, uv_script
 from agent_dev.domain.launch_policy import (
     AUTO_CONFIG,
     INTERPRETERS,
@@ -100,40 +102,57 @@ def _located(base, value: str):
     return path if path.is_file() else None
 
 
+def _up(value: str) -> bool:
+    """A ``..`` step: bun and deno remove it from the text (``lnk/../x`` is ``x``) while the
+    file system follows the link first, so the two name different files. Not confirmable."""
+    return ".." in re.split(r"[\\/]", value)
+
+
 def _node_index(folder: Path):
     return next((f for f in (_located(folder, "index" + tail) for tail in NODE_TRIES[1:]) if f), None)
 
 
-def _module_file(base, value: str, runtime: str):
+def _trailing(value: str) -> bool:
+    """``./d/``, ``d/.``, ``..``: require() takes it as a folder only."""
+    return value in (".", "..") or value.endswith(("/", "\\", "/.", "\\.", "/..", "\\.."))
+
+
+def _first_file(path: Path):
+    return next((c for c in (Path(str(path) + tail) for tail in NODE_TRIES) if c.is_file()), None)
+
+
+def _module_file(base, value: str, runtime: str, main: bool = False):
     """The file a runtime loads for a preload path, None when it cannot be told exactly.
 
-    node follows require(): the path, then with ``.js .json .node``; a folder's package.json
-    ``main`` (as a file, then as a folder's index), then the folder's own index. bun and deno
-    resolve differently, so only an exact file path is measured for them."""
+    node follows require() on the resolved path (``sub/.`` is ``sub``, ``./`` the folder itself):
+    the path, then with ``.js .json .node`` (not for a folder-only request like ``./d/``; the main
+    entry is resolved first, so ``node sub/`` tries sub.js); a folder's package.json ``main`` (as a
+    file, then as a folder's index), then the folder's own index. bun and deno resolve
+    differently, so only an exact file path is measured for them."""
     if runtime != "node":
-        return _located(base, value)
-    for tail in NODE_TRIES:
-        found = _located(base, value + tail)
-        if found:
-            return found
-    folder = Path(value) if os.path.isabs(value) else Path(base) / value
+        return None if _up(value) else _located(base, value)
+    folder = Path(os.path.normpath(os.path.join(str(base), value)))
+    found = _first_file(folder) if main or not _trailing(value) else None
+    if found:
+        return found
     if not folder.is_dir():
         return None
     manifest = folder / "package.json"
-    main = ""
+    field = ""
     if manifest.exists():
         try:
             data = json.loads(manifest.read_text(encoding="utf-8-sig"))  # node accepts a byte order mark
         except (OSError, ValueError):
             return None  # node may read it differently: not confirmable
-        main = data.get("main") if isinstance(data, dict) else None
-        if main is not None and not isinstance(main, str):
+        field = data.get("main") if isinstance(data, dict) else None
+        if field is not None and not isinstance(field, str):
             return None
-        main = main or ""
-    if isinstance(main, str) and main:
-        found = next((f for f in (_located(folder, main + tail) for tail in NODE_TRIES) if f), None)
-        if not found and (folder / main).is_dir():
-            found = _node_index(folder / main)
+        field = field or ""
+    if isinstance(field, str) and field:
+        target = Path(os.path.normpath(os.path.join(str(folder), field)))
+        found = _first_file(target)
+        if not found and target.is_dir():
+            found = _node_index(target)
         if found:
             return found
     return _node_index(folder)
@@ -156,6 +175,8 @@ def _script_paths(root, argv, real_path: str):
             seen.add(key)
             found.append((arg, path))
 
+    if "bun" in names and _up(switched):  # bun --cwd lnk/..: bun tidies the text, the measure follows the link
+        add(switched, None)
     for arg in argv[1:]:
         value = arg.split("=", 1)[1] if arg.startswith("-") and "=" in arg else arg
         if value.lower().endswith(SCRIPT_SUFFIXES) and _located(base, value):
@@ -174,7 +195,9 @@ def _script_paths(root, argv, real_path: str):
                 add(value, None)  # fetched when it runs: not confirmable
                 continue
             path = _located(base, value)  # an option's file name is taken literally
-            if path and _sets_runtime_options(path):
+            if runtime != "node" and _up(value):
+                add(value, None)
+            elif path and _sets_runtime_options(path):
                 add(value, None)  # NODE_OPTIONS/BUN_OPTIONS in an env file could preload anything
             elif path:
                 add(value, path)  # a missing one stops the runtime itself, or is not read
@@ -182,17 +205,110 @@ def _script_paths(root, argv, real_path: str):
             chosen = bun_config(argv[1:])
             configs = [chosen] if chosen else ["bunfig.toml"]  # --config replaces the default
             for value in [item for config in configs for item in _bunfig_preloads(base, config)]:
-                add(value, _located(base, value) if value else None)
+                add(value, _located(base, value) if value and not _up(value) else None)
         for value in entry_word(runtime, words):
             add(value, _entry_file(base, value, runtime))
     if "python" in names:
         kind, value = python_parts(argv[1:])
         if kind == "script":  # python server (no suffix), server.pyw: the file python runs
             add(value, _located(base, value))
+    if "uv" in names:  # uv run --no-sync PATH.py runs the project's .venv python on it (T-118)
+        script = uv_script(argv[1:])
+        add(script or "uv", _located(base, script) if script else None)
+        venv = base / ".venv"
+        python = venv / "Scripts" / "python.exe" if os.name == "nt" else venv / "bin" / "python"  # what uv runs here
+        add(UV_PYTHON, python if python.is_file() else None)
+        for name in ("pyvenv.cfg",):
+            add(f".venv/{name}", _located(venv, name))
+        for name in ("pyproject.toml", ".python-version", "uv.toml"):
+            path = _located(base, name)
+            if path or name == "pyproject.toml":
+                add(name, path)
     return [(arg, path) for arg, path in found if path is not _SKIP]
 
 
 _SKIP = Path()
+UV_PYTHON = ".venv python"
+UV_FILES = (UV_PYTHON, ".venv/pyvenv.cfg", "pyproject.toml")
+MODULE_SUFFIXES = (".py", ".pyw", ".pyc", ".so", ".pyd", ".dylib")
+
+
+def _module_shadow(root, argv) -> str:
+    """``python -m NAME`` puts the working folder (the project) first on sys.path: a file or
+    folder of that name there runs instead of the installed module, and so does a module of the
+    standard library imported while ``-m`` starts (runpy, pkgutil...: a file, or a folder with
+    ``__init__``), unless -I or -P keeps the folder off sys.path."""
+    args = argv[1:]
+    kind, module = python_parts(args)
+    if kind != "module" or not module or python_safe_path(args):
+        return ""
+    top = module.split(".")[0]
+    try:
+        entries = os.listdir(root)
+    except OSError:
+        return "프로젝트 폴더를 읽지 못해 `python -m`이 실행할 모듈을 확인할 수 없습니다."
+    for entry in sorted(entries):
+        stem, path = entry.split(".")[0], os.path.join(root, entry)
+        if stem != top and stem not in sys.stdlib_module_names:
+            continue
+        if entry == stem and os.path.isdir(path):
+            try:  # __init__.py, __init__.abi3.so, __init__.cpython-39-darwin.so...
+                package = any(f.startswith("__init__.") and f.lower().endswith(MODULE_SUFFIXES) for f in os.listdir(path))
+            except OSError:
+                package = True  # cannot be told: counted as shadowing
+            found = entry == top or package  # a folder without __init__ yields to an installed one
+        else:
+            found = entry != stem and entry.lower().endswith(MODULE_SUFFIXES)
+        if found:
+            return (f"프로젝트 폴더의 `{entry}`가 설치된 모듈 대신 `python -m {module}`에서 실행됩니다. "
+                    "실행할 스크립트 경로를 직접 등록하거나 `-P`(또는 `-I`)를 붙이세요.")  # fmt: skip
+    return ""
+
+
+def _inline_dependencies(path) -> bool:
+    """A PEP 723 ``# /// script`` block: uv builds a separate environment for it at run time."""
+    try:
+        with open(path, "rb") as handle:
+            text = handle.read(MAX_SCRIPT_BYTES).decode("utf-8", errors="replace")
+    except OSError:
+        return True
+    return bool(re.search(r"(?m)^# /// script\s*$", text))
+
+
+def _uv_project(base, script, written="") -> str:
+    """uv looks for the project from the script's folder upward: the nearest pyproject.toml must
+    be the one of the folder it runs in, whose .venv was measured."""
+    if ".." in Path(written).parts:  # the script as written (a --directory ../x is the folder's own business)
+        return "uv 스크립트 경로에 `..`을 쓰지 말고 프로젝트 폴더 안의 경로를 등록하세요."
+    # As written (uv does not resolve links) and as resolved (the file measured): both must find
+    # the run folder's project, so a linked script cannot point uv at another project's .venv.
+    for script_folder, folder_run in ((Path(os.path.abspath(script)).parent, Path(os.path.abspath(base))),
+                                      (Path(os.path.realpath(script)).parent, Path(os.path.realpath(base)))):  # fmt: skip
+        found = next((p for p in (script_folder, *script_folder.parents) if (p / "pyproject.toml").is_file()), None)
+        if found != folder_run:
+            break
+    else:
+        return ""
+    return ("uv는 스크립트 폴더에서 위로 가장 가까운 pyproject.toml의 프로젝트로 실행합니다. 스크립트가 들어 있는 "
+            "프로젝트 폴더를 --directory로 지정하세요(그 폴더의 .venv를 확인함).")  # fmt: skip
+
+
+def _uv_workspace(base) -> str:
+    """'' when uv runs ``base``'s own project: refused when a folder above declares a uv workspace
+    (its root's .venv would run instead) or a pyproject cannot be read."""
+    for folder in [Path(base).resolve(), *Path(base).resolve().parents]:
+        manifest = folder / "pyproject.toml"
+        if not manifest.is_file():
+            continue
+        try:
+            data = tomllib.loads(manifest.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return f"`{manifest.name}`를 읽지 못해 uv가 쓸 환경을 확인할 수 없습니다."
+        tool = data.get("tool")
+        uv = tool.get("uv") if isinstance(tool, dict) else None
+        if folder != Path(base).resolve() and isinstance(uv, dict) and "workspace" in uv:
+            return "uv 작업공간(workspace) 구성원은 등록할 수 없습니다. 작업공간 루트를 --directory로 지정하세요."
+    return ""
 
 
 def _sets_runtime_options(path: Path) -> bool:
@@ -284,9 +400,9 @@ def _entry_file(base, value: str, runtime: str):
     if not path:
         return None
     if runtime == "node":
-        return _module_file(base, path, "node")
+        return _module_file(base, path, "node", main=True)
     if path.lower().endswith(SCRIPT_SUFFIXES) or path.startswith(".") or os.path.isabs(path) or re.search(r"[\\/]", path):
-        return _located(base, path)
+        return None if _up(path) else _located(base, path)
     return _SKIP
 
 
@@ -305,8 +421,19 @@ def measure(root, argv, fresh: bool = True) -> dict:
         if "windowsapps" in executable.lower():  # a Microsoft Store alias opens no file to read
             result["problem"] += " Microsoft Store 앱 별칭(WindowsApps)은 읽을 수 없으니 실제 설치 경로의 실행 파일을 등록하세요."
         return result
+    argv = [str(a) for a in argv]
+    result["problem"] = _module_shadow(root, argv) if "python" in {program_name(argv[0]), program_name(result["real_path"])} else ""
+    if result["problem"]:
+        return result
     scripts = []
-    for arg, path in _script_paths(root, [str(a) for a in argv], result["real_path"]):
+    for arg, path in _script_paths(root, argv, result["real_path"]):
+        if path is None and arg in UV_FILES:
+            result["problem"] = "uv 프로젝트 폴더에 pyproject.toml과 .venv가 없습니다. 먼저 `uv sync`로 환경을 만든 뒤 확인하세요."
+            return result
+        if path is None and _up(arg):
+            result["problem"] = (f"`{arg}`: bun·deno는 경로의 `..`를 글자 그대로 지우고 파일 시스템은 링크를 먼저 따라가 "
+                                 "다른 파일을 열 수 있어 확인할 수 없습니다. `..` 없는 경로나 절대 경로로 적으세요.")  # fmt: skip
+            return result
         if path is None:
             result["problem"] = f"`{arg}`이 실행할 파일을 정확히 찾지 못해 내용을 확인할 수 없습니다(없는 경로·다른 컴퓨터의 file: 주소·bun·deno의 확장자 없는 경로)."
             return result
@@ -318,5 +445,12 @@ def measure(root, argv, fresh: bool = True) -> dict:
             result["problem"] = f"스크립트 `{arg}`의 내용을 확인하지 못했습니다(읽기 실패·확인 중 변경·10MB 초과)."
             return result
         scripts.append([arg, value])
+    if "uv" in {program_name(argv[0]), program_name(result["real_path"])}:
+        base = Path(root) / (workdir("uv", argv[1:]) or ".")  # an absolute --directory replaces root
+        result["problem"] = _uv_project(base, base / uv_script(argv[1:]), uv_script(argv[1:])) or _uv_workspace(base) or (
+            "인라인 의존성(# /// script)이 있는 스크립트는 uv가 실행할 때 따로 설치하므로 등록할 수 없습니다."
+            if _inline_dependencies(base / uv_script(argv[1:])) else "")  # fmt: skip
+        if result["problem"]:
+            return result
     result["scripts"] = scripts
     return result

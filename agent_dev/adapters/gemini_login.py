@@ -106,6 +106,36 @@ def _read_limited(path: Path) -> str | None:
         raise Unreadable(path.name) from error
 
 
+# The names of the app home `.gemini/.env` a Gemini run receives (T-73 1c-2a): what chooses and
+# uses its login, and a proxy. Any other name there (NODE_OPTIONS, a tool path) is blanked, so
+# neither DevRoster nor Gemini's own loader puts it into the run.
+PROXY_NAMES = ("HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY")
+CLOUD_SHELL_PROJECT = "cloudshell-gca"  # what Gemini assigns in Cloud Shell when no file names one
+
+
+def run_name(name: str) -> bool:
+    upper = name.upper()
+    return upper in RUN_NAMES or upper in PROXY_NAMES
+
+
+def run_env(dotenv: dict[str, str]) -> dict[str, str]:
+    """The app home .env as a run receives it: allowed names with their values, others blanked."""
+    return {name: value if run_name(name) else "" for name, value in dotenv.items()}
+
+
+def run_values(environment, dotenv: dict[str, str], *, windows: bool) -> dict[str, str]:
+    """The values a run ends up with: the environment, then the app home .env filling only the
+    names it lacks (allowed ones; others blank), then Cloud Shell's own assignment of
+    GOOGLE_CLOUD_PROJECT from that file whatever the environment holds (Gemini CLI 0.71.1)."""
+    values = fill_missing({name: str(value) for name, value in dict(environment or {}).items()}, run_env(dotenv),
+                          windows=windows)  # fmt: skip
+    if lookup(values, "CLOUD_SHELL", windows=windows) == "true":
+        for name in [n for n in values if n.upper() == "GOOGLE_CLOUD_PROJECT"]:
+            del values[name]
+        values["GOOGLE_CLOUD_PROJECT"] = lookup(dotenv, "GOOGLE_CLOUD_PROJECT", windows=windows) or CLOUD_SHELL_PROJECT
+    return values
+
+
 def app_home_env(home: Path | None = None) -> dict[str, str]:
     """Names and values of the app home `.gemini/.env` as Gemini parses them ({} when there is
     none); Unreadable for a link, a non-file, a file over the limit or bytes that are not UTF-8."""
@@ -222,9 +252,9 @@ def login_state(environment, *, home: Path | None = None) -> dict:
         dotenv = app_home_env(folder.parent)
     except Unreadable:
         return _result("unreadable", "", folder)
-    values = {name: str(value) for name, value in environment.items()}
-    # .env only fills names the environment does not have (compared as the platform compares them)
-    values = fill_missing(values, dotenv, windows=windows_names())
+    # .env only fills names the environment does not have (compared as the platform compares them),
+    # with the run's own filter and Cloud Shell assignment: the judgment sees what the run gets.
+    values = run_values(environment, dotenv, windows=windows_names())
 
     configured, enforced, external = _auth_settings(data)
     selected = configured or _type_from_env(values)
@@ -270,6 +300,7 @@ AUTH_NAMES = frozenset(
         "GOOGLE_GENAI_USE_VERTEXAI", "GEMINI_CLI_USE_COMPUTE_ADC", "GEMINI_FORCE_ENCRYPTED_FILE_STORAGE",
     }
 )
+RUN_NAMES = AUTH_NAMES | {"CLOUD_SHELL"}  # the app home .env names a run receives (no address override)
 
 
 def app_home_secrets(home: Path | None = None) -> set[str]:

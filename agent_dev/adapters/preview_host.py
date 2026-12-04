@@ -27,9 +27,10 @@ from pathlib import Path
 from typing import NoReturn
 
 from agent_dev.adapters import development_review as review
+from agent_dev.adapters import sandbox_cache_use
 from agent_dev.adapters.preview_config import LOOPBACK, SERVICE_KEYS, normalize_services  # noqa: F401 - kept importable here
 from agent_dev.adapters.state.sqlite.store import identifier
-from agent_dev.domain import console_text
+from agent_dev.domain import console_text, exec_policy
 from agent_dev.domain.content import content_digest, digest
 from agent_dev.domain.errors import DomainError, ErrorCode
 
@@ -37,8 +38,12 @@ LEASE_TTL = 30.0
 MAX_CAPTURES = 50
 MAX_ELEMENTS = 200
 BROWSER_KEYS = ("DEVROSTER_PLAYWRIGHT_MODULE", "DEVROSTER_BROWSER_EXECUTABLE")
+IDLE_MESSAGE = "미리보기 기능을 30분 동안 쓰지 않아 이 화면이 시작한 서비스를 종료했습니다."
+ENDING_WAIT = 20.0
 _OWNED: dict[str, dict] = {}
+_ENDING: dict[str, dict] = {}  # taken out of _OWNED, still being ended (its "ended" Event is set when done)
 _LOCK = threading.Lock()
+_now = time.monotonic
 
 
 def fail(message, code=ErrorCode.INVALID_INPUT) -> NoReturn:
@@ -120,7 +125,7 @@ def prepare(context: PreviewContext, payload, agent_port):
         "service": _public_service(service),
         "confirm_digest": _confirm(context, service),
         "running": _port_open(service["host"], service["port"]),
-        "notice": "기본은 이미 실행 중인 서비스에 연결합니다. 직접 시작하면 위 명령을 작업 폴더에서 실행하고, 종료 시 이 화면이 시작한 프로세스만 정리합니다.",
+        "notice": "기본은 이미 실행 중인 서비스에 연결합니다. 직접 시작하면 위 명령을 작업 폴더에서 실행하고, 종료 시 이 화면이 시작한 프로세스만 정리합니다. 직접 시작한 서비스는 이 화면에서 캡처·코멘트·결정을 30분 동안 하지 않으면 자동으로 종료됩니다(브라우저로 서비스에 직접 접속한 것은 사용으로 세지 않음).",
     }
 
 
@@ -139,12 +144,85 @@ def _environment(context, service):
     )
 
 
-def _heartbeat(safety, lease, stop):
+def _heartbeat(safety, lease, stop, session_id=None):
     while not stop.wait(LEASE_TTL / 3):
+        if session_id is not None and _idle_sweep(session_id):
+            return
         try:
             safety.heartbeat(lease, LEASE_TTL)
         except DomainError:
             return
+
+
+def _claim(session_id, idle_only=False, found=None):
+    """Take a launched session out of _OWNED for ending, under the lock; ``idle_only``: only when
+    it is unused (no preview action running and none for the idle time). ``found``: a list that
+    gets the entry already being ended, looked up in the same lock (a stop then waits for it)."""
+    with _LOCK:
+        owned = _OWNED.get(session_id)
+        if owned is None:
+            if found is not None and session_id in _ENDING:
+                found.append(_ENDING[session_id])
+            return None
+        if idle_only:
+            limit = exec_policy.idle_timeout("preview")
+            if limit is None or owned["busy"] or _now() - owned["touched"] < limit:
+                return None
+        _OWNED.pop(session_id)
+        owned["ended"] = threading.Event()
+        _ENDING[session_id] = owned
+        return owned
+
+
+def _end(session_id, owned, record=False, reason=None):
+    """Stop a claimed session's process outside the lock. ``record``: the stop is written (with its
+    reason) before anyone waiting is woken, so a start that follows sees it ended, not lost."""
+    try:
+        _terminate(owned["safety"], owned["lease"], owned["guard"], owned["stop"])
+    finally:
+        try:
+            if record:
+                _record_stopped(owned["db"], owned["store"], owned["task_id"], session_id, reason)
+        except (DomainError, OSError):
+            pass  # the row stays active; bootstrap reports the process as lost
+        finally:
+            with _LOCK:
+                _ENDING.pop(session_id, None)
+            owned["ended"].set()
+
+
+def _ending(session_id):
+    with _LOCK:
+        return session_id in _ENDING
+
+
+def _record_stopped(db, store, task_id, session_id, reason=None):
+    """The one state change for every way a session ends: written once, with its reason."""
+    with db.transaction() as conn:
+        changed = conn.execute(
+            "UPDATE preview_sessions SET state='stopped' WHERE id=? AND task_id=? AND state='active'", (session_id, task_id)
+        ).rowcount
+        if changed:
+            store._event(conn, task_id, "PreviewStopped", {"session_id": session_id} | ({"reason": reason} if reason else {}))
+    return bool(changed)
+
+
+def _idle_sweep(session_id):
+    """End this launched session when it has not been used for the idle time (T-47)."""
+    owned = _claim(session_id, idle_only=True)
+    if owned is None:
+        return False
+    _end(session_id, owned, record=True, reason="idle")
+    return True
+
+
+def _wait_ending(origin):
+    """A service still being ended on this origin (idle or stop) is waited for before a new start."""
+    with _LOCK:
+        events = [value["ended"] for value in _ENDING.values() if value["origin"] == origin]
+    for ended in events:
+        if not ended.wait(ENDING_WAIT):
+            fail("이전 미리보기 서비스를 아직 종료하는 중입니다. 잠시 뒤 다시 시도해주세요.", ErrorCode.CAPABILITY_UNAVAILABLE)
 
 
 def start(context: PreviewContext, payload, agent_port, owner):
@@ -160,11 +238,12 @@ def start(context: PreviewContext, payload, agent_port, owner):
     if payload.get("confirm_digest") != _confirm(context, service):
         fail("확인한 실행 정보가 바뀌었습니다. 다시 준비해주세요.", ErrorCode.STALE_VERSION)
     context.store.assert_change_allowed(context.task_id)
-    session_id, lease, guard, stop = identifier(), None, None, None
+    session_id, lease, guard, stop, safety, notes, held = identifier(), None, None, None, None, [], None
     if mode == "launch":
         from agent_dev.adapters import workspace_trust
 
         workspace_trust.require(context.config_root, "미리보기 서비스 실행")
+        _wait_ending(_origin(service))
         if _port_open(service["host"], service["port"]):
             fail("포트가 이미 사용 중입니다. 실행 중인 서비스에 연결하거나 포트를 비워주세요.", ErrorCode.POLICY_VIOLATION)
         root, _, _ = context.binding(service["module"])
@@ -182,7 +261,10 @@ def start(context: PreviewContext, payload, agent_port, owner):
             resolved = context.store.snapshot(context.task_id)["resolved"]
             spec = gate_sandbox.spec_maker(context.store, context.config_root, resolved,
                                            resolved.get("repositories", {}), kind="preview")(True, 0)  # fmt: skip
-            argv = gate_sandbox.wrap(service["argv"], spec, env=env, cwd=cwd).argv
+            wrapped = gate_sandbox.wrap(service["argv"], spec, env=env, cwd=cwd)
+            held = wrapped  # let go on any failure below
+            # Left out of the isolation, and why (T-111); masked: a link's name may be a registered value.
+            argv, notes = wrapped.argv, [context.public(str(n)) for n in wrapped.isolation.get("notes", [])]
             guard = subprocess.Popen(
                 [
                     sys.executable,
@@ -197,21 +279,23 @@ def start(context: PreviewContext, payload, agent_port, owner):
                     lease["holder"],
                     "--token",
                     str(lease["token"]),
-                    "--",
+                    *sandbox_cache_use.guard_args(held), "--",
                     *argv,
                 ],
                 cwd=cwd,
                 env=env,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                start_new_session=os.name != "nt",
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                # The guard holds the project cache until the service is gone, DevRoster dead or not (T-111).
+                start_new_session=os.name != "nt", pass_fds=held.fds if held is not None else (),
             )
         except (OSError, DomainError):
             safety.release(lease)
+            held.release() if held is not None else None
             raise
+        if held is not None:  # the project cache held in use until the service and its guard are gone (T-111)
+            threading.Thread(target=sandbox_cache_use.release_when_gone, args=(guard, held.release), daemon=True).start()
         stop = threading.Event()
-        threading.Thread(target=_heartbeat, args=(safety, lease, stop), daemon=True).start()
+        threading.Thread(target=_heartbeat, args=(safety, lease, stop, session_id), daemon=True).start()
         deadline = time.monotonic() + service["startup_timeout"]
         ready, reason = False, "시작 대기 시간이 지났습니다."
         while time.monotonic() < deadline:
@@ -241,7 +325,7 @@ def start(context: PreviewContext, payload, agent_port, owner):
             "SELECT id,lease_resource FROM preview_sessions WHERE task_id=? AND state='active'",
             (context.task_id,),
         ).fetchall():
-            if row[1] is None or not _alive(row[0]):
+            if (row[1] is None or not _alive(row[0])) and not _ending(row[0]):  # one being ended records itself
                 conn.execute("UPDATE preview_sessions SET state='stopped' WHERE id=?", (row[0],))
         conn.execute(
             "INSERT INTO preview_sessions(id,task_id,profile_digest,source_digest,origin,state,generation,lease_resource,lease_token,created_at) "
@@ -263,12 +347,15 @@ def start(context: PreviewContext, payload, agent_port, owner):
             conn,
             context.task_id,
             "PreviewStarted",
-            {"session_id": session_id, "service": service["id"], "mode": mode, "generation": generation},
+            {"session_id": session_id, "service": service["id"], "mode": mode, "generation": generation,
+             **({"isolation_notes": notes} if notes else {})},
         )
     if lease:
         with _LOCK:
-            _OWNED[session_id] = {"lease": lease, "guard": guard, "stop": stop, "owner": owner, "db": context.db}
-    return {"session_id": session_id, "generation": generation, "mode": mode, "origin": _origin(service), "owned": bool(lease)}
+            _OWNED[session_id] = {"lease": lease, "guard": guard, "stop": stop, "owner": owner, "db": context.db,
+                                  "store": context.store, "safety": safety, "task_id": context.task_id, "origin": _origin(service), "touched": _now(), "busy": 0}  # fmt: skip
+    return {"session_id": session_id, "generation": generation, "mode": mode, "origin": _origin(service), "owned": bool(lease),
+            **({"isolation_notes": notes} if notes else {})}
 
 
 def _terminate(safety, lease, guard, stop):
@@ -294,14 +381,10 @@ def _alive(session_id):
     return owned is not None and owned["guard"].poll() is None
 
 
-def _stop_owned(session_id):
-    from agent_dev.adapters.state.sqlite.safety import ExecutionSafety
-    from agent_dev.adapters.state.sqlite.store import WorkflowRepository
-
-    with _LOCK:
-        owned = _OWNED.pop(session_id, None)
+def _stop_owned(session_id, record=False):
+    owned = _claim(session_id)
     if owned:
-        _terminate(ExecutionSafety(WorkflowRepository(owned["db"])), owned["lease"], owned["guard"], owned["stop"])
+        _end(session_id, owned, record=record)
     return bool(owned)
 
 
@@ -312,10 +395,15 @@ def stop(context: PreviewContext, payload):
     )
     if not rows:
         fail("이 작업의 미리보기 세션이 아닙니다.")
-    stopped_process = _stop_owned(session_id)
-    with context.db.transaction() as conn:
-        conn.execute("UPDATE preview_sessions SET state='stopped' WHERE id=?", (session_id,))
-        context.store._event(conn, context.task_id, "PreviewStopped", {"session_id": session_id})
+    ending = []
+    owned = _claim(session_id, found=ending)
+    if owned is not None:
+        _end(session_id, owned, record=True)
+    elif ending and not ending[0]["ended"].wait(ENDING_WAIT):
+        # Already being ended (idle): that end writes the stop with its reason. Not done yet: say so.
+        fail("미리보기 서비스를 아직 종료하는 중입니다. 잠시 뒤 다시 확인해주세요.", ErrorCode.CAPABILITY_UNAVAILABLE)
+    stopped_process = owned is not None
+    _record_stopped(context.db, context.store, context.task_id, session_id)  # a connected one; written once
     return {"session_id": session_id, "state": "stopped", "process_stopped": stopped_process}
 
 
@@ -324,9 +412,15 @@ def shutdown(owner):
         sessions = [key for key, value in _OWNED.items() if value["owner"] == owner]
     for session_id in sessions:
         _stop_owned(session_id)
+    with _LOCK:  # sessions an idle sweep is ending right now end before the server does
+        ending = [value["ended"] for value in _ENDING.values() if value["owner"] == owner]
+    for ended in ending:
+        ended.wait(ENDING_WAIT)
 
 
-def _session(context, session_id, generation):
+def _session(context, session_id, generation, hold=False):
+    """The active session for a preview action. A launched one is marked used now; ``hold``: also
+    counted as running until ``_release`` (a capture), in the same lock as the ownership check."""
     rows = context.db.rows(
         "SELECT * FROM preview_sessions WHERE id=? AND task_id=?", (session_id, context.task_id)
     )
@@ -339,9 +433,22 @@ def _session(context, session_id, generation):
         fail("미리보기 세션이 새로 시작되었습니다. 최신 세션으로 다시 시도해주세요.", ErrorCode.STALE_VERSION)
     with _LOCK:
         owned = _OWNED.get(session_id)
+        if owned is not None:
+            owned["touched"] = _now()
+            owned["busy"] += 1 if hold else 0
     if rows[0]["lease_resource"] and (owned is None or owned["guard"].poll() is not None):
+        if owned is not None and hold:
+            _release(session_id)
         fail("이 화면이 시작한 서비스가 종료되었습니다. 다시 시작해주세요.", ErrorCode.STALE_VERSION)
     return rows[0]
+
+
+def _release(session_id):
+    with _LOCK:
+        owned = _OWNED.get(session_id) or _ENDING.get(session_id)
+        if owned is not None:
+            owned["busy"] = max(0, owned["busy"] - 1)
+            owned["touched"] = _now()
 
 
 def browser_config(context):
@@ -396,7 +503,14 @@ def capture(context: PreviewContext, payload):
         or not 320 <= viewport["height"] <= 2000
     ):
         fail("화면 크기는 320–1920 × 320–2000입니다.")
-    session = _session(context, session_id, generation)
+    session = _session(context, session_id, generation, hold=True)
+    try:  # a running capture keeps the launched service from ending as idle
+        return _capture(context, session, path, viewport)
+    finally:
+        _release(session_id)
+
+
+def _capture(context, session, path, viewport):
     service = next((s for s in context.services.values() if _origin(s) == session["origin"]), None)
     if service is None:
         fail("세션의 서비스 등록이 바뀌었습니다. 다시 연결해주세요.", ErrorCode.STALE_VERSION)
@@ -461,8 +575,8 @@ def capture(context: PreviewContext, payload):
     ]
     manifest = {
         "id": capture_id,
-        "session_id": session_id,
-        "generation": generation,
+        "session_id": session["id"],
+        "generation": session["generation"],
         "service": service["id"],
         "path": path,
         "final_url": context.public(str(output.get("final_url", ""))[:500]),
@@ -536,11 +650,28 @@ def bootstrap(context: PreviewContext, agent_port):
         "SELECT id,origin,state,generation,lease_resource IS NOT NULL AS owned,created_at FROM preview_sessions WHERE task_id=? ORDER BY generation DESC LIMIT 20",
         (context.task_id,),
     )
+    reasons, services, notes = {}, {}, {}  # the service a session ran, why it ended (T-47: "idle"), its isolation notes
+    for row in context.db.rows(
+        "SELECT kind,payload_json FROM events WHERE aggregate_id=? AND kind IN ('PreviewStarted','PreviewStopped')",
+        (context.task_id,),
+    ):
+        event = json.loads(row["payload_json"])
+        if row["kind"] == "PreviewStarted":
+            services[event.get("session_id")] = event.get("service")
+            notes[event.get("session_id")] = [context.public(str(n)) for n in event.get("isolation_notes") or []]
+        else:
+            reasons[event.get("session_id")] = event.get("reason")
     for row in sessions:
         # Read-only: report a launched process lost after restart without writing on GET.
-        row["process_lost"] = bool(row["state"] == "active" and row["owned"] and not _alive(row["id"]))
+        ending = row["state"] == "active" and _ending(row["id"])  # being stopped right now (idle or stop)
+        row["process_lost"] = bool(row["state"] == "active" and row["owned"] and not ending and not _alive(row["id"]))
         if row["process_lost"]:
             row["state"] = "ended"
+        elif ending:
+            row["state"] = "ending"
+        row["service"], row["isolation_notes"] = services.get(row["id"]), notes.get(row["id"], [])
+        row["ended_reason"] = reasons.get(row["id"])
+        row["ended_message"] = IDLE_MESSAGE if row["ended_reason"] == "idle" else None
     captures = [
         # The list carries counts only; the console text is read with one capture's detail.
         {k: v for k, v in m.items() if k not in {"elements", "console"}}

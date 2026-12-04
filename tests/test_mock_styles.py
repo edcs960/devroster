@@ -388,3 +388,35 @@ def test_studio_address_layout_and_handoff_panel_in_a_real_browser(http_studio):
         )
     result = run("blocked")
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_reversible_studio_checks_confirm_with_ctrl_enter_in_a_real_browser(http_studio):  # noqa: F811
+    """T-71 (D-09): replacing unsaved brief text is not a dangerous check; leaving unsaved work is."""
+    import os
+    import shutil
+    import subprocess
+
+    module = os.environ.get("AGENT_DEV_TEST_PLAYWRIGHT_MODULE")
+    executable = os.environ.get("AGENT_DEV_TEST_BROWSER_EXECUTABLE")
+    if not module or not executable or not shutil.which("node"):
+        pytest.skip("Opt in to installed Playwright/browser; no installation.")
+    project, _ = approved(http_studio.studio.studio)
+    result = subprocess.run(
+        ["node", str(Path(__file__).with_name("studio_confirm_browser.cjs")), module, executable,
+         f"http://127.0.0.1:{http_studio.server_port}", project],
+        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180, check=False,
+    )  # fmt: skip
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_only_the_reversible_studio_checks_are_marked_not_dangerous():
+    """The three D-09 checks pass danger:false; every other Studio ask stays dangerous by default."""
+    source = (Path(__file__).resolve().parents[1] / "agent_dev" / "ui" / "assets" / "studio.js").read_text(encoding="utf-8")
+    assert source.count(",undefined,{danger:false}") == 3  # the ask() calls; other dialogs pass it already
+    for confirm in ("'템플릿으로 바꾸기',undefined,{danger:false}", "'파일 내용으로 바꾸기',undefined,{danger:false}",
+                    "'다시 생성',undefined,{danger:false}"):  # fmt: skip
+        assert confirm in source, confirm
+    assert "'변경 버리고 이동','계속 편집'))" in source  # leaving unsaved changes: dangerous
+    setup = (Path(__file__).resolve().parents[1] / "agent_dev" / "ui" / "assets" / "setup.js").read_text(encoding="utf-8")
+    for confirm in ("'역할 삭제',{danger:false}", "'기본 명령으로 바꾸기',{danger:false}"):  # undone by 되돌리기 before saving
+        assert confirm in setup, confirm

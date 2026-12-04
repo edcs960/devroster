@@ -9,17 +9,20 @@ from io import BufferedReader
 from pathlib import Path
 from typing import cast
 
+from agent_dev.adapters.sandbox_cache_use import fds, guard_args
 
-def run_gate(args, cwd, environment, timeout, db_path, lease, cpu_seconds=None):
+
+def run_gate(args, cwd, environment, timeout, db_path, lease, cpu_seconds=None, keep=None):
     command = [sys.executable, str(Path(__file__).with_name("process_guard.py")),
                "--parent", str(os.getpid()), "--db", str(db_path),
                "--resource", lease["resource"], "--holder", lease["holder"],
                "--token", str(lease["token"]),
                *(["--cpu-seconds", str(int(cpu_seconds))] if cpu_seconds and os.name != "nt" else []),
-               "--", *args]
+               *guard_args(keep), "--", *args]
     process = subprocess.Popen(command, cwd=cwd, env=environment,
                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                               start_new_session=True)
+                               start_new_session=True,
+                               pass_fds=fds(keep))  # the guard holds the cache's lock, and takes it again for the gate (T-111)
     tail = bytearray()
     overflow = threading.Event()
 

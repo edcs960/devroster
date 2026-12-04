@@ -683,7 +683,7 @@ def dispatch(args):
         from agent_dev.adapters.worktrees import cleanup, clear_sandbox_cache
 
         if action == "cache-clear":  # the isolation cache (T-108): previews unless --apply is given
-            return clear_sandbox_cache(store, root, apply=args.apply)
+            return clear_sandbox_cache(store, runtime.root, apply=args.apply)  # the commands' own key (legacy layouts)
         # list never changes anything; prune previews unless --apply is given.
         return cleanup(store, runtime.safety, args.task, apply=action == "prune" and args.apply)
     operations = Operations(store)

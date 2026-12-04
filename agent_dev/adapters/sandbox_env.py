@@ -12,6 +12,7 @@ links: an isolated command may have replaced anything in there with a link to a 
 
 from __future__ import annotations
 
+import ctypes
 import hashlib
 import json
 import os
@@ -462,15 +463,26 @@ def _size(source: Path) -> tuple:
     return total, count
 
 
+CLONE_NOFOLLOW = 0x0001
+
+
+def _clone(source: Path, target: Path) -> bool:
+    """macOS clonefile(2) of the whole tree: it fails (nothing made) where the file system cannot
+    clone, unlike ``cp -c`` that silently copies in full (T-111). False where it is not there."""
+    try:
+        function = ctypes.CDLL(None, use_errno=True).clonefile
+    except (OSError, AttributeError):
+        return False
+    return function(os.fsencode(str(source)), os.fsencode(str(target)), CLONE_NOFOLLOW) == 0
+
+
 def _copy(source: Path, target: Path, platform, budget) -> tuple:
     """(method, bytes counted against the budget) or raises OSError. Links stay links (-R), and
     nothing is ever a hard link to the user's cache: a write inside isolation would reach it."""
     env = {"PATH": "/usr/bin:/bin"}
     same_disk = os.stat(source).st_dev == os.stat(target.parent).st_dev
-    if platform == "darwin" and same_disk:  # cp -c copies in full across file systems: counted below
-        done = subprocess.run(["/bin/cp", "-c", "-R", str(source), str(target)], env=env, capture_output=True,
-                              timeout=COPY_TIMEOUT, check=False)  # fmt: skip
-        if done.returncode == 0:
+    if platform == "darwin" and same_disk:  # a real clone or nothing: a full copy is counted below
+        if _clone(source, target):
             return "복제", 0
         shutil.rmtree(target, ignore_errors=True)
     elif platform != "darwin":

@@ -15,6 +15,7 @@ pinned), and always ends that group before it exits itself, so "the supervisor i
 
 import argparse
 import contextlib
+import importlib
 import json
 import os
 import signal
@@ -25,6 +26,7 @@ import time
 from pathlib import Path
 
 try:
+    from agent_dev.adapters import sandbox_cache_use
     from agent_dev.adapters.process_group import (
         exited_unreaped,
         parent_alive,
@@ -35,6 +37,7 @@ try:
     )
     from agent_dev.adapters.windows_launch import windows_command
 except ImportError:  # started as a script without the package on sys.path (same folder)
+    sandbox_cache_use = importlib.import_module("sandbox_cache_use")
     from process_group import (  # type: ignore[no-redef]
         exited_unreaped,
         parent_alive,
@@ -142,6 +145,7 @@ def main():
     parser.add_argument("--status-fd", type=int)
     parser.add_argument("--record")
     parser.add_argument("--cpu-seconds", type=int)
+    parser.add_argument("--keep-lock")  # the isolation cache's use lock, taken again for the command (T-111)
     parser.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     lease = [args.db, args.resource, args.holder, args.token]
@@ -179,7 +183,11 @@ def main():
     try:
         limit = cpu_limit(args.cpu_seconds) if args.cpu_seconds and os.name != "nt" else None
         # Single-threaded supervisor: preexec_fn is safe here (see cpu_limit).
-        child = subprocess.Popen(windows_command(command), start_new_session=True, preexec_fn=limit)  # noqa: PLW1509
+        kept = sandbox_cache_use.hold_for_command(args.keep_lock) if args.keep_lock and os.name != "nt" else None
+        child = subprocess.Popen(windows_command(command), start_new_session=True, preexec_fn=limit,  # noqa: PLW1509
+                                 pass_fds=(kept.fd,) if kept else ())  # fmt: skip
+        if kept:
+            kept.close()  # the command holds its own; the supervisor keeps the one it was given
     except OSError as exc:
         _drop_record(args.record)
         _write_status(args.status_fd, f"err {exc.errno or 0}")
