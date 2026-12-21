@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import posixpath
 import re
@@ -23,6 +24,8 @@ from pathlib import Path
 from urllib.parse import unquote
 
 from agent_dev import defaults
+from agent_dev.adapters import failure_log, safe_write
+from agent_dev.adapters.dependency_links import EXCLUDE_REFUSED, git_common, rewrite_exclude
 from agent_dev.domain.errors import DomainError, ErrorCode
 from agent_dev.domain.skill_frontmatter import frontmatter
 
@@ -47,8 +50,36 @@ NOTE_CHARS = 200
 BRIEF_CHARS = 600
 
 
+logger = logging.getLogger(__name__)
+
+
 def _error(code, message):
     return DomainError(code, message)
+
+
+class GitFailed(DomainError):
+    """git ended with an error. Its own output stays in ``stderr`` (read to tell a missing pinned
+    commit from a network problem, T-107): the message shown to the user is Korean only."""
+
+    def __init__(self, action: str, stderr: str):
+        super().__init__(
+            ErrorCode.CAPABILITY_UNAVAILABLE,
+            f"원본 저장소에서 스킬을 받지 못했습니다(git {action} 실패). 네트워크와 원본 주소를 확인하세요.",
+        )
+        self.stderr = stderr
+
+
+class PinMissing(DomainError):
+    """The source answered but no longer has the pinned commit: a changed pin, not a network
+    problem. ``kind`` tells the setup screen so without reading the message (T-107)."""
+
+    kind = "pin_missing"
+
+    def __init__(self, commit: str):
+        super().__init__(
+            ErrorCode.POLICY_VIOLATION,
+            f"고정한 커밋이 원본 저장소에 없습니다: {commit}. 카탈로그를 다시 검토해야 합니다(설치하지 않음).",
+        )
 
 
 def cache_root() -> Path:
@@ -73,14 +104,14 @@ def check_catalog(data: dict) -> dict:
     sources, bundles = data["sources"], data["bundles"]
     for name, bundle in bundles.items():
         if set(bundle) - BUNDLE_KEYS or not isinstance(bundle.get("selectable", True), bool):
-            raise _error(ErrorCode.INVALID_INPUT, "Invalid catalog bundle: " + name)
+            raise _error(ErrorCode.INVALID_INPUT, "카탈로그의 스킬 묶음 정의가 올바르지 않습니다: " + name)
     # Skills of a bundle that is not selectable as a whole (design directions) are chosen one at a
     # time; only they carry the Studio brief and tone.
     choose_one = {n for n, b in bundles.items() if b.get("selectable") is False}
     repos = {s.get("repo") for s in sources.values() if s.get("repo")}
     for name, skill in data["skills"].items():
         if not _NAME.fullmatch(name):
-            raise _error(ErrorCode.INVALID_INPUT, "Invalid catalog skill name: " + name)
+            raise _error(ErrorCode.INVALID_INPUT, "카탈로그의 스킬 이름이 올바르지 않습니다: " + name)
         if (
             set(skill) - ENTRY_KEYS
             or skill["source"] not in sources
@@ -98,7 +129,7 @@ def check_catalog(data: dict) -> dict:
                 and not set(skill["bundles"]) <= choose_one
             )
         ):
-            raise _error(ErrorCode.INVALID_INPUT, "Invalid catalog entry: " + name)
+            raise _error(ErrorCode.INVALID_INPUT, "카탈로그 항목이 올바르지 않습니다: " + name)
         source = sources[skill["source"]]
         origin = skill.get("adapted_from")
         if origin is not None and (
@@ -111,11 +142,11 @@ def check_catalog(data: dict) -> dict:
             or origin["path"].startswith("/")
             or ".." in origin["path"].split("/")
         ):
-            raise _error(ErrorCode.INVALID_INPUT, "Invalid adapter origin: " + name)
+            raise _error(ErrorCode.INVALID_INPUT, "카탈로그의 adapted_from 출처가 올바르지 않습니다: " + name)
         if source.get("local"):
             continue
         if not _COMMIT.fullmatch(source["commit"]) or not skill.get("tree_digest"):
-            raise _error(ErrorCode.INVALID_INPUT, "Catalog entry is not pinned: " + name)
+            raise _error(ErrorCode.INVALID_INPUT, "카탈로그 항목이 커밋과 해시로 고정돼 있지 않습니다: " + name)
     return data
 
 
@@ -131,7 +162,7 @@ def tree_digest(path: Path, exclude=()) -> str:
         if relative.split("/", 1)[0] in exclude:
             continue
         if item.is_symlink():
-            raise _error(ErrorCode.POLICY_VIOLATION, "Skill contains a link: " + relative)
+            raise _error(ErrorCode.POLICY_VIOLATION, "스킬 안에 심볼릭 링크가 있습니다: " + relative)
         if relative == MARKER or not item.is_file():
             continue
         lines.append(relative + "\0" + hashlib.sha256(item.read_bytes()).hexdigest())
@@ -199,7 +230,7 @@ def check_links(folder: Path, exclude=()) -> None:
             ):
                 raise _error(
                     ErrorCode.POLICY_VIOLATION,
-                    f"Skill link leaves its folder: {relative.as_posix()} -> {target}",
+                    f"스킬 안 링크가 스킬 폴더 밖을 가리킵니다: {relative.as_posix()} -> {target}",
                 )
             names_a_file = "." in posixpath.basename(path) or path.endswith("/")
             if relative.as_posix() == "SKILL.md" and names_a_file and (
@@ -207,7 +238,7 @@ def check_links(folder: Path, exclude=()) -> None:
             ):
                 raise _error(
                     ErrorCode.POLICY_VIOLATION,
-                    f"Skill depends on a missing file: SKILL.md -> {target}",
+                    f"스킬이 없는 파일을 가리킵니다: SKILL.md -> {target}",
                 )
 
 
@@ -243,13 +274,17 @@ def _git(*args, cwd=None):
             timeout=FETCH_TIMEOUT,
             check=False,
         )
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        raise _error(ErrorCode.CAPABILITY_UNAVAILABLE, f"git unavailable: {exc}") from None
-    if result.returncode:
+    except subprocess.TimeoutExpired:
         raise _error(
             ErrorCode.CAPABILITY_UNAVAILABLE,
-            "git " + args[0] + " failed: " + (result.stderr.strip().splitlines() or [""])[-1],
-        )
+            f"git이 {FETCH_TIMEOUT}초 안에 끝나지 않았습니다. 네트워크를 확인한 뒤 다시 시도하세요.",
+        ) from None
+    except OSError:
+        raise _error(ErrorCode.CAPABILITY_UNAVAILABLE, "git을 실행하지 못했습니다. git이 설치돼 있는지 확인하세요.") from None
+    if result.returncode:
+        stderr = "\n".join(result.stderr.strip().splitlines()[-5:])
+        logger.info("skill source git %s failed: %s", args[0], failure_log.mask(stderr))
+        raise GitFailed(args[0], stderr)
     return result.stdout
 
 
@@ -262,7 +297,7 @@ class SkillStore:
         try:
             return self.data["skills"][name]
         except KeyError:
-            raise _error(ErrorCode.INVALID_INPUT, "Unknown skill: " + name) from None
+            raise _error(ErrorCode.INVALID_INPUT, "알 수 없는 스킬입니다: " + name) from None
 
     def _local(self, name) -> Path | None:
         skill = self.skill(name)
@@ -290,7 +325,7 @@ class SkillStore:
 
     def ensure(self, names) -> dict:
         """Cache each skill; {name: path} for verified ones and {name: error} otherwise."""
-        ready, failed, checkouts, origin, codes = {}, {}, {}, {}, {}
+        ready, failed, checkouts, origin, codes, kinds = {}, {}, {}, {}, {}, {}
         try:
             for name in dict.fromkeys(names):
                 try:
@@ -300,13 +335,16 @@ class SkillStore:
                 except DomainError as exc:
                     failed[name] = str(exc)
                     codes[name] = exc.code.value
+                    if isinstance(exc, PinMissing):
+                        kinds[name] = exc.kind
         finally:
             for checkout in checkouts.values():
                 if isinstance(checkout, Path):
                     shutil.rmtree(checkout, ignore_errors=True)
         # origin: cache (verified cache reused, works offline), fetched (downloaded now) or
-        # local (bundled with DevRoster); codes: the error code of each failure.
-        return {"ready": ready, "failed": failed, "origin": origin, "codes": codes}
+        # local (bundled with DevRoster); codes: the error code of each failure; kinds: what the
+        # screen tells apart beyond the code (pin_missing), never read from the message (T-107).
+        return {"ready": ready, "failed": failed, "origin": origin, "codes": codes, "kinds": kinds}
 
     def _ensure(self, name, checkouts) -> Path:
         existing = self.cached(name)
@@ -323,13 +361,13 @@ class SkillStore:
                 checkouts[key] = self._checkout(source["repo"], source["commit"])
             source_dir = checkouts[key] / skill["path"]
         if not (source_dir / "SKILL.md").is_file():
-            raise _error(ErrorCode.INVALID_INPUT, f"Skill folder missing in source: {name}")
+            raise _error(ErrorCode.INVALID_INPUT, f"원본에 스킬 폴더가 없습니다: {name}")
         exclude = tuple(skill.get("exclude", ()))
         digest = tree_digest(source_dir, exclude)
         if digest != self.expected_digest(name):
             raise _error(
                 ErrorCode.POLICY_VIOLATION,
-                f"Skill digest mismatch for {name}: expected {self.expected_digest(name)}, got {digest}",
+                f"스킬 내용이 고정한 해시와 다릅니다({name}): 기대 {self.expected_digest(name)}, 실제 {digest}",
             )
         check_links(source_dir, exclude)
         target = self.cache_root / digest / name
@@ -356,12 +394,12 @@ class SkillStore:
         try:
             _git("init", "-q", str(checkout))
             try:
-                _git("fetch", "-q", "--depth", "1", repo, commit, cwd=checkout)
-            except DomainError as exc:
+                _git("fetch", "-q", "--depth", "1", "--", repo, commit, cwd=checkout)  # never an option
+            except GitFailed as exc:
                 # The source answered but no longer has the pinned commit: a changed pin, not a
-                # network problem (the catalog needs a new review).
-                if re.search(r"not our ref|couldn't find remote ref|unadvertised object|no such remote ref", str(exc), re.IGNORECASE):
-                    raise _error(ErrorCode.POLICY_VIOLATION, "Pinned commit not found in source: " + commit) from None
+                # network problem (the catalog needs a new review). git's own words, not ours.
+                if re.search(r"not our ref|couldn't find remote ref|unadvertised object|no such remote ref", exc.stderr, re.IGNORECASE):
+                    raise PinMissing(commit) from None
                 raise
             _git("-c", "advice.detachedHead=false", "checkout", "-q", commit, cwd=checkout)
         except DomainError:
@@ -379,13 +417,27 @@ class SkillStore:
         """
         repository = Path(repository).resolve()
         if not repository.is_dir():
-            raise _error(ErrorCode.INVALID_INPUT, "Repository folder missing: " + str(repository))
+            raise _error(ErrorCode.INVALID_INPUT, "저장소 폴더가 없습니다: " + str(repository))
         names = list(dict.fromkeys(names))
         cache = self.ensure(names)
         report = {"installed": [], "unchanged": [], "conflicts": [], "failed": cache["failed"],
-                  "removed": [], "kept": [], "origin": cache["origin"], "codes": cache["codes"]}
+                  "removed": [], "kept": [], "origin": cache["origin"], "codes": cache["codes"],
+                  "kinds": cache["kinds"]}
         agents = repository / ".agents" / "skills"
         claude = repository / ".claude" / "skills"
+        linked = _linked_bases(repository)
+        if linked:  # e.g. .claude pointing at the user's own ~/.claude: nothing written there (T-157)
+            report["conflicts"] = list(cache["ready"])
+            report["linked"] = linked
+            report["reason"] = f"{', '.join(linked)}이(가) 심볼릭 링크라 설치하지 않았습니다."
+            return report
+        # Hidden first, as rules sync does: an info/exclude refused (a link, a FIFO) stops before
+        # any copy or link is made, never leaving ones git shows. Those already there stay in the
+        # block until they are gone (T-157).
+        before = sorted(
+            folder.name for folder in agents.glob("*") if _marker(folder) and _LINE_SAFE.fullmatch(folder.name)
+        ) if agents.is_dir() else []  # a name with a line break in it never becomes an exclude line
+        _write_exclude(repository, sorted(set(cache["ready"]) | set(before)))
         for name, source in cache["ready"].items():
             if not replace_modified and _edited(agents / name, claude / name):
                 report["kept"].append(name)
@@ -404,7 +456,7 @@ class SkillStore:
                     link.unlink() if link.is_symlink() else _remove(link)
                 report["removed"].append(folder.name)
         managed = sorted(
-            folder.name for folder in agents.glob("*") if _marker(folder)
+            folder.name for folder in agents.glob("*") if _marker(folder) and _LINE_SAFE.fullmatch(folder.name)
         ) if agents.is_dir() else []
         _write_exclude(repository, managed)
         return report
@@ -448,6 +500,8 @@ class SkillStore:
 
     def status(self, repository: Path, names) -> dict:
         repository = Path(repository).resolve()
+        if _linked_bases(repository):
+            return {name: "conflict" for name in names}
         result = {}
         for name in names:
             folder = repository / ".agents" / "skills" / name
@@ -464,6 +518,12 @@ class SkillStore:
                 link = repository / ".claude" / "skills" / name
                 result[name] = "installed" if link.exists() else "claude_link_missing"
         return result
+
+
+def _linked_bases(repository: Path) -> list[str]:
+    """The skill folders' parts that are links (.agents, .agents/skills, .claude, .claude/skills)."""
+    found = (safe_write.link_on_way(repository, base) for base in (".agents/skills", ".claude/skills"))
+    return [part for part in found if part]
 
 
 def _edited(folder: Path, link: Path) -> bool:
@@ -492,24 +552,20 @@ def _marker(folder: Path) -> dict | None:
     return value if value.get("managed_by") == "devroster" else None
 
 
+_LINE_SAFE = re.compile(r"[A-Za-z0-9._-]+")
+
+
 def _write_exclude(repository: Path, names) -> None:
     """Keep DevRoster-managed skill paths out of git through info/exclude (shared by worktrees)."""
-    try:
-        relative = _git("rev-parse", "--git-path", "info/exclude", cwd=repository).strip()
-    except DomainError:
+    found = git_common(repository)
+    if found is None:
         return  # Not a git repository: nothing to exclude.
-    path = (repository / relative).resolve()
-    text = path.read_text(encoding="utf-8") if path.is_file() else ""
-    pattern = re.compile(re.escape(EXCLUDE_START) + r".*?" + re.escape(EXCLUDE_END) + r"\n?", re.DOTALL)
-    text = pattern.sub("", text)
-    if names:
-        block = [EXCLUDE_START]
-        for name in names:
-            block += [f"/.agents/skills/{name}/", f"/.claude/skills/{name}"]
-        block.append(EXCLUDE_END)
-        text = (text.rstrip("\n") + "\n" if text.strip() else "") + "\n".join(block) + "\n"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text, encoding="utf-8")
+    common = found[0]
+    block = [line for name in names for line in (f"/.agents/skills/{name}/", f"/.claude/skills/{name}")]
+    try:  # never written through a link or a hard link left at info/exclude (T-157)
+        rewrite_exclude(common, EXCLUDE_START, EXCLUDE_END, block)
+    except OSError:
+        raise _error(ErrorCode.POLICY_VIOLATION, EXCLUDE_REFUSED) from None
 
 
 def detect(repository: Path) -> list[str]:

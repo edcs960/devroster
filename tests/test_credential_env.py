@@ -1,8 +1,10 @@
 """#28 alternative: keep an environment variable name instead of a secret, and keep files private."""
 
+import errno
 import json
 import os
 import stat
+from pathlib import Path
 
 import pytest
 
@@ -116,3 +118,21 @@ def test_the_hint_matches_how_the_app_was_started(platform, frozen, expected):
     from agent_dev.adapters.credential_store import missing_hint
 
     assert expected in missing_hint("TOKEN", platform, frozen)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows protects credentials with the profile ACL")
+def test_a_credential_file_removed_during_the_check_is_skipped(monkeypatch):
+    CredentialStore.save_shared(CONNECTION, "TOKEN", "secret")
+    gone = shared_directory() / "draft.json"
+    gone.write_text("{}")
+    gone.chmod(0o644)
+    real = Path.stat
+
+    def vanished(self, *args, **kwargs):
+        if self.name == gone.name:
+            raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), str(self))  # as the system raises it
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", vanished)
+    assert all(row["path"] != str(gone) for row in permission_report()["loose"])
+

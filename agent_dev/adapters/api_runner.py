@@ -15,12 +15,13 @@ from types import SimpleNamespace
 from typing import Any
 from urllib.parse import quote
 
-from agent_dev.adapters import live_log, skill_references
+from agent_dev.adapters import honeytokens, live_log, skill_references
 from agent_dev.adapters.ai_calls import call_record, check_gate, deliver
 from agent_dev.adapters.ai_providers import API_PROVIDERS, endpoint, normalize
-from agent_dev.domain import api_retry, runner_failure
+from agent_dev.domain import api_retry, design_criteria, runner_failure
 from agent_dev.domain.contracts import PhaseResult
 from agent_dev.domain.errors import DomainError, ErrorCode
+from agent_dev.domain.honeytoken import OUTBOUND, HoneytokenTripped, chosen, seen
 from agent_dev.domain.model_routing import select_model
 from agent_dev.domain.prompt_cache import cacheable, stable_length
 
@@ -141,7 +142,17 @@ class ApiRunnerAdapter:
         return tuple(str(mask) for mask in masks or ())
 
     def generate(self, prompt, task, phase, timeout=900, *, purpose="phase", attempt_id="", images=None, tries=1,
-                 log=None):
+                 log=None, snapshot=None):
+        """The call with every decoy value masked in what is sent (the prompt and the image note)
+        and the answer checked before it is returned (T-143 ⑥(b)); see ``_generate``. ``snapshot``:
+        the decoys read once for this call (``honeytokens.snapshot``), read here when not given."""
+        scanner = honeytokens.scanner() if snapshot is None else snapshot[1]  # this call cannot read files
+        prompt, images = _decoys_masked(scanner, prompt, images, log)
+        return self._generate(prompt, task, phase, timeout, purpose=purpose, attempt_id=attempt_id,
+                              images=images, tries=tries, log=log, scanner=scanner)  # fmt: skip
+
+    def _generate(self, prompt, task, phase, timeout=900, *, purpose="phase", attempt_id="", images=None, tries=1,
+                  log=None, scanner=None):
         """``images``: ``{"note": text, "items": [(media type, bytes)]}`` when approved designs
         go with this call (T-28 4/4); None keeps the request exactly as before. ``tries``: sends
         allowed for a request the server refused as temporary (T-38); 1 for callers that cannot
@@ -248,9 +259,9 @@ class ApiRunnerAdapter:
         raw = json.dumps(body, ensure_ascii=False).encode()
         if len(raw) > LIMIT and images is not None and images["items"]:
             # Too large with the images: leave them out from the end, saying so in the note.
-            return self.generate(
+            return self._generate(
                 prompt, task, phase, timeout, purpose=purpose, attempt_id=attempt_id, images=images["fewer"](),
-                tries=tries, log=log,
+                tries=tries, log=log, scanner=scanner,
             )
         if len(raw) > LIMIT:
             raise DomainError(ErrorCode.INVALID_INPUT, "AI 요청 크기를 줄여주세요.")
@@ -264,7 +275,7 @@ class ApiRunnerAdapter:
             # Per-call state, never on the adapter: one adapter may serve calls at the same time
             # (a cross-check beside the main call).
             started = self.clock()
-            state = {"payload": None, "failed": True, "retry": None, "sent": True}
+            state = {"payload": None, "failed": True, "retry": None, "sent": True, "scanner": scanner}
             _note(log, f"AI API 요청 보냄 ({self.provider}, 모델 {selection.get('model', '')}, {number}/{tries}회)")
             try:
                 with _Heartbeat(log, self.heartbeat_seconds, self.clock, started, deadline):
@@ -348,6 +359,7 @@ class ApiRunnerAdapter:
             raise DomainError(
                 ErrorCode.INVALID_INPUT, "AI API가 올바른 JSON을 반환하지 않았습니다."
             ) from None
+        _answer_checked(state.get("scanner"), payload, self.provider)  # before a cut or refused answer is judged
         text, usage = self.decode(payload)
         state["failed"] = False
         return PhaseResult(text, self.provider, usage, selection, usage_detail=self.detail(payload, selection))
@@ -558,7 +570,11 @@ class ApiRunnerAdapter:
             # step before sending, on the final text, so the cached part is masked too.
             # Project skills' reference files go inline: this runner cannot open files (T-75).
             context = skill_references.inline_for_api(request.context, skill_references.cache())
-            prompt = outbound_text(cacheable(context), self.mask_secrets)
+            # The list is read once, after the references are read in: what is withheld and what
+            # is masked agree, and a value registered meanwhile is masked too (T-173). The decoys
+            # too, with the scanner of this call from the same read (T-193).
+            masks, snap = self.mask_secrets, honeytokens.snapshot()
+            prompt = outbound_text(cacheable(design_criteria.withheld_in(context, (*masks, *snap[0]), masks)), masks)
         except OutboundCollision:
             raise DomainError(
                 ErrorCode.POLICY_VIOLATION, "비밀값을 가리면 보낼 내용의 항목 이름이 겹쳐 AI에 보내지 않았습니다."
@@ -567,6 +583,7 @@ class ApiRunnerAdapter:
             prompt, request.task.definition, request.phase_id, request.timeout_seconds,
             purpose=getattr(request, "purpose", "phase"), attempt_id=getattr(request, "attempt_id", ""),
             images=self.design_images(request.context), tries=api_retry.MAX_TRIES, log=self._live_log(request),
+            snapshot=snap,
         )
 
     def _live_log(self, request):
@@ -640,6 +657,48 @@ class ApiRunnerAdapter:
             }
 
         return build(chosen, skipped)
+
+
+def _decoys_masked(scanner, prompt, images, log):
+    """What is sent with every decoy value masked, the detection recorded and the rotation booked
+    (sent masked, never refused: T-143 D11). The image note of every smaller retry too."""
+    if scanner is None:
+        return prompt, images
+    prompt, hit = scanner.mask(prompt)
+    hits = [hit]
+    if images is not None:
+        note, found = scanner.mask(images["note"])
+        hits.append(found)
+        fewer = images["fewer"]
+        images = dict(images, note=note, fewer=lambda: _decoys_masked(scanner, "", fewer(), None)[1])
+    first = chosen(hits)  # a current value books the rotation, whichever matched first
+    if first is not None:
+        honeytokens.record_trip("outbound", first.place, first.generation)
+        seen(first, "outbound")
+        _note(log, OUTBOUND)
+    return prompt, images
+
+
+def _answer_checked(scanner, payload, tool):
+    """Every text the server returned, also of an answer cut short or refused: a decoy value
+    there stops the call before anything else is judged (T-143 ⑥(b))."""
+    if scanner is None:
+        return
+    hit = chosen(scanner.check(text) for text in _texts(payload))
+    if hit is not None:
+        honeytokens.record_trip("answer", hit.place, hit.generation)
+        raise HoneytokenTripped(hit, stream="answer", tool=tool)
+
+
+def _texts(value):
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for item in value.values():
+            yield from _texts(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from _texts(item)
 
 
 def _b64(data):

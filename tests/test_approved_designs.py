@@ -435,6 +435,7 @@ def test_condition_routes_on_the_computed_value():
 
 # backup ------------------------------------------------------------------------------------
 
+from conftest import browser_timeout
 from test_integrated_backup import artifacts, workspace  # noqa: F401
 
 
@@ -520,9 +521,10 @@ def test_backup_refuses_changed_approvals(workspace, tmp_path, fault):  # noqa: 
         names = [e["path"] for e in backup.inspect_bundle(tmp_path / "ok.zip")["manifest"]["artifacts"]]
         assert sum("/design-assets/" in n for n in names) == 1
         return
-    expected = {"record": "digest or provenance", "asset": "differs from its name", "missing": "missing", "provenance": "source provenance", "oversize": "size limit", "profile": "project uses is missing"}[fault]
-    with pytest.raises(DomainError, match=expected):
+    expected = {"record": "해시나 출처 기록이 다릅니다", "asset": r"이름\(해시\)과 다릅니다", "missing": "승인된 디자인 파일이 없습니다", "provenance": "원본 출처 기록", "oversize": "크기 한도", "profile": "프로젝트가 쓰는 승인된 디자인이 없습니다"}[fault]
+    with pytest.raises(DomainError, match=expected) as refused:
         backup.create_bundle(workspace, tmp_path / "bad.zip")
+    assert refused.value.code == ErrorCode.POLICY_VIOLATION
 
 
 def test_restore_refuses_tampered_or_extra_assets(workspace, tmp_path):  # noqa: F811
@@ -544,7 +546,7 @@ def test_restore_refuses_tampered_or_extra_assets(workspace, tmp_path):  # noqa:
                 entry.update(size=len(files[name]), sha256=hashlib.sha256(files[name]).hexdigest())
         manifest["artifacts"] = [e for e in manifest["entries"] if e["path"].startswith(tuple(p for p in (".agent-dev/design-references/", ".agent-dev/integration-artifacts/", ".agent-dev/design-approvals/", ".agent-dev/design-assets/")))]
 
-    with pytest.raises(DomainError, match="differs from its name"):
+    with pytest.raises(DomainError, match=r"이름\(해시\)과 다릅니다"):
         backup.restore_bundle(rewrite(archive, tmp_path / "tampered.zip", tamper), tmp_path / "out1")
     extra = design_assets.save(tmp_path / "x", PNG + b"extra", "screenshot")
     extra_name = ".agent-dev/design-assets/" + extra["name"]
@@ -557,7 +559,7 @@ def test_restore_refuses_tampered_or_extra_assets(workspace, tmp_path):  # noqa:
         manifest["entries"].append(entry)
         manifest["artifacts"].append(entry)
 
-    with pytest.raises(DomainError, match="no approval refers to"):
+    with pytest.raises(DomainError, match="어떤 승인도 가리키지 않는"):
         backup.restore_bundle(rewrite(archive, tmp_path / "extra.zip", add_extra), tmp_path / "out2")
 
 
@@ -621,7 +623,7 @@ def test_approved_designs_in_a_real_browser(workspace):  # noqa: F811
         result = subprocess.run(
             ["node", str(Path(__file__).with_name("approved_designs_browser.cjs")), module, executable,
              f"http://127.0.0.1:{server.server_port}"],
-            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180, check=False,
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=browser_timeout(180), check=False,
         )  # fmt: skip
     finally:
         server.shutdown()

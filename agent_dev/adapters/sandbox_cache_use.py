@@ -9,6 +9,8 @@ and whatever a command does to its own hold (unlock, close) never touches the ot
 are hidden inside the isolation (no command can take another project's lock). A clear takes it
 exclusively without waiting and is refused while any command holds it; a command starting during
 a clear waits for it, then prepares the cache again. Nothing here runs a process.
+
+An MCP server records its cache once it holds it (``then``, sandbox_env.note_mcp, T-125 1b).
 """
 
 import os
@@ -20,6 +22,13 @@ if sys.platform != "win32":  # Windows: nothing runs isolated, nothing to hold
 
 WAIT = 30.0  # a clear holds it only while it removes the folders
 BUSY = "격리 캐시를 비우는 중이라 실행하지 않았습니다. 잠시 뒤 다시 실행하세요."
+
+
+class Busy(OSError):
+    """DevRoster's own sentence, shown as is (public_failure.own_sentence reads the mark; this
+    module imports nothing of DevRoster: the supervisor loads it alone)."""
+
+    OWN_SENTENCE = True
 
 
 def lock_path(cache_root, key) -> str:
@@ -44,8 +53,9 @@ def _open(lock) -> int:
     return os.open(lock, os.O_RDONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0), 0o600)
 
 
-def hold_shared(lock, wait=WAIT):
-    """For a command: the lock held shared (waiting for a clear to finish), or OSError (BUSY)."""
+def hold_shared(lock, wait=WAIT, then=None):
+    """For a command: the lock held shared (waiting for a clear to finish), or OSError (BUSY).
+    ``then()`` runs once it is held (an MCP server's cache recorded, T-125); its failure lets it go."""
     if sys.platform == "win32":
         return Hold(-1)
     fd = _open(lock)
@@ -54,10 +64,12 @@ def hold_shared(lock, wait=WAIT):
         while True:
             try:
                 fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                if then is not None:
+                    then()
                 return Hold(fd, lock)
             except BlockingIOError:
                 if time.monotonic() > deadline:
-                    raise OSError(BUSY) from None
+                    raise Busy(BUSY) from None
                 time.sleep(0.05)
     except BaseException:
         os.close(fd)

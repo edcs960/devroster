@@ -25,10 +25,10 @@ def parse_task_status(value: str) -> TaskStatus:
     retain the original legacy record; this projection cannot round-trip it.
     """
     if not isinstance(value, str):
-        raise DomainError(ErrorCode.INVALID_INPUT, "Task status must be a string.")
+        raise DomainError(ErrorCode.INVALID_INPUT, "작업 상태는 문자열이어야 합니다.")
     if value in LEGACY_TASK_STATUSES:
         return LEGACY_TASK_STATUSES[value]
     try:
         return TaskStatus(value)
     except ValueError:
-        raise DomainError(ErrorCode.INVALID_INPUT, "Unknown task status.") from None
+        raise DomainError(ErrorCode.INVALID_INPUT, "알 수 없는 작업 상태입니다.") from None

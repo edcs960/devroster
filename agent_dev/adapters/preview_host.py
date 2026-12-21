@@ -15,20 +15,18 @@ import http.client
 import json
 import os
 import re
-import shutil
 import socket
 import subprocess
-import sys
 import tempfile
 import threading
 import time
-from importlib.resources import files
 from pathlib import Path
 from typing import NoReturn
 
 from agent_dev.adapters import development_review as review
-from agent_dev.adapters import sandbox_cache_use
-from agent_dev.adapters.preview_config import LOOPBACK, SERVICE_KEYS, normalize_services  # noqa: F401 - kept importable here
+from agent_dev.adapters import launchd_watch, preview_capture, preview_config, sandbox_cache_use
+from agent_dev.adapters.preview_capture import BROWSER_KEYS, browser_config  # noqa: F401 - kept importable here (T-194)
+from agent_dev.adapters.preview_config import normalize_services, refuse_screen_ports
 from agent_dev.adapters.state.sqlite.store import identifier
 from agent_dev.domain import console_text, exec_policy
 from agent_dev.domain.content import content_digest, digest
@@ -37,7 +35,6 @@ from agent_dev.domain.errors import DomainError, ErrorCode
 LEASE_TTL = 30.0
 MAX_CAPTURES = 50
 MAX_ELEMENTS = 200
-BROWSER_KEYS = ("DEVROSTER_PLAYWRIGHT_MODULE", "DEVROSTER_BROWSER_EXECUTABLE")
 IDLE_MESSAGE = "미리보기 기능을 30분 동안 쓰지 않아 이 화면이 시작한 서비스를 종료했습니다."
 ENDING_WAIT = 20.0
 _OWNED: dict[str, dict] = {}
@@ -119,8 +116,7 @@ def _public_service(service):
 
 def prepare(context: PreviewContext, payload, agent_port):
     service = context.service(payload.get("service"))
-    if service["port"] == agent_port:
-        fail("미리보기 서비스는 DevRoster 화면과 다른 포트를 사용해야 합니다.")
+    refuse_screen_ports(service, agent_port)
     return {
         "service": _public_service(service),
         "confirm_digest": _confirm(context, service),
@@ -226,19 +222,19 @@ def _wait_ending(origin):
 
 
 def start(context: PreviewContext, payload, agent_port, owner):
-    from agent_dev.adapters import process_guard
+    from agent_dev.adapters.bounded_process import supervisor_python
     from agent_dev.adapters.state.sqlite.safety import ExecutionSafety
 
     service = context.service(payload.get("service"))
     mode = payload.get("mode", "connect")
     if mode not in {"connect", "launch"}:
         fail("연결 방식을 확인해주세요.")
-    if service["port"] == agent_port:
-        fail("미리보기 서비스는 DevRoster 화면과 다른 포트를 사용해야 합니다.")
+    refuse_screen_ports(service, agent_port)
     if payload.get("confirm_digest") != _confirm(context, service):
         fail("확인한 실행 정보가 바뀌었습니다. 다시 준비해주세요.", ErrorCode.STALE_VERSION)
     context.store.assert_change_allowed(context.task_id)
     session_id, lease, guard, stop, safety, notes, held = identifier(), None, None, None, None, [], None
+    watch_run = launchd_watch.NOT_WATCHED  # the launchd override watch of this run (T-197)
     if mode == "launch":
         from agent_dev.adapters import workspace_trust
 
@@ -252,7 +248,9 @@ def start(context: PreviewContext, payload, agent_port, owner):
             fail("실행 폴더가 작업 저장소 안에 없습니다.", ErrorCode.POLICY_VIOLATION)
         safety = ExecutionSafety(context.store)
         lease = safety.acquire(f"preview:{context.task_id}:{service['id']}", session_id, LEASE_TTL)
+        stop = threading.Event()  # kept from here on: preparing the isolation may outlast it (T-206)
         try:
+            threading.Thread(target=_heartbeat, args=(safety, lease, stop, session_id), daemon=True).start()
             from agent_dev.adapters import gate_sandbox
 
             env = _environment(context, service)
@@ -263,12 +261,14 @@ def start(context: PreviewContext, payload, agent_port, owner):
                                            resolved.get("repositories", {}), kind="preview")(True, 0)  # fmt: skip
             wrapped = gate_sandbox.wrap(service["argv"], spec, env=env, cwd=cwd)
             held = wrapped  # let go on any failure below
+            preview_config.refuse_bound_ports(service, spec.bind_refused if wrapped.isolation.get("tool") == "sandbox-exec" else ())  # T-199 S1: where the bind is refused
+            watch_run = launchd_watch.begin("preview", isolated=wrapped.isolation.get("state") == "isolated")
             # Left out of the isolation, and why (T-111); masked: a link's name may be a registered value.
             argv, notes = wrapped.argv, [context.public(str(n)) for n in wrapped.isolation.get("notes", [])]
+            safety.heartbeat(lease, LEASE_TTL)  # still this start's, or nothing starts
             guard = subprocess.Popen(
                 [
-                    sys.executable,
-                    process_guard.__file__,
+                    *supervisor_python(),
                     "--parent",
                     str(os.getpid()),
                     "--db",
@@ -288,14 +288,17 @@ def start(context: PreviewContext, payload, agent_port, owner):
                 # The guard holds the project cache until the service is gone, DevRoster dead or not (T-111).
                 start_new_session=os.name != "nt", pass_fds=held.fds if held is not None else (),
             )
-        except (OSError, DomainError):
-            safety.release(lease)
-            held.release() if held is not None else None
+            # The project cache held until the service and its guard are gone (T-111); the watch ends then too.
+            threading.Thread(target=launchd_watch.end_when_gone, args=(guard, watch_run, held.release), daemon=True).start()
+        except BaseException:  # the watch ends however starting failed (an interrupt included)
+            stop.set()
+            watch_run.end()
+            try:
+                safety.release(lease)  # a guard already started ends with it
+            finally:
+                if guard is None and held is not None:  # nothing started: nothing stays held
+                    held.release()
             raise
-        if held is not None:  # the project cache held in use until the service and its guard are gone (T-111)
-            threading.Thread(target=sandbox_cache_use.release_when_gone, args=(guard, held.release), daemon=True).start()
-        stop = threading.Event()
-        threading.Thread(target=_heartbeat, args=(safety, lease, stop, session_id), daemon=True).start()
         deadline = time.monotonic() + service["startup_timeout"]
         ready, reason = False, "시작 대기 시간이 지났습니다."
         while time.monotonic() < deadline:
@@ -451,19 +454,6 @@ def _release(session_id):
             owned["touched"] = _now()
 
 
-def browser_config(context):
-    from agent_dev.adapters.environment import read_environment
-
-    values = dict(read_environment(context.config_root, keys=list(BROWSER_KEYS)))
-    module, executable = (os.environ.get(k) or values.get(k, "") for k in BROWSER_KEYS)
-    node = shutil.which("node")
-    if not module or not executable or not node:
-        return None
-    if not Path(module).is_dir() or not Path(executable).is_file():
-        return None
-    return {"module": module, "executable": executable, "node": node}
-
-
 def _manifests(context):
     if not context.capture_dir.is_dir():
         return []
@@ -489,7 +479,7 @@ def _current_captures(context, source):
     }
 
 
-def capture(context: PreviewContext, payload):
+def capture(context: PreviewContext, payload, agent_port: int):
     session_id, generation = payload.get("session_id"), payload.get("generation")
     path, viewport = payload.get("path", "/"), payload.get("viewport", {"width": 1280, "height": 800})
     if not isinstance(path, str) or not path.startswith("/") or path.startswith("//") or len(path) > 500 or any(c in path for c in "\\\r\n"):
@@ -505,33 +495,27 @@ def capture(context: PreviewContext, payload):
         fail("화면 크기는 320–1920 × 320–2000입니다.")
     session = _session(context, session_id, generation, hold=True)
     try:  # a running capture keeps the launched service from ending as idle
-        return _capture(context, session, path, viewport)
+        return _capture(context, session, path, viewport, agent_port)
     finally:
         _release(session_id)
 
 
-def _capture(context, session, path, viewport):
+def _capture(context, session, path, viewport, agent_port):
     service = next((s for s in context.services.values() if _origin(s) == session["origin"]), None)
     if service is None:
         fail("세션의 서비스 등록이 바뀌었습니다. 다시 연결해주세요.", ErrorCode.STALE_VERSION)
     context.store.assert_change_allowed(context.task_id)
+    refuse_screen_ports(service)  # an old snapshot's ports, before anything connects (T-182 D11)
     ready, reason = _ready(service)
     if not ready:
         fail("서비스 상태를 확인하지 못했습니다: " + reason, ErrorCode.STALE_VERSION)
-    config = browser_config(context)
-    if config is None:
-        return {
-            "available": False,
-            "reason": "설치된 브라우저 실행기가 설정되지 않았습니다. 프로젝트 환경변수 "
-            + " / ".join(BROWSER_KEYS)
-            + "에 설치된 Playwright 모듈 폴더와 Chrome 실행파일을 등록하면 화면을 캡처할 수 있습니다. 자동 설치는 하지 않습니다.",
-        }
+    config = preview_capture.browser_config(context)  # judged on every capture (T-194 D11)
+    if not config["available"]:
+        return {"available": False, "reason": config["reason"]}
     context.capture_dir.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=context.capture_dir) as folder:
         shot = Path(folder) / "shot.png"
         request = {
-            "module": config["module"],
-            "executable": config["executable"],
             "origin": session["origin"],
             "url": session["origin"] + path,
             "allowed_origins": service["allowed_origins"],
@@ -539,26 +523,14 @@ def _capture(context, session, path, viewport):
             "screenshot": str(shot),
             "timeout_ms": 20000,
             "max_elements": MAX_ELEMENTS,
+            "relay": preview_capture.relay_ports(agent_port),
         }
-        worker = files("agent_dev.adapters").joinpath("preview_worker.cjs")
         try:
-            result = subprocess.run(
-                [config["node"], str(worker)],
-                input=json.dumps(request),
-                capture_output=True,
-                text=True, encoding="utf-8", errors="replace",
-                timeout=60,
-                check=False,
-            )
+            returncode, output = preview_capture.run_worker(config, request)
         except subprocess.TimeoutExpired:
             fail("화면 캡처 시간이 초과되었습니다.", ErrorCode.CAPABILITY_UNAVAILABLE)
-        output: dict = {"error": "worker"}
-        try:
-            output = json.loads(result.stdout.strip().splitlines()[-1])
-        except (ValueError, IndexError):
-            pass
-        if result.returncode or output.get("error") or not shot.is_file():
-            fail("화면을 캡처하지 못했습니다: " + str(output.get("error", "브라우저 오류")), ErrorCode.CAPABILITY_UNAVAILABLE)
+        if why := preview_capture.worker_failure(returncode, output, shot.is_file(), root=context.config_root):
+            fail(why, ErrorCode.CAPABILITY_UNAVAILABLE)  # T-194 D15: codes in Korean, the worker's text in the log
         image = shot.read_bytes()
     capture_id = identifier()
     elements = [
@@ -702,7 +674,7 @@ def bootstrap(context: PreviewContext, agent_port):
             | ({"design": compared[d["id"]]} if d["id"] in compared else {})
             for d in decisions
         ],
-        "browser_available": browser_config(context) is not None,
+        **preview_capture.browser_state(context),
         "source_digest": source,
     }
 

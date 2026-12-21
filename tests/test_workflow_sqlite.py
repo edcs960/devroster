@@ -218,6 +218,21 @@ def test_bounded_reentry(repository, tmp_path):
         assert flow.execute("T1", lease)["reason"] == "REENTRY_EXHAUSTED"
     assert runner.calls == 2
     assert repository.db.rows("SELECT * FROM findings")[0]["retries"] == 1
+    # T-170: the spent budget is tied to its finding and reported.
+    from agent_dev.adapters import blocked_report
+
+    got = blocked_report.load(repository.db, "T1")
+    assert got["cause"] == "reentry_spent" and got["target"] == "developer" and got["rows_total"] == 2
+
+
+def test_a_lost_lease_in_a_linear_reentry_is_not_a_spent_budget(repository, tmp_path, monkeypatch):
+    issue = '```json\n{"handoff_status":"issue","issue_type":"bug","root_cause":"x","reentry_step_id":"developer"}\n```'
+    flow, _ = coordinator(repository, tmp_path, [issue, issue])
+    monkeypatch.setattr(repository, "reenter", lambda *a, **k: (_ for _ in ()).throw(DomainError(ErrorCode.LEASE_CONFLICT, "lost")))
+    with ExecutionSafety(repository).lease("task:T1") as lease:
+        assert flow.execute("T1", lease)["reason"] == "REENTRY_EXHAUSTED"  # the outcome is unchanged
+    kinds = [r["kind"] for r in repository.db.rows("SELECT kind FROM events WHERE aggregate_id='T1'")]
+    assert "ExecutionBlocked" not in kinds and "ExecutionBlockLinked" not in kinds
 
 
 def issue(issue_type="implementation", root_cause="bad result", target="developer"):
@@ -320,6 +335,12 @@ def test_a_linear_hook_failing_the_same_way_gets_one_note_then_stops(repository,
     assert seen == [False, False, True]  # the note goes with the third try only
     blocked = repository.db.rows("SELECT payload_json FROM events WHERE aggregate_id='T3' AND kind='ExecutionBlocked'")
     assert json.loads(blocked[-1]["payload_json"])["reason"] == "UNCHANGED_RETRY"
+    from agent_dev.adapters import blocked_report  # T-170
+
+    assert json.loads(blocked[-1]["payload_json"])["cause"] == "repeat_stop"
+    got = blocked_report.load(repository.db, "T3")
+    assert got["target"] == "developer" and [r["verdict"] for r in got["rows"]] == ["retry", "note", "stop"]
+    assert {r["files_scope"] for r in got["rows"]} == {"unknown"}  # a linear run records no role result
 
 
 def test_a_linear_hook_failing_the_same_way_after_real_changes_stops_as_repeated(repository, tmp_path):

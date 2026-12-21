@@ -15,7 +15,7 @@ from agent_dev.adapters.task_queries import TaskQueries
 from agent_dev.adapters.workflow_runtime import WorkflowRuntime
 
 
-def make(tmp_path, graph=None, skills=True):
+def make(tmp_path, graph=None, skills=True, body="본문"):
     """A task approved with one project skill (with a reference file); the work folder is the
     ``source`` repository's worktree."""
     source = tmp_path / "source"
@@ -28,7 +28,7 @@ def make(tmp_path, graph=None, skills=True):
     (root / "config").mkdir(parents=True)
     (root / "config/runtime.json").write_text(json.dumps({"orchestrator_v2": {"execute": True}}), encoding="utf-8")
     if skills:
-        skill(root, "style", "코드 스타일", "", "본문", references=[("naming.md", "# 이름\n복수형\n")])
+        skill(root, "style", "코드 스타일", "", body, references=[("naming.md", "# 이름\n복수형\n")])
     runtime = WorkflowRuntime(root)
     runtime.store.register_project("P", "Project", {
         "repositories": {"source": {"path": str(source), "allowed_paths": ["source.txt", ".ai/skills/**"]}},
@@ -143,6 +143,52 @@ def test_a_rebuild_never_writes_a_value_registered_after_approval(tmp_path, monk
     assert runtime.execute("T", "run-1", runner=runner)["state"] == "blocked" and runner.calls == []
     project = skill_references.cache() / "project"
     assert not project.exists() or not [p for p in project.rglob("naming.md")]  # nothing written, not even staged
+
+
+def test_a_copy_approved_before_a_key_format_was_known_stops_then_goes_on_without_it(tmp_path, monkeypatch):
+    """T-133: a skill approved by an older version whose body holds a key in a format masked
+    now is not handed to the AI CLI; the run stops before any call and a resume goes on
+    without that skill."""
+    from agent_dev.domain import content
+
+    with monkeypatch.context() as patch:
+        patch.setattr(content, "_SECRET_TEXT", content._STORED_TEXT)  # as an earlier version masked
+        runtime = make(tmp_path, body="키 " + "AKIA" + "QWERTYUIOPASDFGH")
+    item = runtime.store.snapshot("T")["resolved"]["project_skills"]["items"]["style"]
+    assert not skill_references.usable(item, skill_references.cache())
+    runner = Runner()
+    assert runtime.execute("T", "run-1", runner=runner)["state"] == "blocked" and runner.calls == []
+    assert "SKILL_UNAVAILABLE" in reasons(runtime)
+    assert runtime.execute("T", "run-2", runner=runner)["state"] != "blocked"
+    context = json.loads(runtime.artifacts.context("T", "developer"))
+    assert all(s["name"] != "style" for s in context.get("project_skills", []))
+
+
+def test_backup_and_restore_still_work_for_data_stored_before_a_key_format_was_known(tmp_path, monkeypatch):
+    """T-133: rows an earlier version stored hold keys in formats it did not mask; backing up
+    that workspace and restoring a bundle made before the upgrade are not refused for it."""
+    from agent_dev.adapters import backup
+    from agent_dev.domain import content
+
+    with monkeypatch.context() as patch:
+        patch.setattr(content, "_SECRET_TEXT", content._STORED_TEXT)
+        make(tmp_path, body="키 " + "AKIA" + "QWERTYUIOPASDFGH")
+        backup.create_bundle(tmp_path / "app", tmp_path / "before.zip")
+    backup.create_bundle(tmp_path / "app", tmp_path / "after.zip")
+    backup.restore_bundle(tmp_path / "before.zip", tmp_path / "restored")
+    assert (tmp_path / "restored").is_dir()
+
+
+def test_backup_checks_still_refuse_the_earlier_formats_but_not_the_newer_ones():
+    """T-153: the backup check keeps exactly the formats masked before T-133."""
+    from agent_dev.adapters import backup
+    from agent_dev.domain import content
+
+    assert content._EARLIER_FORMATS == (r"sk-[A-Za-z0-9_-]{12,}", r"gh[pousr]_[A-Za-z0-9_]{12,}")
+    assert backup.changed_secret("token sk-" + "proj-ABCDEFGHIJKLMNOP", ())
+    assert backup.changed_secret(json.dumps({"k": "ghp_" + "ABCDEFGHIJKLMNOPQRST"}), ())
+    assert not backup.changed_secret("key " + "AKIA" + "QWERTYUIOPASDFGH", ())
+    assert backup.changed_secret("registered-value-123", ("registered-value-123",))
 
 
 def test_old_snapshots_are_never_checked(tmp_path, monkeypatch):

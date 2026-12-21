@@ -6,6 +6,7 @@ const assert = require('node:assert/strict');
 const path = require('node:path');
 const [base, workspaceRoot, otherRoot, moveParent, modulePath, executable] = process.argv.slice(2);
 const {chromium} = require(modulePath);
+const {settled, settleViewport, overflowReport, readBy, WAIT} = require('./browser_sync.cjs');
 
 const status = async (page, id, pattern) => {
   await page.waitForFunction(([id, source]) => new RegExp(source).test(document.getElementById(id).textContent), [id, pattern.source]);
@@ -18,7 +19,7 @@ const selected = page => page.evaluate(() => document.querySelector('#settings-t
   try {
     const context = await browser.newContext({viewport: {width: 1440, height: 1000}, reducedMotion: 'reduce'});
     const page = await context.newPage();
-    page.setDefaultTimeout(10000);
+    page.setDefaultTimeout(WAIT);
     const errors = [];
     page.on('pageerror', e => errors.push(e.message));
     // The conflict (409) and the stale storage check (400) are provoked on purpose; the browser logs them.
@@ -98,13 +99,25 @@ const selected = page => page.evaluate(() => document.querySelector('#settings-t
     // Late responses: switch A -> B -> A while B's effective values are slow; A must stay shown.
     let releaseSlow;
     const slow = new Promise(resolve => { releaseSlow = resolve; });
-    await page.route('**/api/settings/effective?root=' + encodeURIComponent(otherRoot), async route => { await slow; await route.continue(); });
+    // B's late answer carries a revision A never has, so B's values drawn under A's name show up.
+    await page.route('**/api/settings/effective?root=' + encodeURIComponent(otherRoot), async route => {
+      await slow;
+      const response = await route.fetch();
+      await route.fulfill({response, json: {...(await response.json()), project_revision: 987654}});
+    });
     await page.locator('#apply-target').selectOption(otherRoot);
+    // A's own answer comes first and is drawn; only then is B's late one let go. (A's name alone is
+    // still on screen from before, so it does not prove A's second answer arrived.)
+    const backToA = await readBy(page, '/api/settings/effective?root=' + encodeURIComponent(workspaceRoot));
     await page.locator('#apply-target').selectOption(workspaceRoot);
+    await backToA.done();
     await page.waitForFunction(root => document.getElementById('effective-project').textContent.includes(root), workspaceRoot);
+    // Known, not guessed: the page has read B's late answer (and dropped it) before A is checked.
+    const lateRead = await readBy(page, '/api/settings/effective?root=' + encodeURIComponent(otherRoot));
     releaseSlow();
-    await page.waitForTimeout(300);
+    await lateRead.done();
     assert.match(await page.locator('#effective-project').textContent(), new RegExp(workspaceRoot.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+    assert.doesNotMatch(await page.locator('#effective-revision').textContent(), /987654/);
     await page.unroute('**/api/settings/effective?root=' + encodeURIComponent(otherRoot));
 
     // Edits stay with their target: an edit on A survives a visit to B.
@@ -143,8 +156,9 @@ const selected = page => page.evaluate(() => document.querySelector('#settings-t
     await page.locator('#apply-preview').click();
     await page.locator('#apply-target').selectOption(otherRoot);
     await page.waitForFunction(root => document.getElementById('effective-project').textContent.includes(root), otherRoot);
+    const crossRead = await readBy(page, '/api/settings/apply-global/preview');
     releaseCross();
-    await page.waitForTimeout(300);
+    await crossRead.done();
     assert.equal(await page.locator('#apply-global').isDisabled(), true);
     assert.equal(await page.locator('#apply-preview-result').isHidden(), true);
     await page.locator('#apply-target').selectOption(workspaceRoot);
@@ -220,8 +234,9 @@ const selected = page => page.evaluate(() => document.querySelector('#settings-t
     await page.locator('#move-destination').fill(path.join(moveParent, 'moved'));
     await page.locator('#move-plan').click();
     await status(page, 'move-status', /통과했습니다/);
+    const oldRead = await readBy(page, '/api/settings/storage/plan');
     releaseOld();
-    await page.waitForTimeout(300);
+    await oldRead.done();
     assert.match(await page.locator('#move-status').textContent(), /통과했습니다/);
     assert.equal(await page.locator('#move-apply').isDisabled(), false);
     await page.unroute('**/api/settings/storage/plan');
@@ -244,12 +259,13 @@ const selected = page => page.evaluate(() => document.querySelector('#settings-t
     assert.match(await page.locator('#move-status').textContent(), /다시 사전 점검/);
 
     for (const width of [1440, 1024, 768, 390]) {
-      await page.setViewportSize({width, height: 900});
+      await settleViewport(page, width, 900);
       for (const tab of ['common-tab', 'maintenance-tab']) {
         await page.locator('#' + tab).click();
-        await page.waitForTimeout(60);
-        const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
-        assert.ok(overflow <= 0, `no horizontal overflow at ${width}px on ${tab} (${overflow})`);
+        await page.waitForFunction(id => document.getElementById(id).getAttribute('aria-selected') === 'true', tab);
+        await settled(page);
+        const report = await overflowReport(page);
+        assert.equal(report, '', `horizontal overflow at ${width}px on ${tab}: ${report}`);
       }
     }
     assert.deepEqual(errors, []);

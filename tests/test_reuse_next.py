@@ -15,6 +15,7 @@ from agent_dev.adapters.workflow_runtime import WorkflowRuntime
 from agent_dev.adapters.workspace import initialize
 from agent_dev.domain.content import content_digest
 from agent_dev.domain.contracts import PhaseResult
+from agent_dev.domain.control_format import NOT_ONE_BLOCK
 from agent_dev.domain.errors import DomainError, ErrorCode
 from agent_dev.domain.execution_limits import limits, safe_usage
 from agent_dev.runners.usage import claude_result, codex_usage
@@ -426,7 +427,7 @@ def test_parse_failure_has_safe_public_diagnostic(workspace):
 
     result = runtime.execute("T", "malformed", runner=Malformed())
     assert result["state"] == "blocked"
-    assert result["reason"] == "Exactly one Harness Control block required."
+    assert result["reason"] == NOT_ONE_BLOCK
     assert runtime.store.db.rows("SELECT kind FROM events WHERE kind='ExecutionBlocked'")
 
 

@@ -6,20 +6,28 @@ same whether Claude, Codex, Gemini or an API model did the work. Three moments b
 failure (after_edit, before_verify, before_publish); the rest only record their result.
 
 A repository can carry anyone's hooks, so nothing runs until the local user approves the
-exact content: the digest of the whole `.ai/hooks` folder (hooks.json and its scripts). A
+exact content: the digest of every file in the `.ai/hooks` folder (hooks.json and its scripts). A
 changed folder needs a new approval before a task can be approved, and a folder that changes
 after approval does not run.
 """
 
 from __future__ import annotations
 
+import contextlib
+import hashlib
 import json
+import ntpath
+import os
+import stat
 import subprocess
 import time
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
+from agent_dev.adapters import honeytoken_checks, launchd_watch, sandbox_settings
+from agent_dev.adapters.source_explorer import redirects
 from agent_dev.domain.content import redact
 from agent_dev.domain.errors import DomainError, ErrorCode
+from agent_dev.domain.failure_repeat import shown_tail
 
 HOOKS_DIR = ".ai/hooks"
 HOOKS_FILE = ".ai/hooks/hooks.json"
@@ -40,7 +48,16 @@ MAX_FILE_BYTES = 64 * 1024
 MAX_HOOKS_PER_EVENT = 10
 DEFAULT_TIMEOUT = 120
 MAX_TIMEOUT = 600
+LOCAL_PORTS_DIGEST = "local_ports-v1:"  # T-199 D17
+UNAPPROVED = (
+    "프로젝트 훅(.ai/hooks)이 아직 승인되지 않았거나 승인 후 바뀌었습니다. "
+    "프로젝트 설정 > AI 지침 > 프로젝트 훅에서 내용을 확인하고 승인해주세요."
+)
+UNREADABLE = ".ai/hooks의 폴더나 파일을 읽지 못했습니다. 읽기 권한을 확인해주세요."
+WINDOWS_NAMES = os.name == "nt"  # tests switch this on elsewhere
 OUTPUT_TAIL = 4000
+# A failed row of these moments carries its repeat basis (T-200 D4): only after_edit failures are keyed.
+REPEAT_EVENTS = ("after_edit",)
 # Only what a build tool needs to start; secrets and provider keys are never passed on.
 
 
@@ -48,34 +65,106 @@ def _fail(message: str) -> DomainError:
     return DomainError(ErrorCode.INVALID_INPUT, message)
 
 
-def _digest(root: Path) -> str:
-    from agent_dev.adapters.skill_store import tree_digest
+def _renamed_on_windows(name: str) -> bool:
+    """Whether Windows opens this name as another file: `a.txt.` is read as `a.txt`, `NUL` as a device."""
+    reserved = getattr(ntpath, "isreserved", None)  # Python 3.13+
+    return name != name.rstrip(". ") or (reserved(name) if reserved else PureWindowsPath(name).is_reserved())
 
-    folder = root / HOOKS_DIR
-    if folder.is_symlink():
-        raise _fail(".ai/hooks 폴더는 심볼릭 링크일 수 없습니다.")
+
+def _order(path):
+    """``tree_digest``'s order; names Windows compares as equal are told apart by their spelling."""
+    return path, path.as_posix()
+
+
+def _read_folder(folder: Path) -> tuple[bytes, dict[str, str], list[str]]:
+    """One reading of the whole hook folder (T-202): (hooks.json, {path: sha256} in digest order, top names).
+
+    Unlike a skill's ``tree_digest`` nothing is left out: a hook can run any file here by name, so a folder
+    that cannot be listed, a link or a pipe is refused instead of skipped. hooks.json is returned as the
+    bytes its row was made from, so what is shown and what is approved are the same reading."""
     try:
-        return tree_digest(folder)
-    except DomainError:
-        raise _fail(".ai/hooks 안에 심볼릭 링크가 있습니다.") from None
+        if redirects(folder.lstat()):
+            raise _fail(".ai/hooks 폴더는 심볼릭 링크나 정션일 수 없습니다.")
+        name = Path(HOOKS_FILE).name
+        files, folders, top = [], [folder], []
+        while folders:
+            current = folders.pop()
+            for item in current.iterdir():
+                item.name.encode()  # a name that is not UTF-8 has no row to stand in
+                if current is folder and item.name.casefold() == name:
+                    top.append(item.name)
+                if WINDOWS_NAMES and _renamed_on_windows(item.name):  # before lstat, which may find nothing there
+                    raise _fail(".ai/hooks 안에 Windows가 다른 파일로 여는 이름(끝의 점·공백, 예약 이름)이 있습니다. 이름을 바꿔주세요.")
+                info = item.lstat()
+                if redirects(info):
+                    raise _fail(".ai/hooks 안에 심볼릭 링크나 정션이 있습니다.")
+                if stat.S_ISDIR(info.st_mode):
+                    folders.append(item)
+                elif stat.S_ISREG(info.st_mode):
+                    files.append(item)
+                else:
+                    raise _fail(".ai/hooks에는 일반 파일과 폴더만 둘 수 있습니다.")
+        shown = name if name in top else top[0] if len(top) == 1 else ""
+        raw, rows = None, {}
+        for item in sorted(files, key=_order):
+            relative = item.relative_to(folder).as_posix()
+            with item.open("rb") as file:
+                if relative != shown:
+                    rows[relative] = hashlib.file_digest(file, "sha256").hexdigest()  # any size, never held whole
+                    continue
+                raw = file.read(MAX_FILE_BYTES + 1)
+            if len(raw) > MAX_FILE_BYTES:
+                raise _fail("hooks.json이 64KiB를 넘습니다.")
+            rows[relative] = hashlib.sha256(raw).hexdigest()
+    except OSError:
+        raise _fail(UNREADABLE) from None
+    except UnicodeEncodeError:
+        raise _fail(".ai/hooks 안에 이름이 UTF-8이 아닌 파일이나 폴더가 있습니다. 이름을 바꿔주세요.") from None
+    if raw is None:
+        raise _fail("hooks.json이 읽는 동안 바뀌었습니다. 다시 열어 확인해주세요.")
+    return raw, rows, top
+
+
+def _digest(raw: bytes, rows: dict[str, str], top: list[str], ports: bool) -> str:
+    """The folder's digest, in the format ``tree_digest`` writes: approvals of ordinary folders still match.
+
+    Hooks with local ports carry their own prefix (T-199 D17) and count hooks.json by its exact name only:
+    another entry spelled the same in another case is refused instead of guessed (T-199, fourth review)."""
+
+    def folded(kept):
+        return hashlib.sha256("\n".join(f"{path}\0{sha}" for path, sha in kept.items()).encode()).hexdigest()
+
+    if not ports:
+        return folded(rows)
+    name = Path(HOOKS_FILE).name
+    if top != [name]:
+        fix = "대소문자만 다르게 쓴 파일을 지워주세요" if name in top else "이름을 소문자로 바꿔주세요"
+        raise _fail(f"로컬 포트를 허용하는 훅 파일의 이름은 정확히 hooks.json이어야 합니다. {fix}.")
+    rest = folded({path: sha for path, sha in rows.items() if path != name})
+    return LOCAL_PORTS_DIGEST + hashlib.sha256(f"{rest}\n{hashlib.sha256(raw).hexdigest()}".encode()).hexdigest()
 
 
 def read_hooks(root) -> dict:
     """{"events": {event: [hook]}, "digest": str}; empty when the project has no hooks."""
-    root = Path(root)
-    path = root / HOOKS_FILE
-    if not path.is_file():
+    path = Path(root) / HOOKS_FILE
+    try:
+        info = path.lstat()
+    except (FileNotFoundError, NotADirectoryError):
         return {"events": {}, "digest": ""}
-    if path.is_symlink():
+    except OSError:  # not "no hooks": that would silently drop the hooks that block a step (T-202)
+        raise _fail(UNREADABLE) from None
+    if redirects(info):
         raise _fail("hooks.json은 심볼릭 링크일 수 없습니다.")
-    raw = path.read_bytes()
-    if len(raw) > MAX_FILE_BYTES:
-        raise _fail("hooks.json이 64KiB를 넘습니다.")
+    if not stat.S_ISREG(info.st_mode):
+        raise _fail("hooks.json은 일반 파일이어야 합니다.")
+    raw, files, top = _read_folder(path.parent)
     try:
         text = raw.decode("utf-8")
         value = json.loads(text)
     except (UnicodeDecodeError, ValueError):
         raise _fail("hooks.json은 UTF-8 JSON이어야 합니다.") from None
+    except RecursionError:
+        raise _fail("hooks.json의 괄호가 너무 깊게 겹쳐 있어 읽을 수 없습니다.") from None
     if redact(text) != text:
         raise _fail("hooks.json에 비밀값으로 보이는 내용이 있습니다. 환경변수 이름만 쓰세요.")
     if not isinstance(value, dict):
@@ -103,11 +192,15 @@ def read_hooks(root) -> dict:
             network = hook.get("network", False)
             if not isinstance(network, bool):
                 raise _fail(f"{event}[{index}]의 network는 true/false입니다.")
+            what = f"{event}[{index}]의 local_ports"  # T-199: the same checks as a verification command's
+            ports = sandbox_settings.checked_ports(hook["local_ports"], network, what) if "local_ports" in hook else ()
             rows.append({"name": str(name)[:80], "run": command, "timeout": timeout,
-                         **({"network": True} if network else {})})  # fmt: skip
+                         **({"network": True} if network else {}), **({"local_ports": list(ports)} if ports else {})})  # fmt: skip
         if rows:
             events[event] = rows
-    return {"events": events, "digest": _digest(root) if events else ""}
+    # T-199 D17: hooks with local_ports are approved again, an approval made before the key was known never covers them
+    marked = any("local_ports" in row for rows in events.values() for row in rows)
+    return {"events": events, "digest": _digest(raw, files, top, marked) if events else ""}
 
 
 def approved_digest(config_root) -> str:
@@ -148,11 +241,7 @@ def snapshot_value(project_root, config_root) -> dict | None:
     if not hooks["events"]:
         return None
     if approved_digest(config_root) != hooks["digest"]:
-        raise DomainError(
-            ErrorCode.APPROVAL_REQUIRED,
-            "프로젝트 훅(.ai/hooks)이 아직 승인되지 않았거나 승인 후 바뀌었습니다. "
-            "프로젝트 설정 > 개발 역할 > 프로젝트 훅에서 내용을 확인하고 승인해주세요.",
-        )
+        raise DomainError(ErrorCode.APPROVAL_REQUIRED, UNAPPROVED)
     return hooks
 
 
@@ -175,13 +264,11 @@ def _approved_here(bundle: dict, config_root) -> Path | None:
     along, so the bundle alone never decides what runs or where."""
     if config_root is None:
         return None
-    from agent_dev.adapters.workspace_locator import project_root as source_of
-
     if not bundle.get("root"):
         return None  # never "the current folder"
     try:
-        source = Path(source_of(Path(config_root))).resolve()
-        if Path(str(bundle["root"])).resolve() != source:
+        source = _own_source(bundle, config_root)
+        if source is None:
             return None
         current = read_hooks(source)
     except (DomainError, OSError, ValueError, TypeError):
@@ -192,6 +279,32 @@ def _approved_here(bundle: dict, config_root) -> Path | None:
     return source
 
 
+def _own_source(bundle: dict, config_root) -> Path | None:
+    """This workspace's project folder when ``bundle`` names it, else None."""
+    from agent_dev.adapters.workspace_locator import project_root as source_of
+
+    source = Path(source_of(Path(config_root))).resolve()
+    return source if Path(str(bundle["root"])).resolve() == source else None
+
+
+def _not_approved_reason(bundle: dict, config_root) -> str:
+    """Why approved hooks do not run here. A hooks.json approved by an earlier version can hold
+    a key in a format masked now (T-133): it is refused for that, not "changed after approval".
+    Only this workspace's own project folder is read for the reason."""
+    try:
+        source = _own_source(bundle, config_root) if bundle.get("root") and config_root is not None else None
+        path = source / HOOKS_FILE if source is not None and not redirects((source / HOOKS_DIR).lstat()) else None
+        # Judged on the file itself (T-155), not on the wording of another check's error.
+        if path is not None and path.is_file() and not path.is_symlink() and path.stat().st_size <= MAX_FILE_BYTES:
+            text = path.read_bytes().decode("utf-8", errors="replace")
+            if redact(text) != text:
+                return ("hooks.json에 비밀값으로 보이는 내용이 있어 훅을 실행하지 않았습니다. "
+                        "환경변수 이름만 쓰도록 고친 뒤 다시 승인하면 새 작업에서 사용됩니다.")  # fmt: skip
+    except (DomainError, OSError, ValueError, TypeError):
+        pass  # a workspace marker that cannot be read: the plain reason below, never a raised error
+    return "승인한 뒤 .ai/hooks가 바뀌어 훅을 실행하지 않았습니다. 다시 승인한 뒤 새 작업에서 사용됩니다."
+
+
 def run(event: str, bundle: dict | None, project_root, cwd, context: dict, secrets=(), *, config_root,
         sandbox=None) -> list[dict]:  # fmt: skip
     """Run the event's hooks in order. Blocking events stop at the first failure.
@@ -199,7 +312,11 @@ def run(event: str, bundle: dict | None, project_root, cwd, context: dict, secre
     ``config_root`` is the workspace whose approval counts; without a match nothing runs.
     ``sandbox``: spec(network, timeout) from the task's snapshot (T-60); None runs as before.
     A ``require`` that cannot be met raises SandboxUnavailable before any hook runs: the task
-    stops instead of a failing hook sending the code role back."""
+    stops instead of a failing hook sending the code role back.
+
+    A failed ``REPEAT_EVENTS`` row also carries ``repeat_basis`` (the hook's own output, masked,
+    before DevRoster's lines, and whether it was cut; T-200): whoever records the rows writes
+    ``recorded(rows)``, never the rows themselves."""
     if not bundle or event not in bundle.get("events", {}):
         return []
     from agent_dev.adapters.bounded_process import run_bounded
@@ -214,7 +331,7 @@ def run(event: str, bundle: dict | None, project_root, cwd, context: dict, secre
             "ok": False,
             "exit_code": None,
             "seconds": 0,
-            "output": "승인한 뒤 .ai/hooks가 바뀌어 훅을 실행하지 않았습니다. 다시 승인한 뒤 새 작업에서 사용됩니다.",
+            "output": _not_approved_reason(bundle, config_root),
         }]
     from agent_dev.adapters.process_launcher import environment
 
@@ -233,32 +350,33 @@ def run(event: str, bundle: dict | None, project_root, cwd, context: dict, secre
     results = []
     for hook in bundle["events"][event]:
         started = time.monotonic()
-        isolation = None
+        isolation, cut, fixed = None, False, True
         try:
             command = _command(project_root, hook["run"])
-            spec = sandbox(hook.get("network") is True, hook["timeout"]) if sandbox else gate_sandbox.Spec()
+            spec = sandbox(hook.get("network") is True, hook["timeout"], **gate_sandbox.local_ports_of(hook)) if sandbox else gate_sandbox.Spec()
             wrapped = gate_sandbox.wrap(command, spec, env=env, cwd=Path(cwd))
             isolation = wrapped.isolation
-            try:
+            # Releases the project cache, held while the hook ran (T-111), then ends the launchd watch (T-197).
+            with launchd_watch.watched(wrapped, "hook"):
                 process = run_bounded(
                     wrapped.argv, cwd=Path(cwd), env=env, timeout=hook["timeout"], limit=1_000_000, tail=OUTPUT_TAIL,
                     # Isolated hooks run under the supervisor too: they end with DevRoster (T-60).
                     watch_parent=sandbox is not None, cpu_seconds=spec.cpu_seconds, keep=wrapped.held,
                 )  # fmt: skip
-            finally:
-                wrapped.release()  # the project cache, held while the hook ran, after its task too (T-111)
             code = 125 if process.overflow else process.returncode
-            # The tail first, then the isolation line: a long output never cuts the line off.
-            tail = process.output.decode("utf-8", errors="replace")[-OUTPUT_TAIL:]
-            output = gate_sandbox.with_evidence(tail, isolation, code != 0)
+            raw, cut, fixed = process.output.decode("utf-8", errors="replace")[-OUTPUT_TAIL:], process.truncated, False
         except subprocess.TimeoutExpired:
-            code, output = 124, f"제한 시간({hook['timeout']}초)을 넘겨 중단했습니다."
+            code, raw = 124, f"제한 시간({hook['timeout']}초)을 넘겨 중단했습니다."
         except DomainError as exc:
             if isinstance(exc, gate_sandbox.SandboxUnavailable):
                 raise  # never a failed hook row: that would send the code role back (T-60, D20)
-            code, output = 126, str(exc)[-OUTPUT_TAIL:]
+            code, raw = 126, str(exc)[-OUTPUT_TAIL:]
         except OSError:
-            code, output = 127, "명령을 실행할 수 없습니다. 실행 파일 이름과 경로를 확인해주세요."
+            code, raw = 127, "명령을 실행할 수 없습니다. 실행 파일 이름과 경로를 확인해주세요."
+        # The tail first, then the isolation line: a long output never cuts the line off.
+        # A fixed text keeps the line too (T-200 D6) and never gets a hint.
+        output = gate_sandbox.with_evidence(raw, isolation, code != 0 and not fixed, hook=True)
+        honeytoken_checks.note(output, "hook_output")  # T-143 D16: recorded, then masked below
         result = {
             "event": event,
             "name": hook["name"],
@@ -268,17 +386,25 @@ def run(event: str, bundle: dict | None, project_root, cwd, context: dict, secre
             "output": redact(output, tuple(secrets)),
             **({"isolation": isolation} if isolation and isolation.get("state") != "off" else {}),
         }
+        if code != 0 and event in REPEAT_EVENTS:
+            result["repeat_basis"] = {"text": redact(raw, tuple(secrets)), "cut": cut}
         results.append(result)
         if not result["ok"] and EVENTS[event] == "block":
             break
     return results
 
 
+def recorded(rows: list[dict]) -> list[dict]:
+    """The rows as recorded: copies without ``repeat_basis`` (returned to the caller, never stored)."""
+    return [{key: value for key, value in row.items() if key != "repeat_basis"} for row in rows]
+
+
 def failure_text(results: list[dict]) -> str:
     failed = next((r for r in results if not r["ok"]), None)
     if not failed:
         return ""
-    return f"{failed['event']} 훅 '{failed['name']}' 실패 (종료 코드 {failed['exit_code']}): {failed['output'][-1500:]}"
+    shown = shown_tail(failed["output"], 1500, failed.get("isolation"))  # the isolation lines stay (T-200 D7)
+    return f"{failed['event']} 훅 '{failed['name']}' 실패 (종료 코드 {failed['exit_code']}): {shown}"
 
 
 def overview(project_root, config_root) -> dict:
@@ -366,7 +492,8 @@ def log_results(config_root, event: str, results: list[dict], context: dict) -> 
     """Keep the last runs of hooks that have no task to record them on (Studio)."""
     path = Path(config_root) / LOG_FILE
     lines = path.read_text(encoding="utf-8").splitlines() if path.is_file() else []
-    lines.append(json.dumps({"at": time.time(), "event": event, "context": context, "results": results}, ensure_ascii=False))
+    entry = {"at": time.time(), "event": event, "context": context, "results": recorded(results)}
+    lines.append(json.dumps(entry, ensure_ascii=False))
     path.write_text("\n".join(lines[-LOG_KEEP:]) + "\n", encoding="utf-8")
 
 
@@ -392,8 +519,15 @@ def studio_event(root, context: dict):
     try:
         config = _config(root)
         source = project_root(config)
-        hooks = read_hooks(source)
     except (DomainError, OSError, ValueError):
+        return None
+    try:
+        hooks = read_hooks(source)
+    except DomainError:  # its text may name what the file holds: a fixed text here
+        refused = {"event": "studio_confirmed", "name": "훅 확인", "ok": False, "exit_code": None, "seconds": 0,
+                   "output": "훅 파일을 읽지 못해 Studio 훅을 실행하지 않았습니다. 설정 화면의 프로젝트 훅에서 이유를 확인해주세요."}  # fmt: skip
+        with contextlib.suppress(OSError, ValueError):  # keeping the result never fails the confirmation
+            log_results(config, "studio_confirmed", [refused], context)
         return None
     if "studio_confirmed" not in hooks["events"] or approved_digest(config) != hooks["digest"]:
         return None

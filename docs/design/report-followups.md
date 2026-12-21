@@ -34,6 +34,7 @@
 - **버그:** `agent_dev/adapters/worktrees.py` `WorktreeManager.validate()`가 Git의 `--git-common-dir` 출력 문자열과 저장된 `common_dir`(`str(Path.resolve())`)을 그대로 비교했다. Windows에서 Git은 `C:/x/.git`, Python은 `C:\x\.git`으로 쓰므로 항상 다르다.
 - **영향:** `validate()`를 쓰는 변경 검토(`development_review.py`)와 게시(`publishing.py`)가 Windows에서 "다른 저장소의 워크트리"로 막힌다. 작업 취소 시 워크트리 정리도 건너뛴다.
 - **수정:** 두 값을 `Path(...).resolve()`로 바꿔 비교한다. 테스트 `test_validate_compares_git_paths_not_their_spelling`는 수정 전 실패, 수정 후 통과.
+- **이후 변경(T-160 3c단계):** `validate()`는 이제 공용 폴더 경로를 비교하지 않는다. 작업 폴더의 Git 폴더를 원본 저장소의 공용 폴더에서 찾아 고정한 뒤(`git_store.pin`, 다른 저장소의 폴더는 여기서 거부) 그 고정으로 브랜치만 본다. 시험은 `test_validate_reads_the_branch_through_the_pin_never_a_spelled_path`로 바뀌었다.
 - 저장소 경로 바인딩(`project_setup.py` 440행)은 양쪽 모두 `git_root()`의 `resolve()` 결과라 문제없다.
 
 ### 11. 비정상 종료 후 복구 — 빈틈 있음

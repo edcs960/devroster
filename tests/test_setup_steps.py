@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 import trust_helper
+from conftest import browser_timeout
 from test_reusable_workspace import approved, workspace  # noqa: F401 -- pytest fixture
 
 
@@ -29,7 +30,7 @@ def test_step_saves_and_ai_routing_in_a_real_browser(workspace, tmp_path, monkey
         result = subprocess.run(
             ["node", str(Path(__file__).with_name("setup_steps_browser.cjs")), module, executable,
              f"http://127.0.0.1:{server.server_port}"],
-            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=240, check=False,
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=browser_timeout(), check=False,
         )  # fmt: skip
         assert result.returncode == 0, result.stdout + result.stderr
     finally:

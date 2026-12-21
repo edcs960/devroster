@@ -3,6 +3,7 @@ that never reached their check judged stretch by stretch (D5). Called by Snapsho
 
 import json
 
+from agent_dev.adapters import honeytoken_changes
 from agent_dev.domain.errors import DomainError, ErrorCode
 
 
@@ -37,7 +38,8 @@ def settle_held_ignored(catalog, task_id):
                 "Git이 무시하는 파일의 보류 기록을 읽지 못해 이어서 실행하지 않았습니다. 프로젝트 비밀값 목록에 "
                 "아주 짧은 값이 있으면 기록이 가려질 수 있습니다. 그 값을 정리한 뒤 진단(doctor) 결과와 함께 알려주세요.",
             ) from None
-        left = still_held(bindings, stored)
+        reasons: list = []  # why a dependency link could not be made again (T-157)
+        left = still_held(bindings, stored, reasons)
         if left:
             shared = any("shared" in parts for parts in left.values())
             only_removal = all(set(parts) == {"remove"} for parts in left.values())
@@ -50,7 +52,9 @@ def settle_held_ignored(catalog, task_id):
                 if shared
                 else "원본 저장소의 Git 폴더에서 그 파일·설정을 AI 역할이 실행되기 전 상태로 되돌린 뒤 이어서 실행하세요."
             )
-            raise IgnoredChangesRefused(f"AI 역할이 바꾼 Git이 무시하는 파일이 아직 남아 있습니다({what}). {how}")
+            raise IgnoredChangesRefused(
+                " ".join([f"AI 역할이 바꾼 Git이 무시하는 파일이 아직 남아 있습니다({what}). {how}", *reasons])
+            )
         catalog.repository.event(task_id, "IgnoredChangesResolved", {"held": version, "baseline": payload.get("baseline")})
 
 def settle_unchecked(catalog, task_id):
@@ -111,6 +115,9 @@ def settle_unchecked(catalog, task_id):
                 )  # fmt: skip
             raise
     now = capture(bindings)
+    # T-143 ⑥(f): what these attempts wrote is checked before anything runs on it (a timeout or an
+    # error never reached the adapter's check, and the next attempt would start from it).
+    honeytoken_changes.changed_files(bindings, first["capture"], now, loaded[0][0]["baseline"], "AI 도구")
     holds = []
     for index, (payload, baseline) in enumerate(loaded):
         if states.get(payload["attempt_id"]) == "interrupted":

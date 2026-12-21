@@ -1,3 +1,5 @@
+import shutil
+
 import pytest
 
 from agent_dev.adapters.integration_catalog import catalog
@@ -11,7 +13,11 @@ def test_catalog_read_fixture_and_unknown_write_denied(tmp_path, monkeypatch, pr
     # A real installed file: the launch confirmation covers its contents (T-114).
     installed = tmp_path / 'installed'
     installed.mkdir(exist_ok=True)
-    def which(cmd, _dir=installed):
+    real = shutil.which
+
+    def which(cmd, mode=None, path=None, _dir=installed):
+        if path is not None:  # the isolation's own lookups (T-125), not the launch command
+            return real(cmd, path=path)
         path = _dir / cmd
         path.write_text('#!/bin/sh\n', encoding='utf-8') if not path.exists() else None
         return str(path)

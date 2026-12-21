@@ -357,3 +357,9 @@ def test_main_uses_the_lowest_of_several_data_files(tmp_path, monkeypatch, capsy
     monkeypatch.setattr(floor, "measure", lambda data_file, root=ROOT: runs[data_file.name])
     assert floor.main(["--data-file", str(tmp_path / "a"), "--data-file", str(tmp_path / "b")]) == 1
     assert "79.50%" in capsys.readouterr().err
+
+
+def test_ci_local_writes_the_junit_report_only_when_asked():
+    plain = ci_local.test_commands(Path("python"))
+    asked = ci_local.test_commands(Path("python"), "out.xml")
+    assert asked[0] == [*plain[0], "--junitxml=out.xml"] and asked[1:] == plain[1:]

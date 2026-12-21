@@ -82,3 +82,40 @@ def test_code_role_partial_work_is_kept_and_continued(tmp_path, graph):
     assert result["state"] != "blocked"
     assert "InterruptedChangesKept" in kinds(runtime)
     assert (worktree(runtime) / "source.txt").read_text(encoding="utf-8") == "half done"
+
+
+@pytest.mark.parametrize("graph", [None, GRAPH], ids=["phases", "workflow-graph"])
+@pytest.mark.parametrize(
+    ("error", "said"),
+    [
+        ("link", "링크로 바뀌어"),
+        ("permission", "권한이 없어"),
+        ("disk", "쓰지 못해"),
+    ],
+)
+def test_a_copy_that_cannot_be_made_stops_with_its_own_reason(tmp_path, graph, monkeypatch, error, said):
+    """T-154: the copy at the stop refuses to go through a folder swapped for a link; the task
+    stops with a reason instead of a bare error. T-157: only a link is said to be one."""
+    import errno
+
+    from agent_dev.adapters import safe_write
+
+    runtime = runtime_with(tmp_path, POLICY, graph, PHASES)
+    runner = Runner("reviewer", "reviewer edited this")
+    with pytest.raises(Crash):
+        runtime.execute("T", "run-1", runner=runner)
+    raised = {
+        "link": safe_write.LinkInPath("goes through a link"),
+        "permission": PermissionError(errno.EACCES, "denied"),
+        "disk": OSError(errno.ENOSPC, "no space"),
+    }[error]
+
+    def failing(*_arguments):
+        raise raised
+
+    monkeypatch.setattr(safe_write, "copy_regular", failing)
+    stopped = runtime.execute("T", "run-2", runner=runner)
+    text = json.dumps(stopped, ensure_ascii=False)
+    assert stopped["state"] == "blocked" and said in text, stopped
+    assert (error == "link") == ("링크" in text)
+

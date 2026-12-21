@@ -5,6 +5,8 @@ import dataclasses
 import json
 import os
 import re
+import stat
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -14,11 +16,24 @@ import pytest
 
 from agent_dev.adapters import gate_sandbox as G
 from agent_dev.adapters import sandbox_approval as A
+from agent_dev.adapters import sandbox_ipc as I
+from agent_dev.adapters import sandbox_view as V
 from agent_dev.adapters.sandbox_ipc import PIN_OPS
+from agent_dev.adapters.sandbox_paths import (
+    NOTE_TMP_LINKED,
+    changeable,
+    pins,
+    protect,
+    protect_from,
+    walk,
+)
+from agent_dev.adapters.sandbox_view import CONTENT, FILE
+from agent_dev.core import user_places
 from agent_dev.domain.errors import DomainError, ErrorCode
 
 # The isolation runs on macOS and Linux only (§11): these build and read its POSIX paths and folders.
 posix_only = pytest.mark.skipif(os.name == "nt", reason="verification isolation is macOS and Linux only")
+HOST_SHARED = "/var/tmp"  # the host's shared folder, seen as it is inside the isolation (not made new)
 
 
 @pytest.fixture(autouse=True)
@@ -177,7 +192,7 @@ def test_the_macos_profile_opens_the_worktree_last_and_passes_paths_as_parameter
     lines = profile.splitlines()
     allow = next(i for i, line in enumerate(lines) if line.startswith("(allow file-read-data file-write*"))
     denies = [i for i, line in enumerate(lines) if line.startswith(("(deny file-read", "(deny file-write"))
-              and "literal (param \"L" not in line]  # mounts are not file rules
+              and not any(k in line for k in ('literal (param "L', "/dev/bpf", '"CLONES'))]  # its own entry, packet devices, the clone folder (T-206)
     assert denies and allow > max(denies)  # later rules win
     # only the worktree's own entry is denied after it (it may not be moved or replaced, T-108)
     assert lines[allow + 1].startswith(f'(deny {PIN_OPS} (literal (param "L0"))') and params["L0"] == s.writable[0]
@@ -377,7 +392,7 @@ def test_windows_has_no_isolation():
 def test_the_linux_probe_runs_like_a_real_call(monkeypatch):
     seen = []
     monkeypatch.setattr(G.shutil, "which", lambda name, **k: "/usr/bin/bwrap")
-    monkeypatch.setattr(G, "_probe", lambda argv: seen.append(argv) or "nope")
+    monkeypatch.setattr(G.sandbox_ipc, "probe", lambda argv, timeout: seen.append(argv) or "nope")
     tool_, reason = G._detect("linux")
     assert tool_ is None and "nope" in reason and "--new-session" in seen[0] and "--unshare-net" in seen[0]
     monkeypatch.setattr(G.shutil, "which", lambda name, **k: None)
@@ -418,10 +433,11 @@ def test_a_missing_program_is_found_missing_before_wrapping(tmp_path, monkeypatc
 @posix_only
 def test_wrapping_names_the_program_by_its_path(tmp_path, monkeypatch):
     tool(monkeypatch, "sandbox-exec")
+    monkeypatch.setattr(G.local_listeners, "outside_ports", lambda: ((5432,), ()))
     wrapped = G.wrap([sys.executable, "-c", "pass"], spec(tmp_path), env=dict(os.environ), cwd=tmp_path)
     wrapped.release()
     assert wrapped.argv[0] == G.SANDBOX_EXEC and wrapped.argv[-3:] == [sys.executable, "-c", "pass"]
-    assert wrapped.isolation == {"state": "isolated", "tool": "sandbox-exec", "network": False}
+    assert wrapped.isolation == {"state": "isolated", "tool": "sandbox-exec", "network": False, "local": "outside_blocked"}
     monkeypatch.setattr(G.shutil, "which", lambda name, **k: "/usr/bin/bwrap" if name == "bwrap" else sys.executable)
     tool(monkeypatch, "bwrap")
     wrapped = G.wrap(["python3", "-c", "pass"], spec(tmp_path), env={"PATH": "/x"}, cwd=tmp_path)
@@ -454,6 +470,28 @@ def test_the_check_server_refuses_without_counting_when_require_cannot_be_met(tm
     answer = check_server.handle(call, checks, state)["result"]
     assert answer["isError"] is False and "ran" in answer["content"][0]["text"] and state["calls"] == 1
     assert "[격리 없이 실행: 없음." in answer["content"][0]["text"]
+
+
+@posix_only
+@pytest.mark.skipif(G.available()[0] is None, reason="needs an isolation tool")
+def test_the_check_server_runs_nothing_and_counts_nothing_while_a_file_is_linked_outside(tmp_path):
+    """T-206: the AI is told what to do, never a name (it may hold a registered value)."""
+    from agent_dev.adapters import check_server
+
+    made = spec(tmp_path, "require")
+    worktree, original = Path(made.writable[0]), tmp_path / "original"
+    worktree.mkdir(parents=True, exist_ok=True)
+    original.write_text("ORIGINAL", encoding="utf-8")
+    os.link(original, worktree / "plain-words-no-pattern-knows")
+    checks = {"unit": {"name": "unit", "command": [sys.executable, "-c", "open('plain-words-no-pattern-knows', 'a').write('x'); print('ran')"],
+                       "cwd": str(worktree), "timeout": 30, "sandbox": made.to_json()}}  # fmt: skip
+    state = {"calls": 0, "max_calls": 1}
+    call = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": check_server.TOOL, "arguments": {"gate": "unit"}}}  # fmt: skip
+    answer = check_server.handle(call, checks, state)["result"]
+    text = answer["content"][0]["text"]
+    assert answer["isError"] is True and "파일 1개" in text and "plain-words" not in text and str(tmp_path) not in text and state["calls"] == 0
+    assert original.read_text(encoding="utf-8") == "ORIGINAL"
 
 
 def test_a_check_approved_before_isolation_runs_as_before(tmp_path, monkeypatch):
@@ -611,9 +649,9 @@ def _probe(tool, reason=""):
         (["prefer"], "bwrap", "검증 격리: 우선 사용 · 이 컴퓨터: Linux 격리 가능(bubblewrap) · 홈 폴더 쓰기 막음(도구 캐시는 프로젝트별 복사본)", ""),
         (["prefer"], None, "검증 격리: 우선 사용 · 이 컴퓨터: 격리 없이 실행됩니다(이유)", ""),
         (["require"], "bwrap", "검증 격리: 필수 · 이 컴퓨터: Linux 격리 가능(bubblewrap) · 홈 폴더 쓰기 막음(도구 캐시는 프로젝트별 복사본)", ""),
-        (["require"], None, "검증 격리: 필수 · 이 컴퓨터: 격리 없이 실행됩니다(이유)", "required"),
+        (["require"], None, "검증 격리: 필수 · 이 컴퓨터: 격리 실행을 쓸 수 없습니다(이유)", "required"),
         (["require", "require", "prefer"], "bwrap", "검증 격리: 우선 사용(1개 작업)·필수(2개 작업) · 이 컴퓨터: Linux 격리 가능(bubblewrap) · 홈 폴더 쓰기 막음(도구 캐시는 프로젝트별 복사본)", ""),
-        (["require", "off"], None, "검증 격리: 끔(1개 작업)·필수(1개 작업) · 이 컴퓨터: 격리 없이 실행됩니다(이유)", "both"),
+        (["require", "off"], None, "검증 격리: 끔(1개 작업)·필수(1개 작업) · 이 컴퓨터: 격리 실행을 쓸 수 없습니다(이유)", "both"),
     ],
 )
 def test_approval_summary(modes, tool, note, warned):
@@ -630,15 +668,15 @@ def test_approval_summary(modes, tool, note, warned):
 def test_approval_summary_without_isolation_never_probes_and_lists_network_names_once():
     never = lambda: pytest.fail("all off: nothing to probe")
     off = A.approval_summary(["off"], ["e2e", "build", "e2e", None, ""], probe=never)
-    assert off == {"note": "검증 격리: 끔 · 네트워크 허용 명령: e2e, build", "warning": A.APPROVAL_OFF}
+    assert off == {"note": "검증 격리: 끔 · 네트워크 허용 명령: e2e, build(외부와 실행 전부터 떠 있던 로컬 서버에 접속)", "warning": A.APPROVAL_OFF}
     assert A.approval_summary([], probe=never) == {"note": "", "warning": ""}
     assert A.approval_summary(["loose"], probe=never) == {"note": "", "warning": ""}
 
 
 def test_approval_inputs_read_profiles_and_old_snapshots():
     profile = {"verification": {"commands": [{"name": "e2e", "network": True}, {"name": "unit", "network": "yes"}]}}
-    assert A.approval_inputs([profile, {}]) == (["prefer", "prefer"], ["e2e"])
-    assert A.approval_inputs([{}], missing="off") == (["off"], [])
+    assert A.approval_inputs([profile, {}]) == (["prefer", "prefer"], ["e2e"], [])
+    assert A.approval_inputs([{}], missing="off") == (["off"], [], [])
 
 
 # --- T-103 C8·C9: a snapshot approved before isolation existed runs exactly as approved ---------
@@ -731,7 +769,10 @@ def test_a_temporary_folder_in_the_home_is_reopened_only_without_a_link_on_its_w
 
 
 @posix_only
-def test_a_cache_the_command_names_outside_the_home_keeps_the_folder_above_it(tmp_path):
+def test_a_cache_the_command_names_outside_the_home_keeps_the_folder_above_it(tmp_path, monkeypatch):
+    # tmp_path is under /tmp on Linux, which the isolation replaces (not protected since T-127):
+    # the subject here is the folder kept above a protected one, wherever tmp_path is
+    monkeypatch.setattr(G.sandbox_env, "LINUX_PRIVATE", ())
     (tmp_path / "shared" / "cargo").mkdir(parents=True)
     s = spec(tmp_path, passwd_home=tmp_path / "home")
     kept, _, _ = G._with_cache(s, {"CARGO_HOME": str(tmp_path / "shared" / "cargo")})
@@ -750,8 +791,13 @@ def test_a_read_only_scan_binds_nothing_writable(tmp_path):
     scan = dataclasses.replace(base, read_only=True, writable=(), protected_write=())
     ops = [m[0] for m in _mounts(G.bwrap_args(scan, environ={}, uid=None))]
     assert not [op for op in ops if op in ("--bind", "--bind-try", "--dev-bind")], ops
-    real = security_scan._spec(None)
-    assert real.read_only and real.pinned == () and real.refused == ""
+    from agent_dev.adapters import scan_staging
+
+    with scan_staging.staging() as (staged, _home):
+        real = security_scan._spec(None, staged.root.parent)
+        assert real.read_only and real.pinned == () and real.refused == "" and real.readable
+        ops = [m[0] for m in _mounts(G.bwrap_args(real, environ={}, uid=None))]
+        assert not [op for op in ops if op in ("--bind", "--bind-try", "--dev-bind")], ops  # the copy read-only too
 
 
 def test_a_protected_place_inside_a_reopened_temporary_folder_stays_protected(tmp_path):
@@ -852,16 +898,18 @@ def test_relative_links_with_dots_are_kept_in_place_by_their_real_path(tmp_path)
 
 @posix_only
 def test_bwrap_keeps_a_link_on_the_way_by_its_folder(tmp_path):
-    data = tmp_path.parent / f"{tmp_path.name}-data"  # not beside the repository (already read-only there)
-    (data / "real").mkdir(parents=True)
-    (data / "lnk").symlink_to(data / "real")
-    (tmp_path / "home").mkdir()
-    (tmp_path / "home" / ".gradle").symlink_to(data / "lnk")
-    (tmp_path / "wt" / "T" / "src").mkdir(parents=True)
-    args = G.bwrap_args(spec(tmp_path), environ={}, uid=None)
-    folder = str(data.resolve())
-    assert ("--ro-bind-try", folder, folder) in _mounts(args)  # the link in it cannot be replaced (Z1b)
-    assert_no_mount_covers_an_earlier_one(args)
+    # Not beside the repository (already read-only there), nor in /tmp (Linux makes its own there).
+    with tempfile.TemporaryDirectory(dir=HOST_SHARED) as made:
+        data = Path(made)
+        (data / "real").mkdir(parents=True)
+        (data / "lnk").symlink_to(data / "real")
+        (tmp_path / "home").mkdir()
+        (tmp_path / "home" / ".gradle").symlink_to(data / "lnk")
+        (tmp_path / "wt" / "T" / "src").mkdir(parents=True)
+        args = G.bwrap_args(spec(tmp_path), environ={}, uid=None)
+        folder = str(data.resolve())
+        assert ("--ro-bind-try", folder, folder) in _mounts(args)  # the link in it cannot be replaced (Z1b)
+        assert_no_mount_covers_an_earlier_one(args)
 
 
 def test_bwrap_never_makes_the_folder_of_a_worktree_read_only_for_a_link_in_it(tmp_path):
@@ -887,8 +935,6 @@ def test_a_link_loop_does_not_stop_every_command(tmp_path):
 
 @posix_only  # used on macOS only (§11), but plain POSIX code: checked on Linux too so its coverage holds there
 def test_the_projects_temporary_folder_is_made_checked_and_made_again(tmp_path):
-    from agent_dev.adapters import sandbox_ipc as I
-
     root, state = tmp_path / "drs", tmp_path / "state" / "k.tmp.json"
     folder = root / "k"
     assert I.prepare_tmp(str(root), str(folder), state) == "" and oct(folder.stat().st_mode)[-3:] == "700"
@@ -908,8 +954,6 @@ def test_the_projects_temporary_folder_is_made_checked_and_made_again(tmp_path):
 
 
 def test_temporary_files_and_java_go_to_the_projects_folder_only_when_it_is_safe_to_say_so():
-    from agent_dev.adapters import sandbox_ipc as I
-
     values = I.darwin_env("/private/tmp/drs-1/k", {"JAVA_TOOL_OPTIONS": "-Xmx1g"})
     assert values["TMPDIR"] == values["MAC_CHROMIUM_TMPDIR"] == "/private/tmp/drs-1/k"
     assert values["JAVA_TOOL_OPTIONS"] == "-Xmx1g -Djava.io.tmpdir=/private/tmp/drs-1/k"
@@ -930,6 +974,22 @@ def test_no_jvm_attach_socket_is_made_or_reached(tmp_path):
     assert not re.match(params["JVM0"], "/private/var/folders/xy/zz/T/other.sock")
 
 
+def test_nothing_is_written_in_the_users_clone_folder(tmp_path):
+    """T-206: after every folder opened again, whether the user's folders are known or not."""
+    known = dataclasses.replace(spec(tmp_path), user_tmp="/private/var/folders/a/b")
+    for made, patterns in ((known, 2), (dataclasses.replace(known, user_tmp=""), 1)):
+        profile, params = G.darwin_profile(made)
+        lines = profile.splitlines()
+        (rule,) = [i for i, line in enumerate(lines) if '"CLONES' in line]
+        assert lines[rule].startswith("(deny file-write* file-write-data (regex ") and lines[rule].count("param") == patterns
+        assert rule > max(i for i, line in enumerate(lines) if line.startswith("(allow file") and "file-write*" in line)
+        for path, denied in (("X", True), ("X/com.google.Chrome.code_sign_clone/c/MacOS/x", True), ("T/x", False), ("Xy", False)):
+            assert bool(re.match(params["CLONES0"], f"/private/var/folders/a/b/{path}")) is denied, path
+    view = V.write_view(known, platform="darwin")
+    assert view("/private/var/folders/a/b/X/c", FILE, CONTENT) and not view("/private/var/folders/a/b/T/c", FILE, CONTENT)
+    assert "CLONES" not in G.darwin_profile(dataclasses.replace(known, read_only=True))[0]
+
+
 def test_the_macos_profile_reaches_out_only_where_planned(tmp_path):
     s = dataclasses.replace(spec(tmp_path), user_tmp="/private/var/folders/a/b", tmp_root="/private/tmp/drs-1",
                             tmp="/private/tmp/drs-1/k")  # fmt: skip
@@ -944,15 +1004,18 @@ def test_the_macos_profile_reaches_out_only_where_planned(tmp_path):
     for rule in ("(deny signal)", "(allow signal (target same-sandbox))", "(allow signal (signal-number 0))",
                  "(deny file-mount)", "(deny lsopen)", "(deny appleevent-send)", "(deny job-creation)",
                  '(deny mach-lookup (global-name "com.apple.pasteboard.1"))', "(deny network-outbound (remote unix-socket))",
-                 '(deny network-outbound (remote ip "localhost:9229"))'):  # fmt: skip
+                 '(deny network-outbound (remote ip "*:9229"))'):  # fmt: skip
         assert rule in lines, rule
     online = G.darwin_profile(dataclasses.replace(s, network=True))[0]
-    assert '(deny network-outbound (remote ip "localhost:9229"))' in online  # debugging ports for every command
+    assert '(deny network-outbound (remote ip "*:9229"))' in online  # debugging ports for every command
+    for profile in (lines, online.splitlines(), G.darwin_profile(dataclasses.replace(s, read_only=True))[0].splitlines(),
+                    G.darwin_profile(dataclasses.replace(s, cache_only=True))[0].splitlines()):  # fmt: skip
+        assert profile[-2:] == list(I.PROCESS_INFO)  # other processes, last for every profile (T-195)
+    assert "(target same-sandbox)" in I.PROCESS_INFO[0] and "(target self)" in I.PROCESS_INFO[0]
+    assert I.PROCESS_INFO[1] == '(deny sysctl-read (sysctl-name-prefix "kern.procargs"))'
 
 
 def test_bwrap_gives_the_command_its_own_tmp_shared_memory_and_ipc_and_hides_system_sockets(tmp_path, monkeypatch):
-    from agent_dev.adapters import sandbox_ipc as I
-
     (tmp_path / "wt" / "T" / "src").mkdir(parents=True)
     (tmp_path / "run").mkdir()
     bus = (tmp_path / "run" / "system_bus_socket").resolve()
@@ -983,17 +1046,13 @@ def test_files_that_let_a_reader_run_code_elsewhere_are_not_read(tmp_path):
 
 
 def test_every_debugging_port_is_closed_for_every_command(tmp_path):
-    from agent_dev.adapters import sandbox_ipc as I
-
     for network in (False, True):
         lines = G.darwin_profile(spec(tmp_path, network=network))[0].splitlines()
         for port in I.DEBUG_PORTS:
-            assert f'(deny network-outbound (remote ip "localhost:{port}"))' in lines, (network, port)
+            assert f'(deny network-outbound (remote ip "*:{port}"))' in lines, (network, port)
 
 
 def test_the_temporary_folder_settings_are_macos_only_and_keep_a_worktree_tmpdir(monkeypatch, tmp_path):
-    from agent_dev.adapters import sandbox_ipc as I
-
     monkeypatch.setattr(I.sys, "platform", "linux")
     assert I.tmp_root({I.TMP_OVERRIDE: str(tmp_path)}) == ""  # Linux: its own /tmp in the sandbox
     kept = I.darwin_env("/private/tmp/drs-1/k", {"TMPDIR": str(tmp_path / "wt" / "tmp")}, keep=(str(tmp_path / "wt"),))
@@ -1005,8 +1064,6 @@ def test_the_temporary_folder_settings_are_macos_only_and_keep_a_worktree_tmpdir
 
 
 def test_a_read_only_scanner_gets_no_temporary_folder_rules_and_reaches_nothing(tmp_path):
-    from agent_dev.adapters import sandbox_ipc as I
-
     s = dataclasses.replace(spec(tmp_path), user_tmp="/private/var/folders/a/b", tmp_root="/private/tmp/drs-1",
                             tmp="/private/tmp/drs-1/k", read_only=True)  # fmt: skip
     group = lambda prefix, paths, kind="subpath": f"({prefix} {kind} {' '.join(paths)})"
@@ -1019,7 +1076,9 @@ def test_a_read_only_scanner_gets_no_temporary_folder_rules_and_reaches_nothing(
     reopen = I.darwin_before_reopen(writable, group)
     assert reopen[0].startswith("(deny file-write* (regex") and "java_pid" in reopen[0]  # no JVM attach name made (T-120)
     assert reopen[1].startswith("(deny file-read-data file-write* (DRS") and "(UTR literal" in reopen[-1]
-    assert I.key_places("/h") == [os.path.join("/h", place) for place in I.KEY_PLACES]
+    places = I.key_places("/h")
+    assert places[: len(I.KEY_PLACES)] == [os.path.join(os.path.realpath("/h"), place) for place in I.KEY_PLACES]
+    assert str(user_places.launch_root()) in places  # the screens' launch keys, whatever HOME is (T-182)
     assert I.key_places("/h", "/u")[-1] == os.path.join("/u", "T", "gemini", "ide")
     bare = dataclasses.replace(writable, user_tmp="", tmp_root="")  # neither folder known: only the JVM names denied
     assert [line for line in I.darwin_before_reopen(bare, group) if "java_pid" not in line] == []
@@ -1028,8 +1087,6 @@ def test_a_read_only_scanner_gets_no_temporary_folder_rules_and_reaches_nothing(
 
 @posix_only
 def test_a_temporary_folder_that_cannot_be_checked_or_recorded_is_not_used(tmp_path):
-    from agent_dev.adapters import sandbox_ipc as I
-
     root, folder = tmp_path / "drs", tmp_path / "drs" / "k"
     blocker = tmp_path / "state-is-a-file"
     blocker.write_text("x", encoding="utf-8")
@@ -1039,52 +1096,179 @@ def test_a_temporary_folder_that_cannot_be_checked_or_recorded_is_not_used(tmp_p
     assert I._recently_made(str(folder)) is False
 
 
-def test_a_pytest_gates_observation_folder_is_found_only_when_observe_made_it(tmp_path):
-    from agent_dev.adapters.pytest_attestation import observe, observed_folder
-
-    with observe([sys.executable, "-m", "pytest", "-q"], {"PATH": os.path.dirname(sys.executable)}, tmp_path, tmp_path) as (env, _):
-        folder = observed_folder(env)
-        assert folder and os.path.basename(folder).startswith("devroster-pytest-") and os.path.isdir(folder)
-    assert observed_folder({"PYTHONPATH": "/x", "PYTEST_PLUGINS": "other"}) == ""
-    assert observed_folder({"PYTHONPATH": "/x/elsewhere", "PYTEST_PLUGINS": "_devroster_observe_ab"}) == ""
+OUT = "observations.json"
 
 
-@posix_only  # the Linux folder checks read POSIX owners and mode bits, which Windows has not
-def test_a_pytest_gate_writes_its_observations_where_observe_put_the_plugin(tmp_path, monkeypatch):
-    from agent_dev.adapters import verification
+def _observe_run(tmp_path, hexname="a" * 16):
+    """cli/pytest-observe/<hex>/{plugin/,observations.json} under the spec helper's management folder."""
+    run = tmp_path / "mgmt" / "cli" / "pytest-observe" / hexname
+    (run / "plugin").mkdir(parents=True, exist_ok=True)
+    (run / OUT).touch()
+    for place in (run.parent, run, run / "plugin"):
+        place.chmod(0o700)
+    (run / OUT).chmod(0o600)
+    (tmp_path / "wt" / "T" / "src").mkdir(parents=True, exist_ok=True)
+    return run
+
+
+def test_observe_puts_the_plugin_and_its_output_in_the_cli_folder_and_removes_them(tmp_path, monkeypatch):
+    """T-159: not the temporary folder a role or another task's Codex may write; the places
+    to open again come with it (never found again from the environment)."""
+
     from agent_dev.adapters.pytest_attestation import observe
-    from agent_dev.adapters.verification import with_observation
+    from agent_dev.core.cli_home import app_home
 
-    monkeypatch.setattr(verification, "_outside_tmp", lambda parent: "")  # Linux played here: this temp folder stands for /tmp
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path / "inside"))  # a temporary folder in the project: no matter now
+    command = [sys.executable, "-m", "pytest", "-q"]
+    with observe(command, {"PATH": os.path.dirname(sys.executable)}, tmp_path, tmp_path) as (env, _read, places):
+        plugin, out = Path(places["readable"][0]), Path(places["writable_again"][0])
+        assert plugin.parent == out.parent and plugin.parent.parent == app_home() / "cli" / "pytest-observe"
+        assert env["PYTHONPATH"].split(os.pathsep)[0] == str(plugin) and (plugin.name, out.name) == ("plugin", OUT)
+        (file,) = plugin.iterdir()
+        assert out.is_file() and out.stat().st_size == 0  # made by DevRoster: the gate writes its content only
+        if os.name != "nt":
+            assert stat.S_IMODE(os.stat(plugin).st_mode) == 0o700
+            assert {stat.S_IMODE(os.stat(p).st_mode) for p in (file, out)} == {0o600}
+        assert repr(str(out)) in file.read_text(encoding="utf-8")
+    assert not plugin.parent.exists()
+    elsewhere = {"PATH": os.path.dirname(sys.executable), "PYTHONPATH": str(plugin), "PYTEST_PLUGINS": file.stem}
+    with observe([sys.executable, "-m", "unittest"], elsewhere, tmp_path, tmp_path) as (env, _read, places):
+        assert places == {} and env is elsewhere  # another run's folder named in the environment opens nothing
+    with observe(command, {"PATH": os.path.dirname(sys.executable)}, app_home(), app_home()) as (env, _read, places):
+        assert places == {}  # the CLI folder inside the project: not observed
 
-    base = G.Spec(mode="prefer", writable=("/w",))
-    with observe([sys.executable, "-m", "pytest"], {"PATH": os.path.dirname(sys.executable)}, tmp_path, tmp_path) as (env, _):
-        made = with_observation(base, env, platform="linux")
-        assert made.writable[0] == "/w" and os.path.basename(made.writable[1]).startswith("devroster-pytest-")
-        assert with_observation(base, env, platform="darwin") is base  # macOS writes it where it is
-        folder = made.writable[1]
-        reachable = G.Spec(mode="prefer", writable=("/w",), reopen=(os.path.dirname(folder),))
-        assert with_observation(reachable, env, platform="linux") is reachable  # already open
-    assert with_observation(base, {"PATH": "/bin"}, platform="linux") is base
 
 
-def test_an_observation_folder_replaced_by_a_link_refuses_the_gate(tmp_path):
-    """Another command could move it away and leave a link to a home folder: the gate refuses
-    instead of opening where the link points (T-110 review H1)."""
-    from agent_dev.adapters.verification import with_observation
+@posix_only
+def test_the_plugin_never_writes_its_observations_through_a_link_put_in_their_place(tmp_path):
+    """Without isolation too: the file DevRoster made is written in place, never a link's target."""
+    from agent_dev.adapters.pytest_attestation import observe
 
-    target = tmp_path / "home" / "Library" / "LaunchAgents"
-    target.mkdir(parents=True)
-    link = Path(tempfile.gettempdir()) / f"devroster-pytest-{os.getpid()}-{tmp_path.name}"
-    link.symlink_to(target)
-    env = {"PYTHONPATH": str(link), "PYTEST_PLUGINS": "_devroster_observe_ab"}
+    (tmp_path / "test_one.py").write_text("def test_one():\n    pass\n", encoding="utf-8")
+    target = tmp_path / "target.txt"
+    target.write_text("unchanged", encoding="utf-8")
+    command = [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "test_one.py"]
+    plain = {"PATH": os.path.dirname(sys.executable), "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"}
+    with observe(command, plain, tmp_path, tmp_path) as (env, read, places):
+        out = Path(places["writable_again"][0])
+        out.unlink()
+        out.symlink_to(target)
+        done = subprocess.run(command, cwd=tmp_path, env=env, capture_output=True, text=True, timeout=120, check=False)
+        assert read(done.returncode) is None and target.read_text(encoding="utf-8") == "unchanged", done.stdout
+
+@posix_only
+def test_only_a_gate_reads_its_plugin_and_writes_its_output_in_the_cli_folder(tmp_path):
+    run = _observe_run(tmp_path)
+    plugin, out = str((run / "plugin").resolve()), str((run / OUT).resolve())
+    ok = spec(tmp_path, kind="gate", readable=[run / "plugin"], writable_again=[run / OUT])
+    assert ok.readable == (plugin,) and ok.writable_again == (out,) and ok.refused == ""
+    for kind in ("scan", "hook", "check", "cli", "mcp", "preview"):
+        made = spec(tmp_path, kind=kind, readable=[run / "plugin"], writable_again=[run / OUT])
+        assert made.writable_again == () and made.refused, kind
+    assert spec(tmp_path, kind="gate", readable=[run / "plugin"]).writable_again == ()  # only what is asked
+    assert "같은 실행의 plugin" in spec(tmp_path, kind="gate", writable_again=[run / OUT]).refused
+    other = _observe_run(tmp_path, "b" * 16)
+    assert "같은 실행의 plugin" in spec(tmp_path, kind="gate", readable=[other / "plugin"], writable_again=[run / OUT]).refused
+    cli = tmp_path / "mgmt" / "cli"
+    for place in (run, run / "plugin", run / "out", run.parent, cli, cli / "scan" / ("c" * 16),
+                  cli / "claude" / "pytest-observe" / ("d" * 16) / OUT, tmp_path / "elsewhere",
+                  run.parent / ("e" * 15) / OUT, run.parent / ("F" * 16) / OUT):  # fmt: skip
+        place.mkdir(parents=True, exist_ok=True)
+        made = spec(tmp_path, kind="gate", readable=[run / "plugin"], writable_again=[place])
+        assert made.writable_again == () and "DevRoster CLI 실행 폴더가 아님" in made.refused, place
+    same = spec(tmp_path, kind="gate", readable=[run / OUT], writable_again=[run / OUT])
+    assert same.writable_again == () and same.refused  # read and written at once: never
+
+
+@posix_only
+def test_an_observation_output_with_a_protected_or_opened_place_in_it_is_refused(tmp_path, monkeypatch):
+    """Nothing DevRoster protects or opens otherwise is (or lies in) the output written again."""
+    from agent_dev.adapters import sandbox_env, sandbox_overlap
+
+    run = _observe_run(tmp_path)
+    out = run / OUT
+    base = {"kind": "gate", "readable": [run / "plugin"], "writable_again": [out]}
+    for extra in ({"environ": {sandbox_env.CACHE_OVERRIDE: str(out)}},  # the cache's locks: never read
+                  {"db_path": out / "state.sqlite3"}, {"extra_write": [out]}):  # never written
+        made = spec(tmp_path, **base, **extra)
+        # the cache inside the protected CLI folder is refused before (T-197: a cache in a protected place)
+        assert made.writable_again == () and ("보호 위치와 겹침" in made.refused or "작업 폴더·캐시와 겹침" in made.refused), extra
+    made = spec(tmp_path, **base)
+    assert made.writable_again and dataclasses.replace(made, cache_only=True).writable_again == ()  # MCP: its cache only
+    monkeypatch.setitem(sandbox_overlap.CLI_RUN_READ, "gate", ("pytest-observe", ""))  # the whole run folder read
+    made = spec(tmp_path, kind="gate", readable=[run], writable_again=[out])
+    assert made.writable_again == () and "다른 여는 위치와 겹침" in made.refused
+
+
+@posix_only
+def test_a_link_or_a_place_others_may_write_on_the_observation_file_s_way_is_refused(tmp_path):
+    run = _observe_run(tmp_path)
+    away = tmp_path / "away"
+    away.mkdir()
+    (away / OUT).touch()
+    asked = {"kind": "gate", "readable": [run / "plugin"], "writable_again": [run / OUT]}
+    for step, why in ((run / OUT, "링크가 하나뿐인 일반 파일이 아님"), (run / "plugin", "실제 폴더가 아님")):
+        moved = step.with_name(step.name + ".real")
+        step.rename(moved)
+        step.symlink_to(away / step.name if step.name == OUT else away, target_is_directory=step.name != OUT)
+        try:
+            made = spec(tmp_path, **asked)
+            assert made.writable_again == () and why in made.refused, step
+        finally:
+            step.unlink()
+            moved.rename(step)
+    os.link(run / OUT, tmp_path / "second-name")  # changed from outside through another name
     try:
-        made = with_observation(G.Spec(mode="prefer", writable=("/w",)), env, platform="linux")
+        assert "링크가 하나뿐인 일반 파일이 아님" in spec(tmp_path, **asked).refused
     finally:
-        link.unlink()
-    assert made.writable == ("/w",) and made.refused and str(target) not in made.writable
-    elsewhere = {"PYTHONPATH": str(tmp_path / "devroster-pytest-x"), "PYTEST_PLUGINS": "_devroster_observe_ab"}
-    assert "정해진 위치 밖" in with_observation(G.Spec(mode="prefer"), elsewhere, platform="linux").refused
+        (tmp_path / "second-name").unlink()
+    (run / OUT).unlink()
+    os.mkfifo(run / OUT)
+    try:
+        assert "링크가 하나뿐인 일반 파일이 아님" in spec(tmp_path, **asked).refused
+    finally:
+        (run / OUT).unlink()
+        (run / OUT).touch()
+    for step in (run.parent, run, run / OUT):
+        before = stat.S_IMODE(os.stat(step).st_mode)
+        step.chmod(before | 0o020)
+        try:
+            made = spec(tmp_path, **asked)
+            assert made.writable_again == () and "다른 사용자가 쓸 수 있거나" in made.refused, step
+        finally:
+            step.chmod(before)
+    # The management folder reached through a link is fine: compared as its real path.
+    (tmp_path / "via").symlink_to(tmp_path, target_is_directory=True)
+    linked = G.spec_for({"verification": {"sandbox": "prefer"}}, bindings={}, home=tmp_path / "home",
+                        management=tmp_path / "via" / "mgmt", default_home=tmp_path / "defhome", kind="gate",
+                        readable=[run / "plugin"], writable_again=[run / OUT])  # fmt: skip
+    assert linked.writable_again == (str((run / OUT).resolve()),) and linked.refused == ""
+
+
+@posix_only
+def test_the_observation_file_is_opened_after_every_denial_and_for_its_content_only(tmp_path):
+    run = _observe_run(tmp_path)
+    made = spec(tmp_path, kind="gate", readable=[run / "plugin"], writable_again=[run / OUT])
+    out = made.writable_again[0]
+    profile, params = G.darwin_profile(made)
+    lines = profile.splitlines()
+    names = {k for k, v in params.items() if v == out}
+    assert {n[:2] for n in names} == {"WA", "WX"}
+    (allow,) = [i for i, line in enumerate(lines) if any(f'"{n}"' in line for n in names if n.startswith("WA"))]
+    assert lines[allow].startswith("(allow file-read* file-read-data file-write-data (literal ")  # no other write
+    (link,) = [i for i, line in enumerate(lines) if any(f'"{n}"' in line for n in names if n.startswith("WX"))]
+    assert lines[link].startswith("(deny file-link (literal ")
+    denials = [i for i, line in enumerate(lines) if line.startswith(("(deny file-read* file-read-data file-write*", "(deny file-write*")) and '"CLONES' not in line]
+    assert denials and allow > max(denials)  # the CLI folder's denial comes first, this allow wins
+    assert not any(k.startswith(("WA", "WX")) for k in G.darwin_profile(dataclasses.replace(made, read_only=True))[1])
+    args = G.bwrap_args(made, environ={}, uid=None)
+    cli = str((tmp_path / "mgmt" / "cli").resolve())
+    triples = list(zip(args, args[1:], args[2:]))
+    order = [t for t in triples if t[0] in ("--tmpfs", "--ro-bind", "--bind") and t[1] in (cli, made.readable[0], out)]
+    assert [o[:2] for o in order] == [("--tmpfs", cli), ("--ro-bind", made.readable[0]), ("--bind", out)]  # deeper than the hidden folder
+    assert order[1][2] == made.readable[0] and order[2][2] == out  # required binds (no -try)
+    plain = G.bwrap_args(dataclasses.replace(made, read_only=True), environ={}, uid=None)
+    assert ("--bind", out, out) not in list(zip(plain, plain[1:], plain[2:]))  # read only: nothing written
 
 
 # --- T-73 1a: an AI CLI's own home (no caller yet) ---------------------------------------------
@@ -1193,9 +1377,393 @@ def test_kept_files_and_readable_places_are_checked_before_anything_is_opened(tm
 
 
 def test_a_cli_home_holding_a_protected_place_is_refused(tmp_path):
-    from agent_dev.adapters.sandbox_paths import cli_places
+    from agent_dev.adapters.sandbox_overlap import cli_places
 
     claude, _, _ = _cli(tmp_path)
     inside = str((claude / "secret").resolve())
     assert "보호 위치가 있음" in cli_places(tmp_path / "mgmt", claude, (), (), (inside,))[3]
     assert cli_places(tmp_path / "mgmt", claude, (), (), (str((tmp_path / "mgmt" / "cli").resolve()),))[3] == ""
+
+
+def mcp_spec(tmp_path, network=False):
+    (tmp_path / "pinned").mkdir(exist_ok=True)
+    made = G.spec_for({"verification": {"sandbox": "prefer"}}, bindings={}, home=tmp_path / "home",
+                      management=tmp_path / "mgmt", default_home=tmp_path / "defhome", kind="mcp", network=network,
+                      cache_anchor=tmp_path / "cfg" / "mcp" / "c1", cache_only=True)  # fmt: skip
+    return dataclasses.replace(made, pinned=(str(tmp_path / "pinned"),))
+
+
+def test_an_mcp_server_profile_denies_every_write_but_its_cache_and_the_network(tmp_path):
+    """T-125 1a: every file write denied after the protections, then only the cache, its temporary
+    folder and a few devices opened again; no address reached (not localhost), no port served."""
+    s = mcp_spec(tmp_path)
+    profile, params = G.darwin_profile(s)
+    lines = profile.splitlines()
+    deny = lines.index("(deny file-write*)")
+    opened = next(i for i, line in enumerate(lines) if line.startswith("(allow file-read-data file-write*"))
+    assert deny < opened and any("/dev/null" in line for line in lines[deny:opened + 1])
+    assert s.cache in params.values() and '(allow network-outbound (remote ip "localhost:*"))' not in profile
+    assert "(deny network-inbound)" in profile and "(deny network-outbound (remote ip))" in profile
+    allowed = G.darwin_profile(mcp_spec(tmp_path, network=True))[0]
+    assert "(deny network-outbound (remote ip))" not in allowed and "(deny network-inbound)" in allowed
+
+
+def test_an_mcp_server_on_linux_sees_a_read_only_root_and_only_its_cache_bound_writable(tmp_path):
+    s = mcp_spec(tmp_path)
+    args = G.bwrap_args(s, environ={}, uid=None)
+    assert args[args.index("--ro-bind"):args.index("--ro-bind") + 3] == ["--ro-bind", "/", "/"]
+    assert ("--dev-bind", "/", "/") not in list(zip(args, args[1:], args[2:])) and "--unshare-net" in args  # the root, not /dev/null (T-150)
+    bound = [args[i + 1] for i, part in enumerate(args) if part == "--bind-try"]
+    assert s.cache in bound and str(tmp_path / "pinned") not in bound  # a pinned folder is not made writable again
+    assert "--unshare-net" not in G.bwrap_args(mcp_spec(tmp_path, network=True), environ={}, uid=None)
+
+
+def test_an_mcp_server_cache_is_never_filled_from_the_user_s_caches(tmp_path, monkeypatch):
+    seen = []
+    monkeypatch.setattr(G.sandbox_env, "prepare", lambda cache, home, **kw: seen.append(kw.get("environ")) or ("", ""))
+    monkeypatch.setattr(G.sandbox_ipc, "prepare_tmp", lambda *a: "")
+    G._with_cache(mcp_spec(tmp_path), {})
+    assert seen and seen[0][G.sandbox_env.FILL_SWITCH] == "off"
+    G._with_cache(spec(tmp_path), {})
+    assert seen[1] is None  # a verification command's cache is filled as before
+
+
+def test_an_mcp_server_opens_nothing_again_but_its_cache_and_its_own_temporary_folder(tmp_path):
+    """T-125 1a (Codex): a temporary folder in the home, a worktree or a CLI home is never written
+    again after the global denial, however the spec was made."""
+    shared = tmp_path / "home" / "shared-tmp"
+    shared.mkdir(parents=True)
+    base = {"bindings": {}, "home": tmp_path / "home", "management": tmp_path / "mgmt", "kind": "mcp",
+            "default_home": tmp_path / "defhome", "cache_anchor": tmp_path / "cfg" / "mcp" / "c1", "cache_only": True}  # fmt: skip
+    s = G.spec_for({"verification": {"sandbox": "prefer"}}, tempdir=shared, **base)
+    assert s.writable == () and s.reopen == () and str(shared) not in G.darwin_profile(s)[1].values()
+    worktree = {"s": {"worktree": str(tmp_path / "wt"), "path": str(tmp_path / "src")}}
+    assert G.spec_for({"verification": {"sandbox": "prefer"}}, **{**base, "bindings": worktree}).refused
+    claude = tmp_path / "mgmt" / "cli" / "claude"
+    claude.mkdir(parents=True)
+    assert G.spec_for({"verification": {"sandbox": "prefer"}}, app_home=claude, app_tool="claude", **base).refused
+    made = dataclasses.replace(s, writable=(str(tmp_path / "wt"),), reopen=(str(shared),))
+    _, params = G.darwin_profile(made)
+    assert str(tmp_path / "wt") not in params.values() and str(shared) not in params.values()
+    assert not any(p == str(tmp_path / "wt") for p in G.bwrap_args(made, environ={}, uid=None))
+
+
+@pytest.mark.parametrize("make", [lambda p: spec(p), lambda p: mcp_spec(p)])
+def test_linux_hides_the_cache_root_and_binds_only_this_project_s_cache_again(tmp_path, make):
+    """Other projects' caches and the fill copies are not readable inside (T-138)."""
+    s = make(tmp_path)
+    assert s.cache and s.cache_root
+    mounts = _mounts(G.bwrap_args(s, environ={}, uid=None))
+    hidden, bound = ("--tmpfs", None, s.cache_root), ("--bind-try", s.cache, s.cache)
+    assert hidden in mounts and bound in mounts and mounts.index(hidden) < mounts.index(bound)
+    assert not any(dest == s.cache_root for op, _, dest in mounts if op != "--tmpfs")
+    params = G.darwin_profile(s)[1]
+    assert any(key.startswith("C") and value == s.cache_root for key, value in params.items())  # macOS: contents denied
+
+
+def test_linux_binds_a_worktree_below_the_cache_root_again(tmp_path):
+    """A cache root set above the worktree (DEVROSTER_SANDBOX_CACHE) does not drop the worktree (T-138)."""
+    import dataclasses
+
+    s = spec(tmp_path)
+    above = os.path.dirname(s.writable[0])
+    os.makedirs(s.writable[0], exist_ok=True)
+    s = dataclasses.replace(s, cache_root=above, cache=os.path.join(above, "key"))
+    mounts = _mounts(G.bwrap_args(s, environ={}, uid=None))
+    assert ("--tmpfs", None, above) in mounts and ("--bind-try", s.writable[0], s.writable[0]) in mounts
+
+
+def test_linux_does_not_bring_back_another_project_s_cache_kept_read_only(tmp_path):
+    """A write-protected path inside another project's cache (an approved cache variable pointing
+    there) is not bound again over the hidden cache root: the bind would show its contents (T-138)."""
+    import dataclasses
+
+    s = spec(tmp_path)
+    other = os.path.join(s.cache_root, "otherkey", "npm")
+    os.makedirs(other, exist_ok=True)
+    s = dataclasses.replace(s, protected_write=(*s.protected_write, other))
+    mounts = _mounts(G.bwrap_args(s, environ={}, uid=None))
+    assert not any(dest == other for _, _, dest in mounts) and ("--bind-try", s.cache, s.cache) in mounts
+
+
+def test_linux_leaves_a_cache_root_that_does_not_exist_yet_alone(tmp_path):
+    """A read-only scan prepares no cache: a missing root is not a mount point on a read-only root (T-138)."""
+    import dataclasses
+
+    s = dataclasses.replace(spec(tmp_path), cache_root=str(tmp_path / "no-cache-yet"), read_only=True)
+    assert not any(dest == s.cache_root for _, _, dest in _mounts(G.bwrap_args(s, environ={}, uid=None)))
+
+
+def test_running_is_opened_again_only_for_this_task_s_folders_under_the_cache_root(tmp_path):
+    """T-149: the cache, a worktree or reopened folder inside the root; never the root itself, a
+    folder above it, or anything for a read-only scan."""
+    import dataclasses
+
+    from agent_dev.adapters.sandbox_ipc import reopened_runs
+
+    s = spec(tmp_path)
+    root = s.cache_root
+    inside, above = os.path.join(root, "wt"), os.path.dirname(root)
+    assert reopened_runs(s) == (s.cache,)
+    assert reopened_runs(dataclasses.replace(s, writable=(inside, above), reopen=(root,))) == (s.cache, inside)
+    assert reopened_runs(dataclasses.replace(s, writable=(inside,), read_only=True)) == ()
+
+
+def test_a_missing_user_setting_is_an_empty_file_not_a_refusal(tmp_path):
+    """bwrap's --ro-bind is nodev: /dev/null bound there is refused on open, and cargo stops on a
+    config it cannot read. A missing setting is /dev/null with device access, read as empty (T-139)."""
+    s = spec(tmp_path)
+    mounts = _mounts(G.bwrap_args(s, environ={}, uid=None))
+    empty = [(op, dest) for op, source, dest in mounts if source == "/dev/null" and dest.startswith(s.cache)]
+    assert empty and all(op == "--dev-bind-try" for op, _ in empty), empty
+
+
+@pytest.mark.skipif(os.name == "nt", reason="links")
+def test_a_user_setting_linked_to_dev_null_is_bound_with_device_access(tmp_path):
+    """~/.cargo/config.toml -> /dev/null is the same nodev refusal through a link (T-150)."""
+    s = spec(tmp_path)
+    (tmp_path / "home" / ".cargo").mkdir(parents=True)
+    os.symlink(tmp_path / "hop", tmp_path / "home" / ".cargo" / "config.toml")  # through a link outside the home
+    os.symlink("/dev/null", tmp_path / "hop")
+    mounts = _mounts(G.bwrap_args(s, environ={}, uid=None))
+    target = os.path.join(s.cache, "cargo", "config.toml")
+    # /dev/null by name: bwrap resolves its sources again, so a link swapped in between would get device access
+    assert [(op, source) for op, source, dest in mounts if dest == target] == [("--dev-bind-try", "/dev/null")]
+
+
+def test_only_a_scan_reads_its_own_run_folder_in_the_cli_folder_again(tmp_path):
+    """T-159: the scanner's copy (cli/scan/<16 hex>, a real folder) is read again by a scan only;
+    any other place in the CLI folder, and that folder for any other kind, stays protected."""
+    cli = tmp_path / "mgmt" / "cli"
+    run = cli / "scan" / ("a" * 16)
+    others = [cli / "scan" / "not-a-run-name!!", cli / "scan" / ("A" * 16), cli / "scan" / ("a" * 15),
+              cli / "claude" / "projects", cli / "gemini-run" / ("b" * 16), cli / "scan",
+              cli / "claude" / "scan" / ("d" * 16)]  # fmt: skip
+    for folder in (run, *others):
+        folder.mkdir(parents=True, exist_ok=True)
+    ok = spec(tmp_path, kind="scan", readable=[run])
+    assert ok.readable == (str(run.resolve()),) and "readable" not in ok.refused
+    for kind in ("gate", "cli", "mcp"):
+        assert "보호 위치와 겹침" in spec(tmp_path, kind=kind, readable=[run]).refused, kind
+    for place in others:
+        assert "보호 위치와 겹침" in spec(tmp_path, kind="scan", readable=[place]).refused, place
+    (cli / "scan" / ("c" * 16)).symlink_to(tmp_path / "elsewhere", target_is_directory=True)
+    (tmp_path / "elsewhere").mkdir()
+    assert "실제 폴더가 아님" in spec(tmp_path, kind="scan", readable=[cli / "scan" / ("c" * 16)]).refused
+
+
+# --- T-183: a command without the network gets no proxy names -------------------------------------
+
+PROXIES = {"PATH": "/x", "HTTPS_PROXY": "http://u:s3cret@proxy.test:8080", "http_proxy": "http://proxy.test:3128",
+           "Ftp_Proxy": "ftp://proxy.test", "NO_PROXY": "corp.test"}  # fmt: skip
+
+
+def _pairs(argv, flag):
+    return [argv[i + 1] for i, part in enumerate(argv[:-1]) if part == flag]
+
+
+def test_a_command_without_the_network_is_given_no_proxy_and_sends_everything_direct(tmp_path, monkeypatch):
+    tool(monkeypatch, "sandbox-exec")
+    wrapped = G.wrap([sys.executable, "-c", "pass"], spec(tmp_path), env=dict(PROXIES), cwd=tmp_path)
+    wrapped.release()
+    argv = wrapped.argv
+    assert {"HTTPS_PROXY", "http_proxy", "Ftp_Proxy", "BASH_ENV", "ENV"} <= set(_pairs(argv, "-u"))
+    assert "NO_PROXY=*" in argv and "no_proxy=*" in argv
+    java = [p.split("=", 1)[1] for p in argv if p.startswith("JAVA_TOOL_OPTIONS=")]
+    assert len(java) == 1 and java[0].split()[-1] == G.JAVA_IPV4  # macOS: Java over IPv4 (alone or after the tmpdir option)
+    assert not any("s3cret" in part or "proxy.test" in part for part in argv)  # values never ride on argv
+
+
+def test_a_command_with_the_network_keeps_its_proxy(tmp_path, monkeypatch):
+    tool(monkeypatch, "sandbox-exec")
+    wrapped = G.wrap([sys.executable, "-c", "pass"], spec(tmp_path, network=True), env=dict(PROXIES), cwd=tmp_path)
+    wrapped.release()
+    assert set(_pairs(wrapped.argv, "-u")) == {"BASH_ENV", "ENV"}
+    assert not any(part.startswith(("NO_PROXY=", "no_proxy=")) or G.JAVA_IPV4 in part for part in wrapped.argv)
+
+
+def test_bwrap_removes_the_proxy_names_too_and_leaves_java_alone(tmp_path, monkeypatch):
+    monkeypatch.setattr(G.shutil, "which", lambda name, **k: "/usr/bin/bwrap" if name == "bwrap" else sys.executable)
+    tool(monkeypatch, "bwrap")
+    wrapped = G.wrap(["python3", "-c", "pass"], spec(tmp_path), env=dict(PROXIES), cwd=tmp_path)
+    wrapped.release()
+    argv = wrapped.argv
+    assert {"HTTPS_PROXY", "http_proxy", "Ftp_Proxy"} <= set(_pairs(argv, "--unsetenv"))
+    settings = {argv[i + 1]: argv[i + 2] for i, part in enumerate(argv[:-2]) if part == "--setenv"}
+    assert settings.get("NO_PROXY") == "*" and settings.get("no_proxy") == "*" and G.JAVA_IPV4 not in settings.get("JAVA_TOOL_OPTIONS", "")
+
+
+def test_without_a_given_environment_the_inherited_proxy_names_are_removed(tmp_path, monkeypatch):
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxy.test:1")
+    tool(monkeypatch, "sandbox-exec")
+    wrapped = G.wrap([sys.executable, "-c", "pass"], spec(tmp_path), env=None, cwd=tmp_path)
+    wrapped.release()
+    assert "HTTPS_PROXY" in _pairs(wrapped.argv, "-u")
+
+
+def test_offline_values_keep_a_java_option_already_set():
+    values, unset = G.offline({"JAVA_TOOL_OPTIONS": "-Djava.io.tmpdir=/t"}, {"no_proxy": "x", "ALL_PROXY": "y"}, True)
+    assert values == {"JAVA_TOOL_OPTIONS": f"-Djava.io.tmpdir=/t {G.JAVA_IPV4}", "NO_PROXY": "*", "no_proxy": "*"}
+    assert unset == ("ALL_PROXY",)  # no_proxy is set again, not removed
+    values, _ = G.offline({}, {"JAVA_TOOL_OPTIONS": "-Xmx1g"}, True)
+    assert values["JAVA_TOOL_OPTIONS"] == f"-Xmx1g {G.JAVA_IPV4}"
+    assert "JAVA_TOOL_OPTIONS" not in G.offline({}, {"JAVA_TOOL_OPTIONS": "-Xmx1g"}, False)[0]
+
+
+# --- T-198 D3: a folder ``..`` leaves after a link is on the way too --------------------------
+
+
+def _leaving(tmp_path):
+    """``~/.ssh`` pointing through the worktree's ``sub`` and four ``..`` to a folder beside it:
+    made ``sub`` a link from inside, the path would end elsewhere (M1)."""
+    root = tmp_path.resolve()
+    worktree, home = root / "wt" / "T" / "src", root / "home"
+    (worktree / "sub").mkdir(parents=True)
+    (root / "keys").mkdir()
+    home.mkdir()
+    (home / ".ssh").symlink_to(f"{worktree / 'sub'}/../../../../keys")
+    return root, worktree, home
+
+
+@posix_only
+def test_a_folder_left_by_dot_dot_after_a_link_is_on_the_way(tmp_path):
+    """C1·C4: kept on the way; a ``..`` in the path given, before any link, is not."""
+    root, worktree, home = _leaving(tmp_path)
+    real, links = walk(home / ".ssh")
+    assert real == str(root / "keys") and str(worktree / "sub") in links and str(home / ".ssh") in links
+    (home / "a").mkdir()
+    (home / "b").mkdir()
+    assert walk(home / "a" / ".." / "b") == (str(home / "b"), [])
+
+
+@posix_only
+def test_a_protected_path_leaving_the_worktree_by_dot_dot_refuses_the_run(tmp_path):
+    """C2."""
+    _leaving(tmp_path)
+    assert "보호할 위치가 작업 폴더 안에 있거나 작업 폴더·캐시와 겹침" in spec(tmp_path.resolve()).refused
+
+
+@posix_only
+def test_a_stow_link_by_dot_dot_pins_nothing_new(tmp_path):
+    """C3: ``~/.config/nvim -> ../dotfiles/nvim/.config/nvim``: the folder left (``~/.config``) is
+    kept in place already (protected paths lie below it); the same link without ``..`` pins the same."""
+    found = []
+    for name, target in (("rel", "../dotfiles/nvim/.config/nvim"), ("abs", None)):
+        base = tmp_path.resolve() / name
+        home = base / "home"
+        (home / "dotfiles" / "nvim" / ".config" / "nvim").mkdir(parents=True)
+        (home / ".config").mkdir()
+        (home / ".config" / "nvim").symlink_to(target or home / "dotfiles" / "nvim" / ".config" / "nvim")
+        made = spec(base)
+        assert not made.refused, made.refused
+        found.append({p.replace(str(base), "") for p in made.pinned})
+    assert found[0] == found[1] and "/home/.config" in found[0]
+
+
+@posix_only
+def test_a_folder_left_by_dot_dot_in_a_temporary_folder_in_the_home_keeps_it_closed(tmp_path):
+    """C5."""
+    root = tmp_path.resolve()
+    home = root / "home"
+    (home / "t" / "x").mkdir(parents=True)
+    (root / "keys").mkdir()
+    (home / ".ssh").symlink_to(f"{home / 't' / 'x'}/../../../keys")
+    made = spec(root, tempdir=str(home / "t"))
+    assert not made.reopen and NOTE_TMP_LINKED in made.notes
+
+
+@posix_only
+def test_the_folders_above_a_link_or_a_folder_on_the_way_are_kept_in_place(tmp_path):
+    """C6 (P2-3): ``~/.ssh -> <tmp>/routes/group/step/../next``, ``next -> <elsewhere>/keys``: the
+    link, the folder left and the folders above them, not only those above the target."""
+    root = tmp_path.resolve()
+    group = root / "ut" / "routes" / "group"
+    (group / "step").mkdir(parents=True)
+    (root / "far" / "keys").mkdir(parents=True)
+    (group / "next").symlink_to(root / "far" / "keys")
+    (root / "home").mkdir()
+    (root / "home" / ".ssh").symlink_to(f"{group / 'step'}/../next")
+    pinned = set(spec(root).pinned)
+    assert {str(group / "step"), str(group / "next"), str(group), str(group.parent)} <= pinned, sorted(pinned)
+
+
+@posix_only
+def test_where_each_protected_place_came_from_is_told_by_its_place(tmp_path):
+    """G4: ``protect_from`` keeps what a chosen item gave, even if another gave it too."""
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").symlink_to(tmp_path / "a")
+    a, b, c = tmp_path / "a", tmp_path / "b", tmp_path / "c"
+    found, chosen = protect_from([a, b, c], [], lambda i: i == 1)
+    assert found == protect([a, b, c], []) and chosen == (str(a.resolve()),)
+    assert protect_from([a, c], [], lambda i: i == 1)[1] == (str(c.resolve()),)
+    assert protect_from([a, c], [], lambda i: False)[1] == ()
+
+
+
+@posix_only
+def test_a_folder_kept_in_place_in_the_isolation_s_own_tmp_is_not_bound_from_the_host(tmp_path):
+    """Linux (Codex PR② verify 1·2, P2): bwrap gives the command a fresh /tmp; binding a host
+    folder there to keep it in place (a folder above, or the folder of a link on the way) would show
+    the host's /tmp again. What bwrap does not make new (/var/tmp here) is still kept in place."""
+    with tempfile.TemporaryDirectory(dir="/tmp") as fresh, tempfile.TemporaryDirectory(dir=HOST_SHARED) as shared:
+        for top in (fresh, shared):  # a folder above a protected path; a link on the way, in its own folder
+            (Path(top) / "d").mkdir()
+            (Path(top) / "l").mkdir()
+            (Path(top) / "l" / "lnk").symlink_to(Path(top) / "d")
+        pinned = tuple(str(Path(top) / name) for top in (fresh, shared) for name in ("d", "l/lnk"))
+        mounts = _mounts(G.bwrap_args(dataclasses.replace(spec(tmp_path), pinned=pinned), environ={}, uid=None))
+        assert not [m for m in mounts if m[2].startswith(fresh + "/") or m[2] == fresh], mounts
+        assert ("--bind-try", f"{shared}/d", f"{shared}/d") in mounts, mounts
+        assert ("--ro-bind-try", f"{shared}/l", f"{shared}/l") in mounts, mounts
+
+
+
+def test_only_what_bwrap_makes_new_is_left_unpinned_and_never_covered_on_linux():
+    """Codex PR② verify 3·4: /tmp and /dev/shm are made new; /private/tmp (a plain folder on Linux)
+    and the rest of /dev are the host's, seen as they are, and kept in place as before. In a new one
+    only what the command opens is kept; the new mounts themselves (or what holds them) never get a
+    mount over them."""
+    paths = ["/private/tmp/a", "/dev/a", "/dev/shm/a", "/tmp/a", "/tmp", "/dev/shm", "/tmpx/a", "/tmp/mine/x"]
+    assert G.host_pins(paths, ("/tmp/mine", None)) == ["/private/tmp/a", "/dev/a", "/tmpx/a", "/tmp/mine/x"]
+    assert [p for p in ["/tmp", "/dev/shm", "/dev", "/", "/tmp/a", "/dev/null", "/private/tmp"] if G.fresh_covered(p)] == ["/tmp", "/dev/shm", "/dev", "/"]
+
+
+@posix_only
+@posix_only
+@pytest.mark.parametrize("fresh_root", [False, True])
+def test_in_a_mount_made_new_views_and_hidings_stay_and_only_pins_and_the_mount_itself_go(tmp_path, monkeypatch, fresh_root):
+    """Codex PR② verify 4 (P2) and the 5th review (P2): an editor's link to /tmp or /dev/shm itself
+    puts it among what is kept from being written; bound read-only, the host's would cover the new
+    one. Below it (the whole test made a new mount, as /tmp is on Linux runners) what the command
+    reads stays: the repository's read-only view (git reads the worktree's .git there) and the
+    hiding of a secret in it; only a pin outside what the command opens goes."""
+    root = str(tmp_path.resolve())
+    if fresh_root:
+        monkeypatch.setattr(I, "LINUX_FRESH", (root,))
+    for name in ("src", "home/.ssh", "wt/T/src", "d"):
+        (tmp_path / name).mkdir(parents=True)
+    made = spec(tmp_path)
+    s = dataclasses.replace(made, protected_write=(*made.protected_write, *((root,) if fresh_root else ())),
+                            pinned=(*made.pinned, f"{root}/d"))  # fmt: skip
+    mounts = _mounts(G.bwrap_args(s, environ={}, uid=None))
+    assert ("--ro-bind-try", f"{root}/src", f"{root}/src") in mounts and ("--tmpfs", None, f"{root}/home/.ssh") in mounts
+    assert ("--bind-try", f"{root}/wt/T/src", f"{root}/wt/T/src") in mounts
+    if fresh_root:  # only the new mount itself there, nothing of the host's over it; no pin outside the worktree
+        assert [m for m in mounts if m[2] == root] == [("--tmpfs", None, root)], mounts
+        assert not [m for m in mounts if m[2] == f"{root}/d"], mounts
+
+
+@posix_only
+@pytest.mark.skipif(os.name != "nt" and os.getuid() == 0, reason="root may write anywhere")
+def test_a_folder_its_owner_cannot_write_now_still_has_what_is_in_it_kept(tmp_path):
+    """Codex PR② verify 3 (P2): a folder of this user made read-only (0555) can be made writable again
+    from inside (its mode is not kept); what is in it is pinned all the same. A folder of the system's
+    is not."""
+    shut = tmp_path / "shut"
+    (shut / "inner").mkdir(parents=True)
+    shut.chmod(0o555)
+    try:
+        assert changeable(str(shut)) and str(shut / "inner") in pins((str(shut / "inner" / "x"),), [])
+    finally:
+        shut.chmod(0o755)
+    assert not changeable("/")

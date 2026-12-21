@@ -1,17 +1,12 @@
-"""T-111 stage 3a (Linux): a protected place that does not exist yet cannot be made from inside,
-the observation folder of a pytest gate is opened only from a trusted temporary folder, and a
-link on its way is said as such. bwrap does not run here: argv and unit tests only (the real
+"""T-111 stage 3a (Linux): a protected place that does not exist yet cannot be made from inside.
+(A pytest gate's observation folder is in DevRoster's CLI folder since T-159: test_gate_sandbox.) bwrap does not run here: argv and unit tests only (the real
 behaviour is measured in the public CI, T-57)."""
 
-import dataclasses
 import os
-import stat
-from pathlib import Path
 
 import pytest
 
 from agent_dev.adapters import gate_sandbox as G
-from agent_dev.adapters import verification
 from agent_dev.adapters.sandbox_paths import missing_guards
 
 posix = pytest.mark.skipif(os.name == "nt", reason="POSIX paths and modes")
@@ -19,12 +14,11 @@ posix = pytest.mark.skipif(os.name == "nt", reason="POSIX paths and modes")
 
 @pytest.fixture(autouse=True)
 def _not_the_host_tmp(monkeypatch):
-    """Linux CI keeps tmp_path under /tmp, which guards and observation folders treat specially:
+    """Linux CI keeps tmp_path under /tmp, which guards treat specially:
     these tests stand for any other folder; the /tmp rules have tests of their own."""
     from agent_dev.adapters import sandbox_paths
 
     monkeypatch.setattr(sandbox_paths, "ISOLATION_OWN", ("/devroster-isolation-own",))
-    monkeypatch.setattr(verification, "TMP_ROOTS", ("/devroster-host-tmp",))
 
 
 def _binds(args, kind):
@@ -73,88 +67,6 @@ def test_an_observation_folder_with_a_folder_above_that_holds_a_link_stays_writa
     spec = G.Spec(mode="require", writable=(str(plugin),), home=(str(home),), pinned=(str(tmp / "link"),))
     args = G.bwrap_args(spec, environ={}, uid=None)
     assert str(tmp) not in _binds(args, "--ro-bind-try") and str(plugin) in _binds(args, "--bind-try")
-
-
-def _observed(monkeypatch, tmp_path, mode):
-    parent = tmp_path / "t"
-    parent.mkdir()
-    plugin = parent / "devroster-pytest-abc"
-    plugin.mkdir()
-    parent.chmod(mode)
-    monkeypatch.setattr(verification.tempfile, "gettempdir", lambda: str(parent))
-    monkeypatch.setattr(verification, "observed_folder", lambda env: str(plugin))
-    monkeypatch.setattr(verification, "_outside_tmp", lambda parent: "")  # its own test below
-    monkeypatch.setattr(verification, "_own_group", lambda info: True)  # its own test below
-    return parent, plugin
-
-
-@posix
-def test_the_observation_folder_is_opened_only_from_a_temporary_folder_others_cannot_change(tmp_path, monkeypatch):
-    base = G.Spec(mode="prefer", writable=("/w",))
-    parent, plugin = _observed(monkeypatch, tmp_path, 0o700)
-    assert verification.with_observation(base, {}, platform="linux").writable == ("/w", str(plugin))
-    parent.chmod(0o775)  # this user's own group (umask 002): fine
-    assert verification.with_observation(base, {}, platform="linux").writable[-1] == str(plugin)
-    parent.chmod(0o777)  # anyone may rename it away
-    assert "sticky" in verification.with_observation(base, {}, platform="linux").refused
-    monkeypatch.setattr(verification, "_own_group", lambda info: False)  # a group others are in
-    parent.chmod(0o775)
-    assert "sticky" in verification.with_observation(base, {}, platform="linux").refused
-    parent.chmod(0o700)
-    parent.parent.chmod(0o777)  # a folder above it, too
-    try:
-        assert "sticky" in verification._shared_parent(str(parent))
-    finally:
-        parent.parent.chmod(0o700)
-    parent.chmod(0o1777)  # /tmp's own shape: this user's folder in it cannot be touched by others
-    assert verification.with_observation(base, {}, platform="linux").writable[-1] == str(plugin)
-    monkeypatch.setattr(os, "getuid", lambda: os.stat(parent).st_uid + 1)  # another user's (not root)
-    assert "다른 사용자 소유" in verification._shared_parent(str(parent))  # whatever its sticky bit
-    parent.chmod(stat.S_IRWXU)
-
-
-@posix
-def test_a_link_on_the_observation_folder_s_way_is_said_as_such(tmp_path, monkeypatch):
-    real = tmp_path / "real"
-    (real / "devroster-pytest-abc").mkdir(parents=True)
-    (tmp_path / "via").symlink_to(real)
-    plugin = tmp_path / "via" / "devroster-pytest-abc"
-    monkeypatch.setattr(verification.tempfile, "gettempdir", lambda: str(tmp_path / "via"))
-    monkeypatch.setattr(verification, "observed_folder", lambda env: str(plugin))
-    monkeypatch.setattr(verification, "_outside_tmp", lambda parent: "")
-    made = verification.with_observation(G.Spec(mode="prefer"), {}, platform="linux")
-    assert verification.OBSERVED_LINK in made.refused and dataclasses.replace(made, refused="").writable == ()
-    assert Path(real / "devroster-pytest-abc").is_dir()
-
-
-@posix
-def test_the_observation_folder_is_opened_only_under_the_host_s_tmp(tmp_path, monkeypatch):
-    """3a adversarial review (middle): elsewhere outside the home other isolated commands write and
-    could swap the folder for a link between the check and the bind; /tmp is each one's own."""
-    monkeypatch.setattr(verification, "TMP_ROOTS", ("/tmp", "/private/tmp"))
-    assert verification._outside_tmp("/tmp") == "" and verification._outside_tmp("/tmp/me") == ""
-    assert verification._outside_tmp("/var/devroster-never/t") == verification.OBSERVED_OUTSIDE_TMP
-    monkeypatch.setattr(verification, "TMP_ROOTS", ("/devroster-host-tmp",))  # tmp_path stands outside it
-    parent = tmp_path / "scratch"
-    (parent / "devroster-pytest-abc").mkdir(parents=True)
-    parent.chmod(0o700)
-    monkeypatch.setattr(verification.tempfile, "gettempdir", lambda: str(parent))
-    monkeypatch.setattr(verification, "observed_folder", lambda env: str(parent / "devroster-pytest-abc"))
-    made = verification.with_observation(G.Spec(mode="prefer"), {}, platform="linux")
-    assert verification.OBSERVED_OUTSIDE_TMP in made.refused
-
-
-def test_only_a_user_s_own_private_group_may_write(monkeypatch):
-    from types import SimpleNamespace
-
-    if os.name == "nt":
-        pytest.skip("POSIX groups")
-    mine = SimpleNamespace(st_uid=os.getuid(), st_gid=os.getgid())
-    monkeypatch.setattr(verification.grp, "getgrgid", lambda gid: SimpleNamespace(gr_mem=[]))
-    assert verification._own_group(mine) is True
-    monkeypatch.setattr(verification.grp, "getgrgid", lambda gid: SimpleNamespace(gr_mem=["someone"]))
-    assert verification._own_group(mine) is False
-    assert verification._own_group(SimpleNamespace(st_uid=os.getuid() + 1, st_gid=os.getgid())) is False
 
 
 @posix

@@ -117,18 +117,40 @@ def owned(returncode=None, pid=7):
     return SimpleNamespace(_waitpid_lock=threading.Lock(), returncode=returncode, pid=pid)
 
 
-def test_an_already_reaped_child_has_exited_and_is_never_signalled(monkeypatch):
+@pytest.fixture(params=["here", "win32"])
+def platform(request, monkeypatch):
+    """Reaped children stay a no-op on Windows too: the Windows refusal comes after those checks."""
+    if request.param == "win32":
+        monkeypatch.setattr(process_group.sys, "platform", "win32")
+
+
+def test_an_already_reaped_child_has_exited_and_is_never_signalled(monkeypatch, platform):
     monkeypatch.setattr(process_group, "_exited_pid", lambda pid: pytest.fail("looked at a reaped PID"))
     monkeypatch.setattr(process_group.os, "killpg", lambda *a: pytest.fail("signalled a reaped PID"), raising=False)
     assert process_group.exited_unreaped(owned(returncode=0)) is True
     process_group.signal_owned_group(owned(returncode=0), 15)
 
 
-def test_a_child_reaped_elsewhere_counts_as_exited_and_is_not_signalled(libc, monkeypatch):
+def test_a_child_reaped_elsewhere_counts_as_exited_and_is_not_signalled(libc, monkeypatch, platform):
     libc(("errno", errno.ECHILD), ("errno", errno.ECHILD))
     monkeypatch.setattr(process_group.os, "killpg", lambda *a: pytest.fail("signalled a reaped PID"), raising=False)
     assert process_group.exited_unreaped(owned()) is True
     process_group.signal_owned_group(owned(), 15)
+
+
+def test_a_live_child_is_never_group_signalled_on_windows(monkeypatch):
+    monkeypatch.setattr(process_group, "_exited_pid", lambda pid: 0)
+    monkeypatch.setattr(process_group.os, "killpg", lambda *a: pytest.fail("killpg on Windows"), raising=False)
+    monkeypatch.setattr(process_group.sys, "platform", "win32")
+    with pytest.raises(process_group.GroupPinUnavailable):
+        process_group.signal_owned_group(owned(), 15)
+
+
+def test_windows_cannot_pin_without_the_libc_fallback(monkeypatch):
+    monkeypatch.setattr(process_group.sys, "platform", "win32")
+    monkeypatch.setattr(process_group, "_LIBC_WAITID", None)
+    with pytest.raises(process_group.GroupPinUnavailable):
+        process_group.pin_check()
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX re-parenting")

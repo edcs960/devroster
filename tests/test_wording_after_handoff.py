@@ -4,6 +4,7 @@ import json
 from importlib.resources import files
 
 import pytest
+from conftest import browser_timeout
 
 from agent_dev.adapters import requirement_changes as rc
 from agent_dev.adapters import studio_handoff as sh
@@ -457,7 +458,7 @@ def test_screens_in_a_browser(handed):
         outcome = subprocess.run(
             ["node", str(Path(__file__).with_name("wording_after_handoff_browser.cjs")), module, executable,
              url(studio_http.server_port), url(changes_http.server_port), url(pages_http.server_port), pid],
-            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180, check=False,
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=browser_timeout(180), check=False,
         )  # fmt: skip
         assert outcome.returncode == 0, outcome.stdout + outcome.stderr
     finally:

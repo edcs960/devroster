@@ -10,9 +10,9 @@ import os
 import shutil
 import stat
 import sys
-import tempfile
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
+from agent_dev.core.cli_home import app_home, new_private, run_folder
 from agent_dev.domain.content import digest
 
 MAX_REPORT = 1_000_000
@@ -31,8 +31,9 @@ def pytest_runtest_logreport(report):
 def pytest_sessionfinish(session, exitstatus):
     value = {"nonce": NONCE, "exit_code": int(exitstatus), "selected": _selected,
              "excluded": _excluded, "reports": _reports}
-    with open(DESTINATION, "x", encoding="utf-8") as stream:
-        os.chmod(DESTINATION, 0o600)
+    # DevRoster made the file (0600): only its content is written, never through a link.
+    flags = os.O_WRONLY | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    with os.fdopen(os.open(DESTINATION, flags), "w", encoding="utf-8") as stream:
         json.dump(value, stream)
 """
 
@@ -40,7 +41,8 @@ def pytest_sessionfinish(session, exitstatus):
 def _read(path, nonce, code, root, command):
     """Validate raw observations before incorporating them into trusted evidence."""
     try:
-        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        # O_NONBLOCK: a FIFO the tests put there is never waited on (T-157); fstat refuses it below.
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
         with os.fdopen(fd, "rb") as stream:
             info = os.fstat(stream.fileno())
             if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > MAX_REPORT:
@@ -97,37 +99,42 @@ def _read(path, nonce, code, root, command):
         return None
 
 
+OBSERVE_FOLDER = "pytest-observe"  # cli/pytest-observe/<16 hex>/{plugin/,observations.json} (T-159)
+
+
 @contextlib.contextmanager
 def observe(command, environment, root, cwd, source_roots=None):
+    """``(env, read, places)`` for one gate command. A supported pytest gets DevRoster's plugin in
+    ``cli/pytest-observe/<16 hex>/plugin`` (read only) writing its observations into the file
+    ``.../observations.json`` DevRoster made (its content only):
+    DevRoster's CLI folder, protected in every isolation and opened again for this command only
+    (``places``: spec_for's readable and writable_again), not the temporary folder a role or
+    another task's Codex may write (T-159). Unsupported: the environment as given, no places."""
     executable = shutil.which(
         command[0], path=environment.get("PATH", os.defpath) if environment is not None else None
     )
+    cli = (app_home() / "cli").resolve()
     supported = (
         len(command) >= 3
         and command[1:3] == ["-m", "pytest"]
         and executable is not None
         and Path(executable).resolve() == Path(sys.executable).resolve()
-        and not any(
-            Path(tempfile.gettempdir()).resolve().is_relative_to(Path(path).resolve())
-            for path in (source_roots or [root])
-        )
+        and not any(cli.is_relative_to(Path(path).resolve()) for path in (source_roots or [root]))
     )
     if not supported:
-        yield environment, lambda code: None
+        yield environment, lambda code: None, {}
         return
     # Outside all source bindings: imports/results never change executable source evidence.
-    with tempfile.TemporaryDirectory(prefix="devroster-pytest-") as folder:
-        directory = Path(folder)
+    with run_folder(OBSERVE_FOLDER) as folder:
+        plugin_dir, destination = folder / "plugin", folder / "observations.json"
+        plugin_dir.mkdir(mode=0o700)
         nonce = os.urandom(24).hex()
         module = "_devroster_observe_" + nonce
-        destination = directory / "observations.json"
-        plugin = directory / (module + ".py")
-        plugin.write_text(
-            "NONCE = " + repr(nonce) + "\nDESTINATION = " + repr(str(destination)) + "\n" + PLUGIN, encoding="utf-8"
-        )
-        plugin.chmod(0o600)
+        new_private(destination, "")  # the one file the gate writes, its content only (T-159)
+        new_private(plugin_dir / (module + ".py"),
+                    "NONCE = " + repr(nonce) + "\nDESTINATION = " + repr(str(destination)) + "\n" + PLUGIN)  # fmt: skip
         env = dict(os.environ if environment is None else environment)
-        env["PYTHONPATH"] = str(directory) + (
+        env["PYTHONPATH"] = str(plugin_dir) + (
             os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else ""
         )
         env["PYTEST_PLUGINS"] = ",".join(filter(None, [env.get("PYTEST_PLUGINS", ""), module]))
@@ -138,17 +145,7 @@ def observe(command, environment, root, cwd, source_roots=None):
                 proof["cwd"] = Path(cwd).resolve().relative_to(Path(root).resolve()).as_posix()
             return proof
 
-        yield env, read
-
-
-def observed_folder(env) -> str:
-    """The folder ``observe`` put its plugin in (its first PYTHONPATH entry), or "": an isolated
-    gate must still read the plugin and write its observations there (Linux has its own /tmp)."""
-    if "_devroster_observe_" not in (env or {}).get("PYTEST_PLUGINS", ""):
-        return ""
-    first = (env.get("PYTHONPATH") or "").split(os.pathsep)[0]
-    # As written, never followed: a link put in its place must not decide what is opened.
-    return first if os.path.isabs(first) and Path(first).name.startswith("devroster-pytest-") else ""
+        yield env, read, {"readable": (str(plugin_dir),), "writable_again": (str(destination),)}
 
 
 def canonical_selector(target, cwd="."):

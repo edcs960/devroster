@@ -1,5 +1,6 @@
 """Bounded, cancellable CLI generation for grounded specifications and safe mocks."""
 
+import logging
 import os
 import sqlite3
 import subprocess
@@ -7,7 +8,7 @@ import threading
 import time
 from typing import Any, NoReturn
 
-from agent_dev.adapters import repository_trust
+from agent_dev.adapters import honeytoken_checks, repository_trust
 from agent_dev.adapters.cli_runner import CliRunnerAdapter
 from agent_dev.adapters.daily_spend import DailyCapReached, studio_gate
 from agent_dev.adapters.gemini_login import is_login_message
@@ -23,6 +24,7 @@ from agent_dev.domain import runner_failure
 from agent_dev.domain.content import digest
 from agent_dev.domain.contracts import PhaseRequest, TaskRecord
 from agent_dev.domain.errors import DomainError, ErrorCode
+from agent_dev.domain.honeytoken import STUDIO_INPUT, STUDIO_SAVE, HoneytokenTripped
 from agent_dev.domain.prompt_cache import CALL_SECTION
 from agent_dev.domain.status import TaskStatus
 from agent_dev.domain.studio import (
@@ -61,6 +63,10 @@ STUDIO_ROLES = {
     "spec_documents": {"planner", "studio"},
     "mock": {"ux-ui", "designer", "studio"},
 }
+
+
+LOG = logging.getLogger(__name__)
+CALL_SECONDS = 900  # one Studio or drift check CLI call (T-172: the ready run panel names it)
 
 
 def price_policy(config_root):
@@ -557,7 +563,6 @@ def cli_generate(kind, data, provider, model, workspace, grant):
         grant.get("runner_config", {}),
         model=model,
         skip_git_repo_check=True,
-        stdin_prompt=True,
         inline_instruction="Return only the requested planning JSON object.\n",
     )
     from agent_dev.adapters.ai_providers import API_PROVIDERS
@@ -613,7 +618,7 @@ def cli_generate(kind, data, provider, model, workspace, grant):
         1,
         frozenset({"code.read"}),
         prompt,
-        900,
+        CALL_SECONDS,
     )
     # The normal execution adapter expects canonical JSON context; Studio owns its output schema.
     runner.runner.timeout_seconds = request.timeout_seconds
@@ -627,6 +632,8 @@ def cli_generate(kind, data, provider, model, workspace, grant):
         runner.runner.sandbox = "read-only"
     failed = True
     refuse_codex(provider, scope)  # right before the process (D-32): the mark may have changed
+    if gate := getattr(runner, "skill_gate", None):  # a drift check's send gate (T-172 D50); Studio has none
+        gate()
     try:
         output = runner.runner.run(Task.from_dict(task.definition), agent, step, prompt)
         failed = False
@@ -736,8 +743,11 @@ def outbound_guard(config_root, data, config=None):
     """``data`` unchanged after checking it holds no secret value of the boundary list.
 
     Masking would break the spec's source quotes, which are checked against the original brief
-    when saved and approved, so such input is refused instead and nothing is sent. Without a
-    project (tests, the fixture generator) nothing is checked."""
+    when saved and approved, so such input is refused instead and nothing is sent. A DevRoster
+    decoy value is refused the same way with or without a project (T-143 D20); without one
+    (tests, the fixture generator) registered values are not checked."""
+    if honeytoken_checks.studio_input(data):
+        raise OutboundRefused(STUDIO_INPUT)
     if not config_root:
         return data
     from agent_dev.domain.content import holds_value
@@ -757,8 +767,10 @@ def failure_message(exc, shared_ai):
     from agent_dev.adapters.repository_trust import RepositoryTrustRefused
 
     settings = "AI 도구 메뉴" if shared_ai else "AI·환경 설정"
-    if isinstance(exc, (OutboundRefused, RepositoryTrustRefused, DailyCapReached)):
+    if isinstance(exc, (OutboundRefused, RepositoryTrustRefused, DailyCapReached, HoneytokenTripped)):
         message = str(exc)  # fixed text, or key names only (never a value)
+    elif isinstance(exc, StudioError) and str(exc) == STUDIO_SAVE:
+        message = STUDIO_SAVE  # a decoy value refused where it would be stored (T-143)
     elif isinstance(exc, StudioError):
         message = "생성 결과의 형식을 검증하지 못했습니다. 입력을 확인한 뒤 다시 생성해주세요."
     elif isinstance(exc, runner_failure.RunnerFailure) and runner_failure.studio_message(exc, settings):
@@ -988,14 +1000,14 @@ class StudioJobs:
 
             try:
                 self._spend_gate()
-                output = self.generator(
+                output = honeytoken_checks.answer(self.generator(  # T-143: the decoded answer
                     "review",
                     outbound_guard(self.config_root, source["data"], member["config"]),
                     member["provider"],
                     member["model"],
                     workspace,
                     dict(grant, runner_config=member["config"], usage_sink=report, trust_scope=self._trust()),
-                )
+                ))
                 results.append(
                     {
                         "lens": lens,
@@ -1012,6 +1024,8 @@ class StudioJobs:
                     raise
                 capped = len(calls)  # the rest is not called; what came back is kept (T-72)
                 break
+            except HoneytokenTripped:
+                raise  # a decoy value stops the round at once: no other reviewer is called (T-143)
             except (DomainError, StudioError, OSError, ValueError, subprocess.SubprocessError):
                 failed += 1  # One reviewer failing does not discard the others.
             finally:
@@ -1097,10 +1111,10 @@ class StudioJobs:
 
                 try:
                     self._spend_gate()
-                    return self.generator(
+                    return honeytoken_checks.answer(self.generator(
                         step_kind, outbound_guard(self.config_root, step_data, runner_config), provider, model,
                         workspace, dict(grant, usage_sink=report, trust_scope=self._trust()),
-                    )  # the scope again per step: a project saved meanwhile is found
+                    ))  # the scope again per step; the decoded answer checked for decoys (T-143)
                 finally:
                     self._record_usage(
                         job_id, project_id, step_kind, reports, time.monotonic() - started, policy,
@@ -1185,6 +1199,8 @@ class StudioJobs:
                 store.bump(db, project_id, "job.completed", {"id": job_id, "revision": revision})
         except Exception as exc:  # noqa: BLE001 -- Public status never includes raw provider output or credentials.
             message = failure_message(exc, self._shared_ai())
+            if isinstance(exc, HoneytokenTripped):  # the masked fields only; Studio has no registry events
+                LOG.warning("Honeytoken tripped: %s", {**exc.fields(), "node": "studio:" + kind})
             with store.transaction() as db:
                 changed = db.execute(
                     "UPDATE jobs SET state='failed',message=? WHERE id=? AND state IN('queued','running')",

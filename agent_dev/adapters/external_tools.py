@@ -8,8 +8,25 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-from agent_dev.adapters.windows_launch import windows_command
+from agent_dev.adapters import git_guard
+from agent_dev.adapters.pipe_ownership import spawn
+from agent_dev.adapters.windows_launch import find_executable
 from agent_dev.domain.errors import DomainError, ErrorCode
+from agent_dev.scm import github_target
+
+DRAIN_SECONDS = 10  # after the kill: a process outside our group/Job may still hold the pipes
+GITHUB_READS = frozenset({"pulls", "actions/runs"})
+UNSUPPORTED_READ = "지원하지 않는 GitHub 조회입니다. 허용된 조회만 쓸 수 있습니다."
+READ_SHAPE = (
+    "GitHub 조회 대상은 호스트/소유자/저장소 형식이어야 합니다(예: github.com/OWNER/REPO). "
+    "{owner} 같은 자리표시자, 공백, 경로 문자(/ ? # %, 독립된 . ..)는 쓸 수 없습니다. "
+    "연결 설정의 허용 목록 값을 확인하세요."
+)
+
+
+def _text(raw):
+    """Decoded like the former text-mode pipes: UTF-8 with replacement, universal newlines."""
+    return raw.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
 
 
 class ProcessOperation:
@@ -22,29 +39,41 @@ class ProcessOperation:
         )
 
     def execute(self, timeout_seconds):
+        # Encoded before anything starts (a lone surrogate becomes "?" as with the former text pipes).
+        given = None if self.input_text is None else self.input_text.encode("utf-8", errors="replace")
+        command = self.command
+        if os.name == "nt":
+            # Pinned here; the gate turns a batch file into its cmd.exe line (windows_command).
+            command = [find_executable(command[0], cwd=self.cwd) or command[0], *command[1:]]
         try:
-            process = subprocess.Popen(
-                windows_command(self.command, cwd=self.cwd),
-                cwd=self.cwd,
-                env=self.env,
-                text=True, encoding="utf-8", errors="replace",
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                start_new_session=True,
-            )
+            # Windows: behind the launch gate, so the tool runs only once a kill-on-close Job owns
+            # it and every descendant (T-39). POSIX: its own session, ended as a process group.
+            process, job = spawn(
+                command, keep_stdin=True, cwd=self.cwd, env=self.env, stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=os.name != "nt",
+            )  # fmt: skip
         except OSError:
             raise DomainError(
                 ErrorCode.CAPABILITY_UNAVAILABLE, "외부 도구를 실행하지 못했습니다. 설치 여부와 실행 권한을 확인한 뒤 다시 실행하세요."
             ) from None
         try:
-            stdout, stderr = process.communicate(self.input_text, timeout=timeout_seconds)
+            raw_out, raw_err = process.communicate(given, timeout=timeout_seconds)
         except (subprocess.TimeoutExpired, KeyboardInterrupt):
-            os.killpg(process.pid, signal.SIGKILL)
-            process.communicate()
+            if os.name != "nt":
+                os.killpg(process.pid, signal.SIGKILL)
+            elif job is not None:
+                job.close()
+            try:
+                process.communicate(timeout=DRAIN_SECONDS)
+            except subprocess.TimeoutExpired:
+                pass  # never wait forever on a pipe that something we cannot end still holds
             raise DomainError(
                 ErrorCode.EXTERNAL_TRANSIENT, "외부 도구가 중단되었거나 제한시간을 넘겼습니다. 잠시 뒤 다시 실행하세요."
             ) from None
+        finally:
+            if job is not None:
+                job.close()  # kill-on-close: also descendants of a tool that already exited
+        stdout, stderr = _text(raw_out), _text(raw_err)
         if process.returncode:
             code = (
                 ErrorCode.AUTH_REQUIRED
@@ -88,13 +117,27 @@ class ExternalToolAdapters:
         self.gateway, self.cwd, self.credentials = gateway, Path(cwd), credential_resolver
 
     def github_read(self, connection, repository, endpoint="pulls"):
-        if endpoint not in {"pulls", "actions/runs"} or "/" not in repository:
-            raise DomainError(ErrorCode.INVALID_INPUT, "지원하지 않는 GitHub 조회입니다. 허용된 조회만 쓸 수 있습니다.")
+        """Read one GitHub API list of ``HOST/OWNER/REPO`` (T-167).
+
+        The target is always spelled out: ``--hostname`` and a path with no ``{owner}``-style
+        placeholder, so gh never fills it from the working folder's repository settings, GH_REPO
+        or GH_HOST. The gateway still checks the value as registered (its allowlist is literal).
+        """
+        if endpoint not in GITHUB_READS:
+            raise DomainError(ErrorCode.INVALID_INPUT, UNSUPPORTED_READ)
+        target = github_target.parse_profile_value(repository)
+        if target is None:
+            raise DomainError(ErrorCode.INVALID_INPUT, READ_SHAPE)
+        host, owner, name = target.split("/")
         return self.gateway.call(
             connection,
             "github.read",
             repository,
-            ProcessOperation(["gh", "api", f"repos/{repository}/{endpoint}"], self.cwd),
+            ProcessOperation(
+                ["gh", "api", "--hostname", host, f"repos/{owner}/{name}/{endpoint}"],
+                self.cwd,
+                env=git_guard.gh_env(),
+            ),
         )
 
     def figma_read(self, connection, file_key):

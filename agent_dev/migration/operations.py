@@ -15,7 +15,7 @@ class Operations:
     def export(self, destination):
         destination = Path(destination)
         if destination.exists():
-            raise DomainError(ErrorCode.POLICY_VIOLATION, "Export destination already exists.")
+            raise DomainError(ErrorCode.POLICY_VIOLATION, "내보낼 위치가 이미 있습니다. 새 위치를 고르세요.")
         self.repository.db.backup(destination)
         manifest = {
             "schema_version": 1,
@@ -34,12 +34,12 @@ class Operations:
         manifest = json.loads(source.with_suffix(source.suffix + ".manifest.json").read_text(encoding="utf-8"))
         if content_digest(source.read_bytes()) != manifest["sha256"] or destination.exists():
             raise DomainError(
-                ErrorCode.POLICY_VIOLATION, "Backup digest mismatch or restore destination exists."
+                ErrorCode.POLICY_VIOLATION, "백업 해시가 맞지 않거나 복원할 위치가 이미 있습니다."
             )
         connection = sqlite3.connect(source)
         try:
             if connection.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
-                raise DomainError(ErrorCode.INVALID_INPUT, "Invalid backup database.")
+                raise DomainError(ErrorCode.INVALID_INPUT, "백업 데이터베이스가 올바르지 않습니다.")
             destination.parent.mkdir(parents=True, exist_ok=True)
             target = sqlite3.connect(destination)
             try:
@@ -54,7 +54,7 @@ class Operations:
     def observe_release(self, release_id, comparison, rollback_report):
         if not release_id or not comparison.get("zero_diff") or not rollback_report.get("passed"):
             raise DomainError(
-                ErrorCode.POLICY_VIOLATION, "Zero-diff and successful rollback evidence required."
+                ErrorCode.POLICY_VIOLATION, "변경 없음 확인과 되돌리기 성공 근거가 필요합니다."
             )
         with self.repository.db.transaction() as sql:
             sql.execute(
@@ -81,7 +81,7 @@ class Operations:
 
     def retention(self, output_root, *, days=90, apply=False):
         if days < 30:
-            raise DomainError(ErrorCode.POLICY_VIOLATION, "Minimum retention is 30 days.")
+            raise DomainError(ErrorCode.POLICY_VIOLATION, "보존 기간은 최소 30일입니다. 30일 이상을 지정하세요.")
         root = Path(output_root).resolve()
         cutoff = self.repository.clock() - days * 86400
         rows = self.repository.db.rows(
@@ -99,7 +99,7 @@ class Operations:
                 or content_digest(path.read_bytes()) != row["digest"]
             ):
                 raise DomainError(
-                    ErrorCode.POLICY_VIOLATION, "Retention evidence scope or digest mismatch."
+                    ErrorCode.POLICY_VIOLATION, "보존 근거의 범위나 해시가 맞지 않습니다."
                 )
             candidates.append(row)
         if apply:
@@ -111,7 +111,7 @@ class Operations:
                         ("task:" + row["task_id"], self.repository.clock()),
                     ).fetchone():
                         raise DomainError(
-                            ErrorCode.LEASE_CONFLICT, "Task became active during retention."
+                            ErrorCode.LEASE_CONFLICT, "보존 정리 중에 작업이 실행되기 시작했습니다."
                         )
                     sql.execute("DELETE FROM artifacts WHERE id=?", (row["id"],))
                     self.repository._event(

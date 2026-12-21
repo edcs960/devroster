@@ -12,6 +12,7 @@ from inspect import unwrap
 from pathlib import Path
 
 import pytest
+from conftest import browser_timeout
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -52,7 +53,7 @@ def test_help_outside_workspace_creates_no_files(tmp_path):
         check=False,
     )
     assert result.returncode == 0, result.stderr
-    assert result.stdout.startswith("usage: devroster ")
+    assert result.stdout.startswith("사용법: devroster ")
     assert list(tmp_path.iterdir()) == []
 
 
@@ -145,7 +146,7 @@ const {chromium}=require(process.argv[1]);
             ],
             capture_output=True,
             text=True, encoding="utf-8", errors="replace",
-            timeout=45,
+            timeout=browser_timeout(45),
             check=False,
         )
         assert result.returncode == 0, result.stderr

@@ -6,6 +6,7 @@ from agent_dev.adapters.project_roots import protected_root_problem
 from agent_dev.adapters.project_setup import ProjectSetup
 from agent_dev.adapters.workspace_registry import configuration_for, register_root, root_path, roots
 from agent_dev.domain.errors import DomainError, ErrorCode
+from agent_dev.ui import session
 
 
 class WorkspaceSessions:
@@ -17,11 +18,14 @@ class WorkspaceSessions:
         self.servers = {}
         self.children = []
         self.closed = False
+        self.owner = None  # the app's own server: a project opened from it shows its start notices too
 
     def bind(self, server, *, owner=False):
         root = str(ProjectSetup(server.studio.root).root)
         with self.lock:
             self.servers[root] = server
+            if owner:
+                self.owner = server
             server.studio.setup.workspace_sessions = self
             server.studio.workspace_sessions = self if owner else None
 
@@ -48,6 +52,8 @@ class WorkspaceSessions:
             try:
                 if server is None:
                     server = self.factory(configuration, port=0)
+                    if self.owner is not None:
+                        server.studio.notices = self.owner.studio.notices  # T-182 D45
                     self.bind(server)
                     thread = threading.Thread(target=server.serve_forever, daemon=True)
                     thread.start()
@@ -74,7 +80,10 @@ class WorkspaceSessions:
                             server.server_close()
                 raise
             path = "/agent" if settings["revision"] > 0 else "/setup"
-            return {"root": str(root), "url": f"http://127.0.0.1:{server.server_port}{path}"}
+            # T-182 D6: a new origin has no tab key; a one-time key of that listener gives one in the
+            # new tab the screen opens for it (setup.js), every time this is asked.
+            base = f"http://127.0.0.1:{server.server_port}"
+            return {"root": str(root), "url": session.launch_url(base, path, session.mint(server.server_port))}
 
     def close(self):
         with self.lock:

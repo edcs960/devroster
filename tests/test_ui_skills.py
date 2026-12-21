@@ -5,6 +5,7 @@ import shutil
 from pathlib import Path
 
 import pytest
+from conftest import browser_timeout
 from test_skill_bundles import fixture_catalog, skill_folder, source_repo  # noqa: F401
 
 from agent_dev import defaults
@@ -263,7 +264,7 @@ def test_links_stay_inside_the_skill_and_dependencies_exist(tmp_path):
         "[spaced](<../../my doc.md>)",
     ]):
         escape = skill_folder(tmp_path / f"escape{index}", "escape", extra={"more.md": text})
-        with pytest.raises(DomainError, match="leaves its folder"):
+        with pytest.raises(DomainError, match="폴더 밖을"):
             check_links(escape)
     # Upstream Android skills point at each other's SKILL.md; code samples are not links.
     sibling = skill_folder(tmp_path / "sibling", "sibling")
@@ -278,15 +279,15 @@ def test_links_stay_inside_the_skill_and_dependencies_exist(tmp_path):
     check_links(encoded)
     absolute = skill_folder(tmp_path / "absolute", "absolute")
     (absolute / "SKILL.md").write_text("---\nname: a\ndescription: d\n---\n[x](/etc/passwd)\n", encoding="utf-8")
-    with pytest.raises(DomainError, match="leaves its folder"):
+    with pytest.raises(DomainError, match="폴더 밖을"):
         check_links(absolute)
     missing = skill_folder(tmp_path / "missing", "missing")
     (missing / "SKILL.md").write_text("---\nname: m\ndescription: d\n---\nSee [article](ARTICLE.md).\n", encoding="utf-8")
-    with pytest.raises(DomainError, match="missing file"):
+    with pytest.raises(DomainError, match="없는 파일"):
         check_links(missing)
     excluded = skill_folder(tmp_path / "excluded", "excluded", extra={"demo/a.md": "x"})
     (excluded / "SKILL.md").write_text("---\nname: e\ndescription: d\n---\n[demo](demo/a.md)\n", encoding="utf-8")
-    with pytest.raises(DomainError, match="missing file"):
+    with pytest.raises(DomainError, match="없는 파일"):
         check_links(excluded, ("demo",))
     check_links(skill_folder(tmp_path / "web", "web", extra={"r.md": "[x](https://example.com) [y](mailto:a@b)"}))
 
@@ -305,6 +306,8 @@ def test_install_reports_cache_fetch_local_network_and_integrity(tmp_path, sourc
     assert again["origin"] == {"alpha": "cache", "design-first-ui-prompting": "cache"}
     beta = store.ensure(["beta"])  # never cached and the source is gone
     assert beta["codes"] == {"beta": "CAPABILITY_UNAVAILABLE"} and "git" in beta["failed"]["beta"]
+    # A fetch that failed for another reason is no missing pin, and git's own words stay out (T-107).
+    assert beta["kinds"] == {} and "fatal" not in beta["failed"]["beta"] and str(repo) not in beta["failed"]["beta"]
     data["skills"]["alpha"]["tree_digest"] = "0" * 64
     gone = SkillStore(tmp_path / "cache", data).ensure(["alpha"])
     assert gone["codes"] == {"alpha": "CAPABILITY_UNAVAILABLE"}  # no cache for that digest, no source
@@ -315,12 +318,27 @@ def test_install_names_integrity_and_missing_pins(tmp_path, source_repo):  # noq
     data = fixture_catalog(repo, commit)
     data["skills"]["alpha"]["tree_digest"] = "0" * 64  # source present, content differs
     result = SkillStore(tmp_path / "cache", data).ensure(["alpha", "beta"])
-    assert result["codes"] == {"alpha": "POLICY_VIOLATION"} and "digest mismatch" in result["failed"]["alpha"]
+    assert result["codes"] == {"alpha": "POLICY_VIOLATION"} and "고정한 해시와 다릅니다" in result["failed"]["alpha"]
     assert result["origin"] == {"beta": "fetched"}
     data = fixture_catalog(repo, "1" * 40)  # the source no longer has the pinned commit
     missing = SkillStore(tmp_path / "other", data).ensure(["alpha"])
-    assert missing["codes"] == {"alpha": "POLICY_VIOLATION"}
-    assert missing["failed"]["alpha"].startswith("Pinned commit not found")
+    assert missing["codes"] == {"alpha": "POLICY_VIOLATION"} and missing["kinds"] == {"alpha": "pin_missing"}
+    assert "고정한 커밋이 원본 저장소에 없습니다" in missing["failed"]["alpha"]
+    assert "not our ref" not in missing["failed"]["alpha"]  # told apart by git's words, never shown
+
+
+def test_git_that_cannot_run_is_neither_a_missing_pin_nor_its_words(tmp_path, source_repo, monkeypatch):  # noqa: F811
+    from agent_dev.adapters import skill_store
+
+    repo, commit = source_repo
+
+    def unavailable(*args, **kwargs):
+        raise FileNotFoundError(2, "No such file or directory", "git")
+
+    monkeypatch.setattr(skill_store.subprocess, "run", unavailable)
+    result = SkillStore(tmp_path / "cache", fixture_catalog(repo, commit)).ensure(["alpha"])
+    assert result["codes"] == {"alpha": "CAPABILITY_UNAVAILABLE"} and result["kinds"] == {}
+    assert "git을 실행하지 못했습니다" in result["failed"]["alpha"] and "No such file" not in result["failed"]["alpha"]
 
 
 def test_install_refuses_a_skill_whose_links_escape(tmp_path, source_repo):  # noqa: F811
@@ -332,7 +350,7 @@ def test_install_refuses_a_skill_whose_links_escape(tmp_path, source_repo):  # n
     commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True, encoding="utf-8").strip()
     data = fixture_catalog(repo, commit)
     result = SkillStore(tmp_path / "cache", data).ensure(["alpha"])
-    assert result["codes"] == {"alpha": "POLICY_VIOLATION"} and "leaves its folder" in result["failed"]["alpha"]
+    assert result["codes"] == {"alpha": "POLICY_VIOLATION"} and "폴더 밖을" in result["failed"]["alpha"]
     assert not (tmp_path / "cache" / data["skills"]["alpha"]["tree_digest"] / "alpha").exists()
 
 
@@ -452,7 +470,7 @@ def test_setup_screen_in_a_real_browser(tmp_path, monkeypatch):
         result = subprocess.run(
             ["node", str(Path(__file__).with_name("ui_skills_browser.cjs")), module, executable,
              f"http://127.0.0.1:{server.server_port}", os.environ.get("AGENT_DEV_TEST_SCREENSHOTS", "")],
-            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180, check=False,
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=browser_timeout(180), check=False,
         )  # fmt: skip
     finally:
         server.shutdown()

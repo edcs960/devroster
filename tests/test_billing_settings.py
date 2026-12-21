@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 import trust_helper
+from conftest import browser_timeout
 from test_reusable_workspace import workspace  # noqa: F401  (pytest fixture)
 
 from agent_dev.domain.errors import DomainError
@@ -86,7 +87,7 @@ def test_billing_settings_in_a_browser(workspace, tmp_path, monkeypatch):  # noq
         result = subprocess.run(
             ["node", str(Path(__file__).with_name("billing_settings_browser.cjs")), module, executable,
              f"http://127.0.0.1:{server.server_port}"],
-            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120, check=False,
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=browser_timeout(120), check=False,
         )  # fmt: skip
         assert result.returncode == 0, result.stdout + result.stderr
     finally:

@@ -108,7 +108,7 @@ class Database:
             from agent_dev.domain.errors import DomainError, ErrorCode
 
             raise DomainError(
-                ErrorCode.POLICY_VIOLATION, "Database schema is newer than this application."
+                ErrorCode.POLICY_VIOLATION, "작업 데이터가 이 앱보다 새 버전 형식입니다. DevRoster를 최신 버전으로 올리세요."
             )
 
     def _pre_upgrade_backup(self, connection):

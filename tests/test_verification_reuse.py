@@ -58,7 +58,7 @@ def test_a_changed_source_is_never_reused(tmp_path, monkeypatch):
     runtime, log = verified_then_killed(tmp_path, monkeypatch)
     worktree = Path(runtime.store.snapshot("T")["resolved"]["repositories"]["source"]["worktree"])
     (worktree / "source.txt").write_text("changed after verification", encoding="utf-8")
-    with pytest.raises(DomainError, match="Task phases have not completed"):
+    with pytest.raises(DomainError, match="작업 단계가 아직 끝나지 않았습니다"):
         restarted(runtime.root).execute("T", "verify-2", verify=True)
     assert runs(log) == 1
 
@@ -75,7 +75,7 @@ def test_a_later_state_change_ends_the_reuse(tmp_path, monkeypatch):
     task = later.store.task("T")
     later.store.transition("T", TaskStatus.USER_REVIEW, TransitionContext(pr_created=True, ci_passed=True,
                                                                           expected_version=task.version), lease)  # fmt: skip
-    with pytest.raises(DomainError, match="Task phases have not completed"):
+    with pytest.raises(DomainError, match="작업 단계가 아직 끝나지 않았습니다"):
         VerificationAdapter(later.store, later.artifacts, later.root).verify("T", lease)
 
 

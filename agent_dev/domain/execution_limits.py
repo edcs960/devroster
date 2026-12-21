@@ -25,15 +25,21 @@ BOUNDS = {
 
 
 def limits(value=None):
-    if value is not None and (not isinstance(value, dict) or set(value) - set(BOUNDS)):
-        raise DomainError(ErrorCode.INVALID_INPUT, "Invalid execution limit keys.")
+    if value is not None and not isinstance(value, dict):
+        raise DomainError(ErrorCode.INVALID_INPUT, "execution_limits는 항목 이름과 값을 짝지은 객체여야 합니다.")
+    unknown = ", ".join(sorted(map(str, set(value or {}) - set(BOUNDS))))[:200]
+    if unknown:
+        raise DomainError(
+            ErrorCode.INVALID_INPUT,
+            f"알 수 없는 실행 한도 항목이 있습니다({unknown}). 그 항목을 지우거나 이 항목을 아는 DevRoster 버전을 쓰세요.",
+        )
     result = dict(DEFAULT_LIMITS, **(value or {}))
     for key, item in result.items():
         low, high = BOUNDS[key]
         if isinstance(item, bool) or not isinstance(item, int) or not low <= item <= high:
             raise DomainError(
                 ErrorCode.INVALID_INPUT,
-                f"Execution limit {key} must be an integer between {low} and {high}.",
+                f"실행 한도 {key}는 {low}~{high} 사이 정수여야 합니다.",
             )
     return result
 

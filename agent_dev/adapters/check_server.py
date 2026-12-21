@@ -16,6 +16,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+from agent_dev.adapters import launchd_watch
 from agent_dev.domain.errors import DomainError, ErrorCode
 
 SERVER = {"name": "devroster-checks", "version": "1"}
@@ -27,7 +28,7 @@ DEFAULT_PROTOCOL = "2025-06-18"
 def load(path):
     config = json.loads(Path(path).read_text(encoding="utf-8"))
     checks = {c["name"]: c for c in config.get("checks", [])}
-    return checks, int(config.get("max_calls", 10))
+    return checks, int(config.get("max_calls", 10)), config
 
 
 def tool_definition(checks):
@@ -47,7 +48,7 @@ def tool_definition(checks):
     }
 
 
-def run_check(check):
+def run_check(check, watch=None):
     # The code role wrote what this runs: only system, toolchain and the project's approved
     # variables reach it, never the rest of the user's shell (cloud keys, tokens).
     from agent_dev.adapters import gate_sandbox
@@ -61,7 +62,8 @@ def run_check(check):
     try:
         wrapped = gate_sandbox.wrap(check["command"], spec, env=env, cwd=check["cwd"])
         isolation = wrapped.isolation
-        try:
+        # Releases the project cache (T-111), then ends the launchd watch (T-197; only with ``watch``).
+        with launchd_watch.watched(wrapped, "check", source=lambda: watch):
             process = run_bounded(
                 wrapped.argv, cwd=check["cwd"], env=env, timeout=max(1, int(check.get("timeout", 900))),
                 limit=2_000_000, tail=OUTPUT_TAIL, cpu_seconds=spec.cpu_seconds,
@@ -69,18 +71,17 @@ def run_check(check):
                 # record_dir to disappear before it inspects the role's changes (T-39, D10·D22).
                 watch_parent=True, record_dir=check.get("record_dir"), keep=wrapped.held,
             )
-        finally:
-            wrapped.release()  # the project cache, held while the check ran (T-111)
         code = 125 if process.overflow else process.returncode
         output = gate_sandbox.with_evidence(process.output.decode("utf-8", errors="replace"), isolation, code != 0)
     except subprocess.TimeoutExpired:
-        code, output = 124, "제한 시간을 넘겨 중단했습니다."
+        code, output = 124, gate_sandbox.with_evidence("제한 시간을 넘겨 중단했습니다.", isolation, False)
     except OSError:
-        code, output = 127, "검증 명령을 실행할 수 없습니다."
+        code, output = 127, gate_sandbox.with_evidence("검증 명령을 실행할 수 없습니다.", isolation, False)
     except DomainError as exc:
         if isinstance(exc, gate_sandbox.SandboxUnavailable) or exc.code != ErrorCode.CAPABILITY_UNAVAILABLE:
             raise  # handle() answers it without counting the call (T-60)
-        code, output = 126, "검증 명령의 프로세스 정리를 확인할 수 없어 실행하지 않았습니다."
+        text = "검증 명령의 프로세스 정리를 확인할 수 없어 실행하지 않았습니다."
+        code, output = 126, gate_sandbox.with_evidence(text, isolation, False)  # fixed texts keep the line (T-200 D6)
     # The AI reads this output: mask the approved values the check itself received too
     # (the run that started this server already refused if any registered value was unreadable).
     received = tuple(value for key, value in env.items() if key in check.get("environment_keys", []) and value)
@@ -95,8 +96,9 @@ def _isolation_refused(check) -> str:
     try:
         gate_sandbox.require_available(spec)
     except gate_sandbox.SandboxUnavailable as exc:
-        # A changed worktree or cache says why (and what to do); no isolation tool: the step note.
-        return str(exc) if spec.refused else _CHECK_REFUSED(check)
+        # A changed worktree or cache, or rules that would open what they hide (T-198 PR③a), say why
+        # (and what to do); no isolation tool: the step note.
+        return str(exc) if spec.refused or isinstance(exc, gate_sandbox.SandboxRefused) else _CHECK_REFUSED(check)
     return ""
 
 
@@ -130,7 +132,7 @@ def handle(message, checks, state):
             text, error = refused, True  # not counted: nothing ran (T-60)
         else:
             try:
-                text, error = run_check(checks[gate]), False
+                text, error = run_check(checks[gate], state.get("watch")), False
                 state["calls"] += 1
             except DomainError as exc:  # isolation vanished between the check above and the run
                 from agent_dev.adapters.gate_sandbox import SandboxUnavailable
@@ -151,8 +153,9 @@ def main(argv=None, stdin=None, stdout=None):
     # JSON-RPC is UTF-8 whatever the console code page is (cp949, or C/ASCII locales).
     stdin = stdin or io.TextIOWrapper(sys.stdin.buffer, encoding="utf-8")
     stdout = stdout or io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", newline="\n")
-    checks, max_calls = load(argv[0])
-    state = {"calls": 0, "max_calls": max_calls}
+    checks, max_calls, config = load(argv[0])
+    watch = launchd_watch.child_monitor(config)  # never raises: the server starts without a watch
+    state = {"calls": 0, "max_calls": max_calls, "watch": watch}
     for line in stdin:
         if not line.strip():
             continue

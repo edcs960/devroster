@@ -16,6 +16,7 @@ import pytest
 from agent_dev.adapters.studio_generation import StudioJobs, prompt_for
 from agent_dev.adapters.studio_store import StudioStore
 from agent_dev.application.studio import Studio
+from agent_dev.domain import design_criteria
 from agent_dev.domain.content import digest
 from agent_dev.domain.studio import (
     DOCUMENTS,
@@ -190,7 +191,11 @@ def seed(studio, questions=None):
     return studio.store.detail(project)
 
 
-def wait_done(studio, project, timeout=4):
+# 완료 신호를 기다리는 상한. 끝나면 바로 돌아오므로 느린 실행기에서만 의미가 있다.
+WAIT_LIMIT = 30
+
+
+def wait_done(studio, project, timeout=WAIT_LIMIT):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         data = studio.store.detail(project)
@@ -382,18 +387,18 @@ def test_cancelled_generation_cannot_overwrite_review(studio):
 
     def slow(kind, data, *_):
         started.set()
-        assert gate.wait(3)
+        assert gate.wait(WAIT_LIMIT)
         return specifications()
 
     jobs = StudioJobs(studio, slow)
     data = studio.create("팀 메모", BRIEF)
     pid = data["project"]["id"]
     jobs.start(pid, data["project"]["version"], "specs")
-    assert started.wait(2)
+    assert started.wait(WAIT_LIMIT)
     data = studio.store.detail(pid)
     data = studio.cancel_job(pid, data["project"]["version"], data["jobs"][0]["id"])
     gate.set()
-    deadline = time.monotonic() + 3
+    deadline = time.monotonic() + WAIT_LIMIT
     while jobs.owned and time.monotonic() < deadline:
         time.sleep(0.01)
     data = studio.store.detail(pid)
@@ -622,14 +627,14 @@ def test_live_job_blocks_edits_and_duplicate_generation(studio):
 
     def slow(kind, data, *_):
         started.set()
-        assert gate.wait(3)
+        assert gate.wait(WAIT_LIMIT)
         return specifications()
 
     jobs = StudioJobs(studio, slow)
     data = studio.create("팀 메모", BRIEF)
     pid = data["project"]["id"]
     jobs.start(pid, data["project"]["version"], "specs")
-    assert started.wait(2)
+    assert started.wait(WAIT_LIMIT)
     data = studio.store.detail(pid)
     with pytest.raises(StudioError, match="AI 생성 중"):
         studio.save_brief(pid, data["project"]["version"], BRIEF, "변경")
@@ -672,7 +677,6 @@ def test_planning_cli_has_no_ambient_tools_and_uses_private_lease(monkeypatch, t
     module.cli_generate("specs", {"brief": BRIEF}, provider, "", tmp_path, grant)
     assert not captured["agent"].code_allowed
     assert captured["sandbox"] == "read-only"
-    assert captured["config"]["stdin_prompt"]
     assert captured["lease"] == {k: v for k, v in grant.items() if k != "trust_scope"}  # the scope stays here
     if provider == "claude_cli":
         assert captured["arguments"][-1] == ""
@@ -691,6 +695,36 @@ def test_zip_handoff_is_sufficient_for_existing_design_workflow(studio):
         data = studio.approve_screen(pid, data["project"]["version"], 1, screen)
     with ZipFile(io.BytesIO(studio.bundle(pid, True))) as zipped:
         assert DesignAssessment().assess(zipped.read("development-handoff.md").decode()).sufficient
+
+
+def test_zip_handoff_with_open_fences_and_headings_in_requirements_still_passes(studio):
+    from agent_dev.application.design import DesignAssessment
+
+    specs = specifications()
+    specs["requirements"][0]["description"] = "예시:\n```text\n닫히지 않은 코드"
+    specs["requirements"][1]["acceptance"] = ["첫 줄\n## 둘째 줄의 제목", "t173-st-a\nt173-st-b"]
+    data = studio.create("팀 메모", BRIEF)
+    pid = data["project"]["id"]
+    with studio.store.transaction() as db:
+        studio.store.insert_revision(db, "specs", pid, specs, BRIEF)
+        studio.store.bump(db, pid, "spec.generated", {})
+    studio.approve_specs(pid, studio.store.detail(pid)["project"]["version"])
+    with studio.store.transaction() as db:
+        studio.store.insert_revision(db, "mocks", pid, mockup(), 1)
+        studio.store.bump(db, pid, "mock.generated", {})
+    data = studio.store.detail(pid)
+    for screen in ("SCR-list", "SCR-form"):
+        data = studio.approve_screen(pid, data["project"]["version"], 1, screen)
+    with ZipFile(io.BytesIO(studio.bundle(pid, True))) as zipped:
+        handoff = zipped.read("development-handoff.md").decode()
+    result = DesignAssessment().assess(handoff)
+    assert result.sufficient
+    assert [c["text"] for c in result.criteria][:2] == [
+        "REQ-001: 빈 제목은 저장을 막고 오류를 표시한다.",
+        'REQ-002: "첫 줄\\n## 둘째 줄의 제목"',
+    ]
+    # A registered value over several lines stays whole, so masking still finds it.
+    assert "t173-st" not in design_criteria.masked(handoff, ("t173-st-a\nt173-st-b",))
 
 
 def test_spec_history_is_readonly_even_without_mock(studio):

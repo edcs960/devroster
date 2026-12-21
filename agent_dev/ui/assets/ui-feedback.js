@@ -322,9 +322,60 @@
   function errorMessage(error, fallback = '요청을 처리하지 못했습니다.') {
     const text = String(error?.message || error || '');
     if (!text || /failed to fetch|networkerror|load failed|network request failed/i.test(text)) return '서버에 연결하지 못했습니다. DevRoster 앱이 실행 중인지 확인하고 다시 시도하세요.';
-    if (/unexpected token|json/i.test(text)) return fallback + ' 서버 응답을 읽지 못했습니다.';
+    // A parse failure (SyntaxError, whatever text it quotes) gets the fixed sentence; a server's own
+    // Korean message may name JSON and is shown as is.
+    if (error?.name === 'SyntaxError' || (!/[가-힣]/.test(text) && /unexpected token|json/i.test(text))) return fallback + ' 서버 응답을 읽지 못했습니다.';
     return text;
   }
 
-  globalThis.DevRosterUI = Object.freeze({ toast, dialog, confirmAction, menu, listbox, closeMenus, openDrawer, closeDrawer, tabs, viewerBadge, busy, esc, icon, errorMessage, holdFocus });
+  /* T-182 D19: an element never asks /api/ itself (an <img src> or a link would go without what a
+     screen's fetch carries); the screen fetches and shows the answer as a blob. An image shows only
+     its latest request: a slower earlier answer is dropped (null) and every object URL is let go.
+     true: shown, false: this latest request failed (the image is emptied). */
+  const imageTurns = new WeakMap();
+  function releaseImage(img) {
+    imageTurns.set(img, {});
+    if (img.dataset.blobUrl) URL.revokeObjectURL(img.dataset.blobUrl);
+    delete img.dataset.blobUrl;
+    img.removeAttribute('src');
+  }
+  async function blobImage(img, url) {
+    const turn = {};
+    imageTurns.set(img, turn);
+    try {
+      const response = await fetch(url);
+      if (!response.ok) throw new Error(String(response.status));
+      const blob = await response.blob();
+      if (imageTurns.get(img) !== turn) return null;
+      const shown = URL.createObjectURL(blob);
+      if (img.dataset.blobUrl) URL.revokeObjectURL(img.dataset.blobUrl);
+      img.dataset.blobUrl = shown;
+      img.src = shown;
+      return true;
+    } catch {
+      if (imageTurns.get(img) !== turn) return null;
+      releaseImage(img);  // never leave the previous picture under the new one's labels
+      return false;
+    }
+  }
+  async function download(url, fallbackName) {
+    const response = await fetch(url);
+    if (!response.ok) {
+      let message = '';
+      try { message = (await response.json()).error || ''; } catch { /* not JSON */ }
+      throw new Error(message || '파일을 받지 못했습니다.');
+    }
+    const name = /filename="([^"]+)"/.exec(response.headers.get('Content-Disposition') || '')?.[1] || fallbackName;
+    const saved = URL.createObjectURL(await response.blob());
+    const link = document.createElement('a');
+    link.href = saved;
+    link.download = name;
+    document.body.append(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(saved), 1000);
+    return name;
+  }
+
+  globalThis.DevRosterUI = Object.freeze({ toast, dialog, confirmAction, menu, listbox, closeMenus, openDrawer, closeDrawer, tabs, viewerBadge, busy, esc, icon, errorMessage, holdFocus, blobImage, releaseImage, download });
 })();

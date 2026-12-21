@@ -2,6 +2,7 @@
 
 import pytest
 import trust_helper
+from conftest import browser_timeout
 from test_project_journey import actual_run, prepared, workspace  # noqa: F401 -- pytest fixture
 
 from agent_dev.adapters import traceability
@@ -63,7 +64,7 @@ def test_source_viewer_badge_and_tabs_in_a_real_browser(tmp_path, monkeypatch):
         result = subprocess.run(
             ["node", str(Path(__file__).with_name("source_viewer_browser.cjs")), module, executable,
              f"http://127.0.0.1:{server.server_port}"],
-            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180, check=False,
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=browser_timeout(180), check=False,
         )  # fmt: skip
         assert result.returncode == 0, result.stdout + result.stderr
     finally:

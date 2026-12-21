@@ -47,6 +47,8 @@ def _child_env(tmp: Path) -> dict:
     env.update(PATH=os.environ.get("PATH", ""), HOME=str(home), USERPROFILE=str(home), TMPDIR=str(temp), TEMP=str(temp),
                TMP=str(temp), PYTHONPATH=os.pathsep.join([str(repo), str(repo / "tests")]),
                PYTHONDONTWRITEBYTECODE="1", PYTHONUTF8="1")  # fmt: skip
+    env["DEVROSTER_TEST_ACCOUNT_HOME"] = str(tmp / "account-home")  # never the real launch-key folder (T-182 D29)
+    env["DEVROSTER_TEST_LAUNCHD_WATCH"] = "off"  # never the real launchctl watch (T-197)
     return env
 
 

@@ -213,7 +213,7 @@ def test_host_pytest_actual_selector_scope(tmp_path, case, expected, monkeypatch
     (tmp_path / "test_scope.py").write_text(body, encoding="utf-8")
     command = [sys.executable, "-m", "pytest", target, *flags]
     monkeypatch.setenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
-    with observe(command, None, tmp_path, tmp_path) as (env, read):
+    with observe(command, None, tmp_path, tmp_path) as (env, read, _places):
         assert env is not None
         directory = __import__("pathlib").Path(env["PYTHONPATH"].split(__import__("os").pathsep)[0])
         process = subprocess.run(
@@ -246,7 +246,7 @@ def test_observation_files_missing_nonce_truncated_symlink_and_timeout(tmp_path)
     directory = None
     with (
         pytest.raises(subprocess.TimeoutExpired),
-        observe(command, None, tmp_path, tmp_path) as (env, _read_result),
+        observe(command, None, tmp_path, tmp_path) as (env, _read_result, _places),
     ):
         assert env is not None
         directory = Path(env["PYTHONPATH"].split(__import__("os").pathsep)[0])

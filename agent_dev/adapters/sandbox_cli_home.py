@@ -132,15 +132,9 @@ def login_problem(home) -> str:
 
 def quarantine(home) -> list:
     """Remove every such entry (only the entry: a link's target is never touched), going on past
-    one that cannot be removed. Returns those removed."""
-    removed = []
-    for path in _linked(home):
-        try:
-            os.unlink(path)
-        except OSError:
-            continue
-        removed.append(path)
-    return removed
+    one that cannot be removed, through folder handles (T-157: a backups folder swapped for a link
+    after the check never leads the removal elsewhere). Returns those removed."""
+    return _remove_bad(home, lambda name: name == "backups" or name.startswith(LOGIN_FILES), "backups", LOGIN_FILES)
 
 
 # Gemini (T-73 1c-2b): what an unisolated Gemini run reads in its home after an isolated one.
@@ -180,43 +174,51 @@ def _bad(info) -> bool:
 
 
 def gemini_quarantine(home) -> list:
-    """As quarantine (only the entry is removed: a .gemini made a link, the link, not its target),
-    through folder handles opened without following a link: never in a folder elsewhere. Nothing
-    is removed when the home itself is not a real folder (home_problem)."""
+    """As quarantine (only the entry is removed: a .gemini made a link, the link, not its target)."""
+    return _remove_bad(home, lambda name: name in (".env", ".gemini"), ".gemini", GEMINI_LOGIN)
+
+
+def _remove_bad(home, top, inner, prefixes) -> list:
+    """Remove the bad entries (``_bad``) among the home's names ``top`` accepts and the names in
+    its ``inner`` folder starting with ``prefixes``, through folder handles opened without following
+    a link: never in a folder elsewhere. Nothing is removed when the home itself is not a real
+    folder (home_problem) or where removing by folder handle is not supported."""
     if home_problem(home) or os.unlink not in getattr(os, "supports_dir_fd", set()):
         return []
     nofollow = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
     removed: list = []
     try:
-        top = os.open(home, nofollow)
+        outer = os.open(home, nofollow)
     except OSError:
         return removed
     try:
-        for name in (".env", ".gemini"):
-            try:
-                if _bad(os.stat(name, dir_fd=top, follow_symlinks=False)):
-                    os.unlink(name, dir_fd=top)
-                    removed.append(os.path.join(home, name))
-            except OSError:
-                continue
+        removed += _remove_in(outer, home, top)
         try:
-            inner = os.open(".gemini", nofollow, dir_fd=top)
+            folder = os.open(inner, nofollow, dir_fd=outer)
         except OSError:
             return removed
         try:
-            for name in sorted(os.listdir(inner)):
-                if not name.startswith(GEMINI_LOGIN):
-                    continue
-                try:
-                    if _bad(os.stat(name, dir_fd=inner, follow_symlinks=False)):
-                        os.unlink(name, dir_fd=inner)
-                        removed.append(os.path.join(home, ".gemini", name))
-                except OSError:
-                    continue
+            removed += _remove_in(folder, os.path.join(home, inner), lambda name: name.startswith(prefixes))
         finally:
-            os.close(inner)
+            os.close(folder)
     finally:
-        os.close(top)
+        os.close(outer)
+    return removed
+
+
+def _remove_in(folder: int, shown, wanted) -> list:
+    removed = []
+    try:
+        names = sorted(name for name in os.listdir(folder) if wanted(name))
+    except OSError:
+        return removed
+    for name in names:
+        try:
+            if _bad(os.stat(name, dir_fd=folder, follow_symlinks=False)):
+                os.unlink(name, dir_fd=folder)
+                removed.append(os.path.join(shown, name))
+        except OSError:
+            continue
     return removed
 
 
@@ -311,6 +313,8 @@ def hidden(app, own) -> tuple[tuple, str]:
         entry = names.get(name)
         if entry is None or entry.is_symlink() or not (entry.is_dir() if name in HIDDEN else entry.is_file()):
             return (), f"{home / name}: 가릴 위치가 준비되지 않았거나 링크임"
+        if name in HIDDEN_FILES and entry.stat(follow_symlinks=False).st_nlink > 1:  # T-150: written outside, another file would change
+            return (), f"{home / name}: 가릴 파일이 다른 파일의 하드 링크임"
     for entry in entries:
         if entry.name in HIDDEN or entry.name in HIDDEN_FILES:
             places.append(entry.path)
@@ -414,6 +418,11 @@ def darwin(spec, group) -> list:
         # temporary folder is written), its files could be changed in between.
         above = {str(p) for r in spec.readable for p in (Path(r), *Path(r).parents) if p != Path(p.anchor)}
         lines.append(f"(deny {sandbox_ipc.PIN_OPS} {group('RP', tuple(sorted(above)), 'literal')})")
+    if spec.writable_again and not spec.read_only:  # T-159: a gate's observations, after every denial above
+        # The one file DevRoster made, its content only: never renamed, swapped, linked, flagged
+        # or replaced (every other file-write operation stays denied), nothing made beside it.
+        lines.append(f"(allow file-read* file-read-data file-write-data {group('WA', spec.writable_again, 'literal')})")
+        lines.append(f"(deny file-link {group('WX', spec.writable_again, 'literal')})")
     return lines
 
 
@@ -423,7 +432,8 @@ def linux(spec, mounts: dict, again: list) -> None:
     Required binds (no -try): a place gone since the spec was made stops the command instead of
     running it unprotected. The folders on the way to a kept file are mount points: not renamed.
     Narrowed: each hidden folder an empty tmpfs (written and thrown away), a hidden file bound to
-    /dev/null, the session folder bound back inside the sessions tmpfs."""
+    /dev/null with device access (--bind is nodev: opening it was refused, T-139), so it reads empty
+    and writes are thrown away; the session folder bound back inside the sessions tmpfs."""
 
     def bring(path, *operation):
         mounts[path] = list(operation)
@@ -437,7 +447,7 @@ def linux(spec, mounts: dict, again: list) -> None:
         bring(spec.app_home, "--bind", spec.app_home, spec.app_home)
         for place in spec.app_hidden:
             if os.path.basename(place) in HIDDEN_FILES:
-                bring(place, "--bind", "/dev/null", place)
+                bring(place, "--dev-bind", "/dev/null", place)
             else:
                 bring(place, "--tmpfs", place)
         if spec.app_own:
@@ -448,6 +458,8 @@ def linux(spec, mounts: dict, again: list) -> None:
             bring(path, "--ro-bind", path, path)
     for path in spec.readable:  # read-only even inside a folder written (deeper binds come later)
         bring(path, "--ro-bind", path, path)
+    for path in () if spec.read_only else spec.writable_again:  # T-159: required, after the hidden CLI folder (a mount point: not renamed or removed)
+        bring(path, "--bind", path, path)
 
 
 def linux_after(spec, hidden) -> list:

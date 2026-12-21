@@ -1,6 +1,8 @@
 """Bounded existing runner adapter, with explicit workspace and MCP configuration."""
 
+import contextlib
 import json
+import logging
 import os
 import re
 import subprocess
@@ -8,12 +10,21 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from agent_dev.adapters import cli_sandbox, live_log, skill_references
+from agent_dev.adapters import (
+    cli_sandbox,
+    honeytoken_changes,
+    honeytokens,
+    launchd_watch,
+    live_log,
+    skill_references,
+)
+from agent_dev.core.cli_home import run_folder
 from agent_dev.core.models import AgentConfig, PipelineStep, Task
-from agent_dev.domain import runner_failure
+from agent_dev.domain import design_criteria, runner_failure
 from agent_dev.domain.content import outbound_text, redact
 from agent_dev.domain.contracts import PhaseResult
 from agent_dev.domain.errors import DomainError, ErrorCode
+from agent_dev.domain.honeytoken import HoneytokenTripped
 from agent_dev.domain.session_ids import valid as valid_session
 from agent_dev.domain.session_output import resumed_context
 from agent_dev.runners.claude_cli import ClaudeCliRunner, ClaudeResumeUnavailableError
@@ -25,6 +36,33 @@ from agent_dev.runners.common import (
     GeminiUsageLimitError,
 )
 from agent_dev.runners.gemini_cli import GeminiCliRunner
+from agent_dev.runners.process import NOT_PROVEN, TOOLS
+
+logger = logging.getLogger(__name__)
+
+VOIDED = "[알림] 이전 대화의 실행에서 미끼 값이 감지되어 그 대화를 이어 쓰지 않고 새 대화로 시작합니다."
+
+
+def skill_entries(context) -> set:
+    """Real paths of the skill folders a step's context lists in its own skill entries (T-132):
+    top-level ``approved_skills`` paths and ``project_skills`` folders, a list in a node context
+    and a name map in a session context. Task, wiki and decision text below other keys never
+    counts, so a value naming another role's folder grants nothing."""
+    try:
+        value = json.loads(context)
+    except (TypeError, ValueError):
+        return set()
+    if not isinstance(value, dict):
+        return set()
+    found = set()
+    for key, field in (("approved_skills", "path"), ("project_skills", "folder")):
+        group = value.get(key)
+        entries = group.values() if isinstance(group, dict) else group if isinstance(group, list) else []
+        for entry in entries:
+            path = entry.get(field) if isinstance(entry, dict) else None
+            if isinstance(path, str) and path:
+                found.add(Path(path).resolve())
+    return found
 
 
 class CliRunnerAdapter:
@@ -35,6 +73,7 @@ class CliRunnerAdapter:
         # The run's boundary list (T-27 2/2): masks the prompt right before it is sent.
         self._masks = config.pop("mask_secrets", ())
         self.skill_gate = config.pop("skill_gate", None)  # the skill lock, before every call (T-113)
+        self._attempt: tuple[Any, Any, str, str] | None = None  # the files a failed call is checked on (T-143)
         copies = config.pop("skill_copies", [])  # the approved snapshot's frozen skill copies (T-75)
         approved_dirs = [Path(path).resolve() for path in config.get("approved_add_dirs", [])]
         if any(not path.is_relative_to(workspace.resolve().parent) for path in approved_dirs):
@@ -115,6 +154,10 @@ class CliRunnerAdapter:
         )
         # Skill and design folders are references: readable, never edited (Gemini's policy, T-75).
         self.runner.read_only_dirs = [] if provider == "codex_cli" else skill_dirs + design_dirs
+        # T-132: each call grants only the skill folders its step's own skill entries list (the
+        # node's and the role's); the rest of the approved list stays closed.
+        self._grant = (approved_dirs, skill_dirs, design_dirs) if provider != "codex_cli" else None
+        self._withdrawn: set = set()
         # Frozen project skill copies (T-75): checked again before every call with its masks.
         project_copies = skill_references.cache().resolve() / "project"
         # Every copy of the approved snapshot, granted now or not: a resumed session may hold a
@@ -147,11 +190,19 @@ class CliRunnerAdapter:
         """Give a Claude code role the approved checks as an MCP tool for this call only."""
         if self.provider != "claude_cli" or not code_allowed or not self.project_checks:
             return None
-        import json
-        import sys
-        import tempfile
+        from agent_dev.adapters.bounded_process import module_python
 
-        folder = Path(tempfile.mkdtemp(prefix="devroster-checks-"))
+        # In DevRoster's CLI folder, not the temporary one an isolated role of another task may
+        # write: a changed mcp.json command or check sandbox would run outside any isolation, and
+        # emptied records would skip the wait for a running check (T-159). Kept open (its lock
+        # held) until _detach_checks; a failure before that closes it here.
+        with contextlib.ExitStack() as stack:
+            folder = stack.enter_context(run_folder("claude-checks"))
+            self._fill_checks(folder, module_python("agent_dev.adapters.check_server"))
+            self._checks_stack = stack.pop_all()
+        return folder
+
+    def _fill_checks(self, folder, server):
         config, servers = folder / "checks.json", folder / "mcp.json"
         records = folder / "records"  # one wait entry per running check (T-39, D22)
         from agent_dev.adapters.gate_sandbox import with_write_blocked
@@ -159,15 +210,17 @@ class CliRunnerAdapter:
         # The checks may not rewrite their own settings, records or server (T-39 §3.5, T-60).
         checks = [dict(check, record_dir=str(records), sandbox=with_write_blocked(check.get("sandbox"), folder))
                   for check in self.project_checks]  # fmt: skip
-        config.write_text(json.dumps({"checks": checks, "max_calls": 10}), encoding="utf-8")
+        # The server records launchd override changes in this folder (it may not get DEVROSTER_HOME, T-197).
+        config.write_text(json.dumps({"checks": checks, "max_calls": 10, **launchd_watch.child_setting()}),
+                          encoding="utf-8")
         servers.write_text(
             json.dumps(
                 {
                     "mcpServers": {
                         "devroster": {
                             "type": "stdio",
-                            "command": sys.executable,
-                            "args": ["-m", "agent_dev.adapters.check_server", str(config)],
+                            "command": server[0],
+                            "args": [*server[1:], str(config)],
                         }
                     }
                 }
@@ -177,15 +230,12 @@ class CliRunnerAdapter:
         self._saved = (list(self.runner.mcp_config), list(self.runner.extra_args))
         self.runner.mcp_config = [*self.runner.mcp_config, str(servers)]
         self.runner.extra_args = [*self.runner.extra_args, "--allowedTools", self.CHECK_TOOL]
-        return folder
 
     def _detach_checks(self, folder):
         if folder is None:
             return
-        import shutil
-
         self.runner.mcp_config, self.runner.extra_args = self._saved
-        shutil.rmtree(folder, ignore_errors=True)
+        self._checks_stack.close()  # the folder removed and its lock released
 
     def _live_log(self, request, bindings):
         return live_log.for_attempt(self.provider, bindings, request.attempt_id, self.log_secrets)
@@ -198,12 +248,8 @@ class CliRunnerAdapter:
     # now. The last line of defence: every call and restart passes here.
     trust_gate: Callable[[str], object] | None = None
 
-    def _call(self, task, agent, step, prompt, request):
+    def _call(self, task, agent, step, prompt: str | Callable[[tuple[str, ...], tuple[str, ...]], str], request):
         """One provider invocation, recorded once it really started, whether it worked or not."""
-        import time as clock
-
-        from agent_dev.adapters.ai_calls import call_record, deliver
-
         if self.trust_gate is not None:
             self.trust_gate(self.provider)
         if getattr(self, "skill_gate", None) is not None:
@@ -212,6 +258,26 @@ class CliRunnerAdapter:
         # Frozen skill copies checked again with this call's masks (T-75): a value registered
         # mid-run is never read plain from a copy the runner may still open.
         masks = self.mask_secrets if hasattr(self, "_masks") else ()
+        if not callable(prompt):
+            return self._send(task, agent, step, prompt, request, masks)
+        # Built from the request with this very list, resumed or not (T-173), and with the decoys
+        # of this call's own check, taken first and held until the call ends: what withholds the
+        # criteria is what the last scanner looks for (T-193). Off or not prepared: the store's.
+        wire = honeytokens.tripwire()
+        try:
+            self.runner.held_tripwire = wire  # every launch of this call uses it, none releases it
+            decoys = wire.values if wire is not None and wire.scanner is not None else honeytokens.mask_values()
+            return self._send(task, agent, step, prompt(masks, decoys), request, masks)
+        finally:
+            vars(self.runner).pop("held_tripwire", None)
+            if wire is not None:
+                wire.release()
+
+    def _send(self, task, agent, step, prompt: str, request, masks):
+        import time as clock
+
+        from agent_dev.adapters.ai_calls import call_record, deliver
+
         # Every granted project copy, by its real path (a prompt path may itself be masked).
         gone = {d for d in getattr(self, "frozen_dirs", []) if masks and skill_references.holds_masked(d, masks)}
         if gone and self.provider == "codex_cli":
@@ -220,9 +286,17 @@ class CliRunnerAdapter:
                 ErrorCode.POLICY_VIOLATION,
                 "실행 중 등록한 비밀값이 승인된 스킬 사본에 있어 Codex로 실행하지 않았습니다. 스킬에서 값을 지우고 작업을 다시 승인하세요.",
             )
-        if gone:
-            self.runner.add_dirs = [d for d in self.runner.add_dirs if Path(d).resolve() not in gone]
-            self.runner.read_only_dirs = [d for d in getattr(self.runner, "read_only_dirs", []) if Path(d).resolve() not in gone]
+        self._withdrawn = getattr(self, "_withdrawn", set()) | gone
+        grant = getattr(self, "_grant", None)
+        if grant is not None:
+            approved, skills, designs = grant
+            # The request's own context, before masking and for a resumed prompt too: the resumed
+            # one drops the skills the earlier conversation saw (T-132).
+            context = getattr(request, "context", None)
+            named = skill_entries(context if isinstance(context, str) else prompt)
+            granted = [d for d in skills if d in named and d not in self._withdrawn]
+            self.runner.add_dirs = [*approved, *granted, *designs]
+            self.runner.read_only_dirs = [*granted, *designs]
         # The prompt names them as given or masked: both forms are withdrawn there.
         forms = {str(d) for d in gone} | {outbound_text(json.dumps(str(d)), masks)[1:-1] for d in gone}
         prompt, _unusable = skill_references.recheck(prompt, masks, forms)
@@ -245,7 +319,8 @@ class CliRunnerAdapter:
                 ))  # fmt: skip
 
     def _restart(self, task, agent, step, request, prompt=None):
-        """The conversation is gone: start over with the full context (a second call)."""
+        """The conversation is gone: start over with the full context (a second call). A builder
+        prompt is built again from the request with the list read at that call."""
         from agent_dev.adapters.ai_calls import check_gate
 
         check_gate(self.call_gate, request)
@@ -259,13 +334,20 @@ class CliRunnerAdapter:
         masks: Any = self._masks() if callable(self._masks) else self._masks
         return tuple(str(mask) for mask in masks or ())
 
-    def _outbound(self, context):
+    def _outbound(self, context, masks=None, decoys=None):
         """The prompt as sent: registered secret values masked in its text, JSON keys included.
         Local control (worktree paths, write scope, checks) keeps reading the original request."""
         from agent_dev.domain.content import OutboundCollision, outbound_text
 
+        if masks is None:  # read once: what is withheld and what is masked agree (T-173)
+            masks = self.mask_secrets
         try:
-            return outbound_text(context, self.mask_secrets)
+            # Decoy values withhold the criteria too (a piece cut at the limit is no decoy the
+            # last scanner can find): the call's own check's list when it has one (T-193). They
+            # stay unmasked here so that scanner still sees them. The design itself is masked
+            # with this call's list only (T-192), which may hold the store's decoy forms.
+            decoys = honeytokens.mask_values() if decoys is None else decoys
+            return outbound_text(design_criteria.withheld_in(context, (*masks, *decoys), masks), masks)
         except OutboundCollision:
             raise DomainError(
                 ErrorCode.POLICY_VIOLATION, "비밀값을 가리면 보낼 내용의 항목 이름이 겹쳐 AI에 보내지 않았습니다."
@@ -283,7 +365,7 @@ class CliRunnerAdapter:
         """
         folder = getattr(self, "_checks_folder", None)
         if folder is None or getattr(self, "_checks_settled", False):
-            return
+            return True
         self._checks_settled = True  # one wait per call (the finally after a failed settle skips)
         import time
 
@@ -292,26 +374,47 @@ class CliRunnerAdapter:
         while True:
             left = [p for p in records.glob("*.json")] if records.is_dir() else []
             if not left:
-                return
+                return True
             if time.monotonic() >= deadline:
                 break
             time.sleep(0.02)
         if raising:
-            from agent_dev.runners.process import NOT_PROVEN
-
             raise DomainError(ErrorCode.CAPABILITY_UNAVAILABLE, NOT_PROVEN)
+        return False
 
     def execute(self, request):
         import sys
 
         self._checks_folder, self._checks_settled = None, False
+        self._attempt = None
         try:
             return self._execute(request)
+        except DomainError as failure:  # what a failed call wrote, before a retry or another tool starts from it
+            if not isinstance(failure, HoneytokenTripped):  # a detection wins (⑤-3)
+                self._check_failed()
+            raise
         finally:
             # On an error path the error wins; a check that outlived the call still blocks the
             # folder removal until the grace ends.
-            self._settle_checks(raising=sys.exc_info()[0] is None)
-            self._detach_checks(self._checks_folder)
+            try:
+                self._settle_checks(raising=sys.exc_info()[0] is None)
+            finally:  # a check not proven ended still gives the settings back and closes the folder
+                self._detach_checks(self._checks_folder)
+
+    def _check_failed(self, again=False):
+        """What a failed call wrote, read once its checks are gone (set by _execute once a call
+        may have written); ``again``: a second call follows, so its checks are waited for too."""
+        attempt, self._attempt = self._attempt, None
+        if attempt is None:
+            return
+        proven = self._settle_checks(raising=False)  # a check still running writes before the files are read
+        bindings, before, attempt_id, resume_id = attempt
+        resumed = (resume_id, getattr(self.runner, "last_session_id", ""))
+        honeytoken_changes.after_failure(bindings, before, attempt_id, TOOLS.get(self.provider, "AI 도구"), resumed, again)
+        if not proven:  # a check that may still write: no retry, other tool or second call starts from it
+            raise DomainError(ErrorCode.CAPABILITY_UNAVAILABLE, NOT_PROVEN)
+        if again:  # read once per failure: a refusal here is not read again
+            self._checks_settled, self._attempt = False, attempt
 
     def _note_failure(self, failure, exc):
         """The exit code and the cause in the live log; Gemini writes nothing there while it runs,
@@ -325,6 +428,19 @@ class CliRunnerAdapter:
             for line in lines:
                 log.note("[알림] " + redact(line, log.secrets)[:200])  # masked before the cut
 
+    def _check_after(self, tripped):
+        """The isolation's after-check; a decoy detection in flight keeps winning (T-143 ⑤-5): the
+        link is still removed, its refusal only goes to the live log and app.log."""
+        if not tripped:
+            cli_sandbox.check_after(self.runner)
+            return
+        try:
+            cli_sandbox.check_after(self.runner)
+        except cli_sandbox.CliSandboxRefused as refused:
+            logger.warning("Isolation after-check refused during a decoy detection")
+            if self.runner.live_log is not None:
+                self.runner.live_log.note("[알림] " + str(refused))
+
     def _isolated(self, failure, isolated):
         """A Gemini failure once its isolated run started, said so (code, kind kept); else as is."""
         ran = isolated and self.provider == "gemini_cli" and getattr(self.runner, "call_started", False)
@@ -336,6 +452,7 @@ class CliRunnerAdapter:
         # T-73: decided before anything of the CLI runs (its --help probe included); a required
         # isolation that is not possible stops here, before any AI call.
         self.isolation, self.isolation_note, self.runner.cli_wrap = cli_sandbox.Decision(), "", None
+        self.resume_voided = False  # the runner registry records it (T-143)
         if hasattr(self.runner, "call_started"):  # never the last call's: every gate below runs before it is set
             self.runner.call_started = False
         self.isolation = decision = cli_sandbox.decide(self.cli_sandbox, self.provider, self.cli_spec)
@@ -402,26 +519,43 @@ class CliRunnerAdapter:
         if resume_id and not valid_session(resume_id):
             # Last line before a process: a stored id never becomes an option (T-49, D6).
             raise DomainError(ErrorCode.POLICY_VIOLATION, "이어하기 대화 ID 형식이 올바르지 않아 실행하지 않았습니다.")
+        if resume_id and honeytokens.is_void(resume_id):  # on or off: a voided conversation starts over
+            resume_id, self.resume_voided = "", True
         if resumable:
             self.runner.resume_session_id = resume_id
+        self._attempt = (bindings, before, getattr(request, "attempt_id", ""), resume_id)
         self.runner.live_log = self._live_log(request, bindings)
+        if self.resume_voided and self.runner.live_log is not None:
+            self.runner.live_log.note(VOIDED)
         if decision.note and self.runner.live_log is not None:
             self.runner.live_log.note(decision.note)
             if unchecked:
                 self.runner.live_log.note(cli_sandbox.CHECKS_LOG)
-        sent = self._outbound(request.context)
+        # Built inside each call from the list read after its gates (T-173): a value registered
+        # while a skill is checked is withheld and masked in that very prompt, resumed or not.
+        def fresh_prompt(masks, decoys=None):  # no decoys given: the store's list (as before T-193)
+            return self._outbound(request.context, masks, decoys)
+
+        def resumed_prompt(masks, decoys=None):
+            return resumed_context(fresh_prompt(masks, decoys))
+
+        tripped = False
         try:
             try:
-                prompt = resumed_context(sent) if resume_id else sent
-                output = self._call(task, agent, step, prompt, request)
-            except (ClaudeResumeUnavailableError, CodexResumeUnavailableError):
-                output = self._restart(task, agent, step, request, sent)
+                try:
+                    output = self._call(task, agent, step, resumed_prompt if resume_id else fresh_prompt, request)
+                except (ClaudeResumeUnavailableError, CodexResumeUnavailableError):
+                    self._check_failed(again=True)  # before the second call reads what the first wrote
+                    output = self._restart(task, agent, step, request, fresh_prompt)  # its detection too
             except cli_sandbox.CliSandboxRefused:
                 self.isolation = cli_sandbox.Decision("refused", decision.note)  # no AI call happened
                 raise
+            except HoneytokenTripped:
+                tripped = True
+                raise
             finally:
                 if isolated:  # a login file the isolated run made a link stops the step (and is removed)
-                    cli_sandbox.check_after(self.runner)
+                    self._check_after(tripped)
         except (ClaudeUsageLimitError, CodexUsageLimitError, GeminiUsageLimitError):
             raise self._isolated(runner_failure.quota(self.provider), isolated) from None
         except subprocess.TimeoutExpired:
@@ -436,8 +570,8 @@ class CliRunnerAdapter:
             )  # fmt: skip
             self._note_failure(failure, exc)
             raise (cli_sandbox.isolated_failure(failure, self.provider) if isolated else failure) from None
-        except cli_sandbox.CliSandboxRefused:
-            raise
+        except (cli_sandbox.CliSandboxRefused, HoneytokenTripped):
+            raise  # their own text: never said again as an isolated Gemini failure
         except DomainError as error:
             # Gemini judges a login itself after the run: said once, code kept, only once it ran isolated.
             if str(error) in {"SKILLS_CHANGED", "SKILL_UNAVAILABLE"}:
@@ -456,11 +590,14 @@ class CliRunnerAdapter:
         self._settle_checks()  # before the inspection: no check may still change files
         if role_policy:
             direct_policy = dict(role_policy, mode="readonly") if not code_allowed else role_policy
-            enforce(bindings, before, direct_policy, context.get("node_config", {}).get("module"))
+            after = enforce(bindings, before, direct_policy, context.get("node_config", {}).get("module"))
         else:
             # Legacy code.write is only a compatibility input; inspect this attempt's delta.
             legacy_policy = {"mode": "code" if code_allowed else "readonly", "scopes": []}
-            enforce(bindings, before, legacy_policy)
+            after = enforce(bindings, before, legacy_policy)
+        tool, resumed = TOOLS.get(self.provider, "AI 도구"), (resume_id, getattr(self.runner, "last_session_id", ""))
+        self._attempt = None  # checked here: a refusal of this check is not checked again
+        honeytoken_changes.changed_files(bindings, before, after, getattr(request, "attempt_id", ""), tool, resumed)
         session = getattr(self.runner, "last_session_id", "") if resumable else ""
         if resumable:
             self.runner.resume_session_id = ""

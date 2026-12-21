@@ -304,7 +304,7 @@ def test_codex_runner_resumes_with_the_same_sandbox(tmp_path, monkeypatch):
     assert 'sandbox_mode="read-only"' in command
     assert command.count('approval_policy="never"') == 1  # a resumed thread keeps its own otherwise
     assert f'sandbox_workspace_write.writable_roots=["{extra}"]' in command
-    assert command[-1].endswith("prompt")
+    assert command[-1] == "-"  # the prompt is on stdin (T-185)
 
     runner.resume_session_id = "missing"
     with pytest.raises(codex_cli.CodexResumeUnavailableError):
@@ -336,3 +336,38 @@ def test_session_timeout_caps_one_invocation(runtime, limit, expected):
 
     runtime.execute("DAG", "run", runner=Timing())
     assert seen[0] == (("planner", "architect"), expected)
+
+
+def test_a_value_registered_while_a_skill_is_checked_is_withheld_when_resumed(runtime, tmp_path, monkeypatch):
+    """T-173: a resumed prompt drops the approved design, so the list read after the gates builds
+    it; a conversation started over builds it again with the list read at that call."""
+    import dataclasses
+
+    from agent_dev.adapters.cli_runner import CliRunnerAdapter
+    from agent_dev.domain import design_criteria
+    from agent_dev.runners.claude_cli import ClaudeResumeUnavailableError
+
+    value = "t173-resume-later-0123"
+    registered: list[str] = []
+    config = {"process_env": {"PATH": "/bin"}, "mask_secrets": lambda: tuple(registered)}
+    adapter = CliRunnerAdapter("claude_cli", config, tmp_path)
+    adapter.skill_gate = lambda: registered.append(value)  # registered while the skills are checked
+    request = adapter_request(runtime, "claude_cli:abc")
+    context = dict(json.loads(request.context), approved_design="설계 " + value)
+    context["acceptance_criteria"] = [{"id": "DC-01", "text": "첫 기준 " + value[:10]}]  # a piece cut at the limit
+    request = dataclasses.replace(request, context=json.dumps(context, ensure_ascii=False))
+    seen = []
+
+    def run(task, agent, step, prompt):
+        seen.append((adapter.runner.resume_session_id, prompt))
+        if adapter.runner.resume_session_id:
+            raise ClaudeResumeUnavailableError("No conversation found with session ID: abc")
+        adapter.runner.last_session_id = "fresh"
+        return '```json\n{"handoff_status":"pass"}\n```'
+
+    monkeypatch.setattr(adapter.runner, "run", run)
+    adapter.execute(request)
+    assert [resumed for resumed, _ in seen] == ["abc", ""]
+    for _, prompt in seen:
+        assert design_criteria.WITHHELD in prompt and value[:10] not in prompt
+    assert "approved_design" not in json.loads(seen[0][1]) and "approved_design" in json.loads(seen[1][1])

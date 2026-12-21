@@ -8,6 +8,7 @@ refusal and resume go through the real workflow and SnapshotPhaseCatalog.
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -383,6 +384,36 @@ def test_a_structured_edit_to_an_ignored_path_is_never_written(workflow_runtime)
     assert not (Path(binding["worktree"]) / "tests" / "hidden").exists()
 
 
+@posix
+def test_the_dotgit_file_is_never_written_through_a_link_planted_after_its_removal(tmp_path, monkeypatch):
+    """T-154: the .git file is removed and written again; a link put there in between is replaced,
+    never written through."""
+    runtime, _ = project(tmp_path)
+    victim = tmp_path / "victim.txt"
+    victim.write_text("victim", encoding="utf-8")
+    removed = ignored_git.remove
+
+    planted = []
+
+    def remove_then_plant(root, relative):
+        removed(root, relative)
+        if relative == ".git":
+            (Path(root) / ".git").symlink_to(victim)
+            planted.append(root)
+
+    monkeypatch.setattr(ignored_git, "remove", remove_then_plant)
+    seen = {}
+
+    def redirect(root):
+        seen["root"], seen["text"] = root, (root / ".git").read_text()
+        (root / ".git").write_text("gitdir: /elsewhere\n", encoding="utf-8")
+
+    blocked = runtime.execute("T", "run-1", runner=Role({"developer": [redirect]}))
+    assert blocked["state"] == "blocked" and planted
+    assert victim.read_text(encoding="utf-8") == "victim"
+    assert not (seen["root"] / ".git").is_symlink() and (seen["root"] / ".git").read_text() == seen["text"]
+
+
 def test_an_include_of_the_worktree_config_is_watched(tmp_path):
     _, root = git_repo(tmp_path)
     extra = tmp_path / "extra.conf"
@@ -616,11 +647,11 @@ def test_a_raw_read_error_after_the_role_still_holds_the_git_part(tmp_path, monk
     hook = source / ".git" / "hooks" / "post-merge"
     original, calls = ignored_git.git_state, []
 
-    def flaky(root):
+    def flaky(root, pin=None):
         calls.append(root)
         if hook.exists() and len(calls) == 2:  # the check right after the role
             raise error
-        return original(root)
+        return original(root, pin)
 
     both(monkeypatch, "git_state", flaky)
     role = Role({"developer": [lambda root: hook.write_text("#!/bin/sh\n", encoding="utf-8")]})
@@ -710,10 +741,10 @@ def test_a_cleanup_whose_list_cannot_be_read_is_done_before_the_next_run(tmp_pat
             raise failure  # the state after the role cannot be read
         return snapshot(bindings, t0=t0, known=known)
 
-    def unreadable(root):
+    def unreadable(root, binding):
         if broken["on"]:
             raise failure  # nor the list to clean up
-        return listing(root)
+        return listing(root, binding)
 
     monkeypatch.setattr(ignored_watch, "snapshot", after_role)
     monkeypatch.setattr(ignored_watch, "_listed_ignored", unreadable)
@@ -755,6 +786,28 @@ def test_an_error_while_settling_keeps_the_shared_hold(tmp_path, monkeypatch, wh
     (_, held), *_ = kinds(runtime, "IgnoredChangesHeld")
     assert "node_modules/pkg" in ignored_watch.decode_held(held)["source"]["shared"]
     assert not kinds(runtime, "AttemptChangesChecked")
+
+
+@posix
+def test_a_link_not_made_again_because_info_exclude_was_refused_says_why(tmp_path, monkeypatch):
+    """T-157 2a review P3-1: the refusal was caught as a read failure; only "could not remove" was shown."""
+    from agent_dev.adapters.dependency_links import EXCLUDE_REFUSED
+    from agent_dev.domain.errors import DomainError, ErrorCode
+
+    runtime, _ = project(tmp_path, "dist/\n", packages={"pkg": {"index.js": "good"}})
+
+    def refused(*args, **kwargs):
+        raise DomainError(ErrorCode.POLICY_VIOLATION, EXCLUDE_REFUSED)
+
+    monkeypatch.setattr(ignored_watch, "link_dependencies", refused)
+    act = lambda root: (write("node_modules/pkg/index.js", "planted")(root), (root / "node_modules").unlink())
+    blocked = runtime.execute("T", "run-1", runner=Role({"developer": [act]}))
+    assert blocked["state"] == "blocked" and EXCLUDE_REFUSED in blocked["reason"]
+    assert blocked["reason"].count(EXCLUDE_REFUSED) == 1
+    # Run again: the held link is tried again before anything runs, and its reason is said again.
+    again = runtime.execute("T", "run-2", runner=Role({"developer": []}))
+    assert again["state"] == "blocked" and "아직 남아 있습니다" in again["reason"]
+    assert again["reason"].count(EXCLUDE_REFUSED) == 1
 
 
 @posix
@@ -807,7 +860,7 @@ def test_an_unreadable_source_folder_is_held_until_made_again(tmp_path, monkeypa
     subprocess.run(["git", "init", "-q", str(work)], check=True)
     (work / ".git" / "info" / "exclude").write_text("node_modules\n", encoding="utf-8")
     (work / "node_modules").symlink_to(source / "node_modules", target_is_directory=True)
-    bindings = {"source": {"worktree": str(work), "path": str(source)}}
+    bindings = {"source": {"worktree": str(work), "path": str(source), "common_dir": str(work / ".git")}}
     before = ignored_watch.snapshot(bindings)
     kind = ignored_watch.path_kind
 
@@ -992,7 +1045,7 @@ def test_a_dependency_link_left_unrestored_is_made_again_before_the_next_run(tmp
 
 
 @posix
-def test_a_link_made_before_its_exclude_line_is_hidden_on_the_next_run(tmp_path):
+def test_a_link_made_before_its_exclude_line_is_hidden_on_the_next_run(tmp_path, monkeypatch):
     source = tmp_path / "source"
     (source / "node_modules" / "pkg").mkdir(parents=True)
     subprocess.run(["git", "init", "-q", str(source)], check=True)
@@ -1003,6 +1056,8 @@ def test_a_link_made_before_its_exclude_line_is_hidden_on_the_next_run(tmp_path)
     bindings = {"source": {"worktree": str(work), "path": str(source), "common_dir": str(work / ".git")}}
     held = {"source": {"remove": {"worktree": [], "shared": [], "relink": ["node_modules"]}}}
     assert ignored_watch.still_held(bindings, held) == {}
+    # work stands in for a worktree of source but has its own Git folder: not the trust check's case
+    monkeypatch.setattr("agent_dev.adapters.git_trust.check_bindings", lambda bindings, **options: None)
     capture(bindings, ignored=True)  # the link is hidden now: no "escaping symlink"
 
 
@@ -1233,3 +1288,215 @@ def test_an_unreadable_hold_record_stops_instead_of_passing(tmp_path):
     role = Role({})
     blocked = runtime.execute("T", "run-1", runner=role)
     assert blocked["state"] == "blocked" and "보류 기록을 읽지 못해" in blocked["reason"] and role.calls == []
+
+
+@posix
+def test_a_dotgit_file_swapped_for_a_link_is_never_kept_from_outside(tmp_path, monkeypatch):
+    """T-156: the .git file is checked to be a file, then becomes a link to an outside file; the
+    snapshot is refused instead of keeping outside bytes (written back as .git later)."""
+    work = tmp_path / "work"
+    work.mkdir()
+    subprocess.run(["git", "init", "-q", str(tmp_path / "main")], check=True)
+    (work / ".git").write_text("gitdir: " + str(tmp_path / "main" / ".git") + "\n", encoding="utf-8")
+    outside = tmp_path / "outside.txt"
+    outside.write_text("gitdir: /outside/secret\n", encoding="utf-8")
+    kind = ignored_git.path_kind
+    swapped = []
+
+    def kind_then_swap(path):
+        found = kind(path)
+        caller = sys._getframe(1).f_code.co_name  # the check right before the read, not git_dirs'
+        if caller == "git_state" and Path(path).name == ".git" and found == "f" and not swapped:
+            (work / ".git").unlink()
+            (work / ".git").symlink_to(outside)
+            swapped.append(path)
+        return found
+
+    monkeypatch.setattr(ignored_git, "path_kind", kind_then_swap)
+    with pytest.raises(DomainError):  # refused: nothing kept, and no digest that never matches
+        ignored_git.git_state(work)
+    assert swapped
+
+
+
+@posix
+@pytest.mark.parametrize("swap", ["fifo", "link"])
+def test_a_commondir_swapped_after_its_check_is_never_read_through(tmp_path, monkeypatch, swap):
+    """T-157 1-10: commondir was checked to be a file, then read by path (a link followed, a FIFO
+    waited on); the admin folder is in the common git folder a role writes."""
+    import threading
+
+    work = tmp_path / "work"
+    admin = tmp_path / "common" / "worktrees" / "work"
+    admin.mkdir(parents=True)
+    work.mkdir()
+    (work / ".git").write_text(f"gitdir: {admin}\n", encoding="utf-8")
+    (admin / "commondir").write_text("../..\n", encoding="utf-8")
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.write_text(str(tmp_path / "outside") + "\n", encoding="utf-8")
+    real_kind, swapped = ignored_git.path_kind, []
+
+    def kind_then_swap(path):
+        answer = real_kind(path)
+        if path.name == "commondir" and not swapped:
+            swapped.append(1)
+            path.unlink()
+            os.mkfifo(path) if swap == "fifo" else path.symlink_to(elsewhere)
+        return answer
+
+    monkeypatch.setattr(ignored_git, "path_kind", kind_then_swap)
+    outcome = []
+
+    def run():
+        try:
+            outcome.append(ignored_git.git_dirs(work))
+        except DomainError as error:
+            outcome.append(error)
+
+    worker = threading.Thread(target=run, daemon=True)
+    worker.start()
+    worker.join(15)
+    assert swapped and outcome, "waited on what was put at commondir"
+    assert isinstance(outcome[0], DomainError)  # never the outside common folder
+
+
+@posix
+def test_a_git_file_swapped_for_a_fifo_after_its_check_is_never_waited_on(tmp_path, monkeypatch):
+    """T-157 2b review P2-1: commondir, hooks and info files were checked by name, then read by
+    path (a FIFO put there meanwhile was waited on for ever)."""
+    import threading
+
+    work = tmp_path / "work"
+    common = tmp_path / "common"
+    admin = common / "worktrees" / "work"
+    admin.mkdir(parents=True)
+    (common / "hooks").mkdir()
+    (common / "hooks" / "pre-commit").write_text("#!/bin/sh\n", encoding="utf-8")
+    work.mkdir()
+    (work / ".git").write_text(f"gitdir: {admin}\n", encoding="utf-8")
+    (admin / "commondir").write_text("../..\n", encoding="utf-8")
+    real_lstat, swapped = os.lstat, []
+
+    def lstat_then_swap(path, *args, **kwargs):
+        answer = real_lstat(path, *args, **kwargs)
+        reader = sys._getframe(1).f_code.co_name == "content"  # the check before the read
+        if reader and os.path.basename(path) == "pre-commit" and not swapped:
+            swapped.append(path)
+            os.unlink(path)
+            os.mkfifo(path)
+        return answer
+
+    outcome = []
+
+    def run():
+        try:
+            outcome.append(ignored_git.git_state(work))
+        except DomainError as error:
+            outcome.append(error)
+
+    monkeypatch.setattr(ignored_git.os, "lstat", lstat_then_swap)
+    worker = threading.Thread(target=run, daemon=True)
+    worker.start()
+    worker.join(15)
+    monkeypatch.undo()
+    if not outcome:  # release the waiting read so no thread is left behind
+        os.close(os.open(swapped[0], os.O_WRONLY | os.O_NONBLOCK))
+    assert swapped and outcome, "waited on a FIFO swapped in after the check"
+    assert isinstance(outcome[0], dict), outcome[0]
+    from agent_dev.adapters.ignored_common import digest_of
+
+    # Judged by what was opened (a FIFO), never by the regular file the name was a moment before.
+    assert outcome[0]["items"]["hooks/pre-commit"] == digest_of("o", stat.S_IFIFO)
+
+
+@posix
+def test_a_git_file_swapped_for_a_link_after_its_check_is_never_read_through(tmp_path, monkeypatch):
+    """T-157 2b review P3-8: a name that was not a link is opened without following one; a link put
+    there between the check and the open (to a file with the same bytes, so a read through it
+    would look unchanged) is refused as unreadable."""
+    work = tmp_path / "work"
+    common = tmp_path / "common"
+    admin = common / "worktrees" / "work"
+    admin.mkdir(parents=True)
+    (common / "hooks").mkdir()
+    (common / "hooks" / "pre-commit").write_text("#!/bin/sh\n", encoding="utf-8")
+    outside = tmp_path / "outside-hook"
+    outside.write_text("#!/bin/sh\n", encoding="utf-8")
+    work.mkdir()
+    (work / ".git").write_text(f"gitdir: {admin}\n", encoding="utf-8")
+    (admin / "commondir").write_text("../..\n", encoding="utf-8")
+    real_open, swapped = os.open, []
+
+    def swap_then_open(path, flags, *args, **kwargs):
+        reader = sys._getframe(1).f_code.co_name == "content"  # after every check by name
+        if reader and os.path.basename(path) == "pre-commit" and not swapped:
+            swapped.append(path)
+            os.unlink(path)
+            os.symlink(outside, path)
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(ignored_git.os, "open", swap_then_open)
+    with pytest.raises(DomainError):
+        ignored_git.git_state(work)
+    monkeypatch.undo()
+    assert swapped
+
+
+def _linked_worktree(tmp_path):
+    """A worktree whose .git file names an admin folder of a plain common folder (no git run)."""
+    work = tmp_path / "work"
+    admin = tmp_path / "common" / "worktrees" / "work"
+    admin.mkdir(parents=True)
+    work.mkdir()
+    (work / ".git").write_text(f"gitdir: {admin}\n", encoding="utf-8")
+    (admin / "commondir").write_text("../..\n", encoding="utf-8")
+    (admin / "gitdir").write_text(f"{work / '.git'}\n", encoding="utf-8")  # found by its pin (T-160 PR-3c)
+    return work
+
+
+def _swap_dotgit_in(monkeypatch, work, outside, where):
+    """The .git file becomes a link to ``outside`` right after ``where`` checked it to be a file."""
+    kind, swapped = ignored_git.path_kind, []
+
+    def kind_then_swap(path):
+        found = kind(path)
+        if sys._getframe(1).f_code.co_name == where and Path(path).name == ".git" and found == "f" and not swapped:
+            (work / ".git").unlink()
+            (work / ".git").symlink_to(outside)
+            swapped.append(path)
+        return found
+
+    monkeypatch.setattr(ignored_git, "path_kind", kind_then_swap)
+    return swapped
+
+
+@posix
+def test_git_dirs_never_reads_a_dotgit_file_swapped_for_a_link(tmp_path, monkeypatch):
+    """T-157 1-10: git_dirs read through a link put at .git after its check: an outside admin folder."""
+    work = _linked_worktree(tmp_path)
+    elsewhere = tmp_path / "elsewhere-admin"
+    elsewhere.mkdir()
+    outside = tmp_path / "outside.txt"
+    outside.write_text(f"gitdir: {elsewhere}\n", encoding="utf-8")
+    swapped = _swap_dotgit_in(monkeypatch, work, outside, "git_dirs")
+    with pytest.raises(DomainError):
+        ignored_git.git_dirs(work)
+    assert swapped
+
+
+@posix
+def test_check_git_never_reads_a_dotgit_file_swapped_for_a_link(tmp_path, monkeypatch):
+    """T-157 1-10: check_git compared the bytes read through a link put at .git (the same bytes
+    outside): nothing looked changed and the link stayed; it is put back as the file it was."""
+    work = _linked_worktree(tmp_path)
+    original = (work / ".git").read_bytes()
+    before = {"repos": {"r": {"git": ignored_git.git_state(work)}}}
+    outside = tmp_path / "outside.txt"
+    outside.write_bytes(original)
+    swapped = _swap_dotgit_in(monkeypatch, work, outside, "check_git")
+    with pytest.raises(ignored_watch.IgnoredChangesRefused):
+        ignored_git.check_git({"r": {"worktree": str(work), "common_dir": str(tmp_path / "common")}}, before)
+    monkeypatch.undo()
+    assert swapped and not (work / ".git").is_symlink() and (work / ".git").read_bytes() == original
+    assert outside.read_bytes() == original
+

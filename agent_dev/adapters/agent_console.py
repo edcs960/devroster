@@ -15,9 +15,10 @@ import uuid
 from pathlib import Path
 from typing import Any, NoReturn
 
-from agent_dev.adapters import own_commits
+from agent_dev.adapters import approval_prices, dependency_review, own_commits, quick_fix
 from agent_dev.adapters.command_line import dispatch, parser
 from agent_dev.adapters.daily_spend import today_view
+from agent_dev.adapters.secrets import registered_secrets
 from agent_dev.adapters.state.sqlite.database import Database
 from agent_dev.adapters.state.sqlite.safety import ExecutionSafety
 from agent_dev.adapters.state.sqlite.store import WorkflowRepository
@@ -30,7 +31,7 @@ from agent_dev.domain.content import canonical, digest, redact
 from agent_dev.domain.errors import DomainError, ErrorCode
 
 # Checks that lead to AI calls: the approval screen shows the daily cap for them (T-116).
-COST_OPERATIONS = ("plan.approve", "task.quick", "task.run", "task.resume")
+COST_OPERATIONS = ("plan.approve", "task.quick", "task.run", "task.resume", "task.run-ready")
 
 GROUPS = {
     "task": "작업 실행",
@@ -73,9 +74,13 @@ LABELS = {
     "release_id": "릴리스 태그",
     "module": "모듈",
     "title": "제목",
+    "digest": "확인 지문",
+    "limit": "이번 실행 한도",
 }
 ACTION_LABELS = {
     "quick": "빠른 수정",
+    "run-ready": "차례 실행",
+    "run-ready-stop": "차례 실행 멈춤",
     "run": "실행",
     "resume": "이어서 실행",
     "verify": "검증",
@@ -144,6 +149,8 @@ ALLOWED = {
         "cancel",
         "checkpoint",
         "quick",
+        "run-ready",
+        "run-ready-stop",
     },
     "project": {"register", "profile", "show"},
     "design": {"refine", "approve"},
@@ -294,8 +301,6 @@ class AgentConsole:
         self.processes = {}
         self.capture_progress = {}
         self.owner = uuid.uuid4().hex
-        from agent_dev.adapters.secrets import registered_secrets
-
         self.secrets = registered_secrets(self.root)
 
     def _private(self, folder):
@@ -499,7 +504,7 @@ class AgentConsole:
             ),
             "notes": ["기존 서비스의 승인·스냅샷·검증 조건이 그대로 적용됩니다."],
         }
-        price_check, trust_check, sandbox_check, skills_check = None, "", None, ""
+        price_check, trust_check, sandbox_check, skills_check, masks, token = None, "", None, "", None, None
         if op["namespace"] == "backup":
             from agent_dev.adapters.backup import EXCLUDED, physical_sources
 
@@ -523,20 +528,16 @@ class AgentConsole:
         if op["id"] == "task.quick":
             from types import SimpleNamespace
 
-            from agent_dev.adapters import quick_fix
-
             if not self.db_path.is_file():
                 invalid("프로젝트 설정을 먼저 저장해주세요.")
             fields = payload.get("fields", {})
-            plan = quick_fix.preview(
-                SimpleNamespace(db=Database(self.db_path, read_only=True)),
-                fields.get("module", ""),
-                fields.get("title", ""),
-                fields.get("source", ""),
-            )
+            store = SimpleNamespace(db=Database(self.db_path, read_only=True))  # T-201: the definition as stored
+            masks = approval_prices.masks_now(self.root)  # None: no isolation line and no scope values (T-201)
+            plan, definition = quick_fix.stored_definition(store, self.root, fields.get("module", ""), fields.get("title", ""),
+                                                           fields.get("source", ""), masks=tuple(self.secrets) if masks is None else masks)  # fmt: skip
+            if masks is None:
+                plan = dict(plan, allowed_paths=[quick_fix.HIDDEN], verification_gates=[quick_fix.HIDDEN])
             result["quick_fix"] = {k: plan[k] for k in ("design", "roles", "allowed_paths", "verification_gates", "module")}
-            from agent_dev.adapters import approval_prices
-
             # The quick run uses its own graph, not the project's workflow (quick_fix.create).
             row = approval_prices.profile_row(Database(self.db_path, read_only=True), plan["project_id"], None)
             price_check = approval_prices.preview_profile(
@@ -546,10 +547,7 @@ class AgentConsole:
                 Database(self.db_path, read_only=True), profile=json.loads(row["content_json"]) if row else {},
                 override={"workflow": {"document": plan["graph"]}}, project_id=plan["project_id"],
             )  # fmt: skip
-            sandbox_check = approval_prices.sandbox_preview(
-                Database(self.db_path, read_only=True), profile=json.loads(row["content_json"]) if row else {},
-                override={"workflow": {"document": plan["graph"]}},
-            )  # fmt: skip
+            sandbox_check, token = approval_prices.isolation_line(store.db, self.root, masks, quick={"project_id": plan["project_id"], "definition": definition})
             skills_check = approval_prices.skills_preview(self.workspace)
             result["notes"] = [
                 "확인하면 아래 설계와 작업 1개짜리 계획을 만들고, 이 확인을 설계·계획 승인으로 기록한 뒤 바로 실행합니다.",
@@ -557,24 +555,23 @@ class AgentConsole:
                 "수정 허용 경로: " + ", ".join(plan["allowed_paths"]),
             ]
         if op["id"] == "plan.approve":
-            from agent_dev.adapters import approval_prices
-
             plan_id = (payload.get("fields") or {}).get("plan_id")
             if isinstance(plan_id, str) and self.db_path.is_file():
                 price_check = approval_prices.preview_plan(Database(self.db_path, read_only=True), plan_id)
                 trust_check = approval_prices.trust_preview(Database(self.db_path, read_only=True), plan_id)
-                sandbox_check = approval_prices.sandbox_preview(Database(self.db_path, read_only=True), plan_id)
+                masks = approval_prices.masks_now(self.root)
+                sandbox_check, token = approval_prices.isolation_line(Database(self.db_path, read_only=True), self.root, masks, plan_id=plan_id)
                 skills_check = approval_prices.skills_preview(self.workspace)
+        if op["id"] in approval_prices.CONFIRMED:  # T-201 D3-1: the digest stands on the basis the line shows
+            result["preview_digest"] = digest(dict({k: v for k, v in payload.items() if k not in {"request_id", "preview_digest"}}, basis=token))
         if price_check is not None:  # D-03: a warning only; the approval stays available.
-            from agent_dev.adapters import approval_prices
-
             result.update(redact(approval_prices.annotate({}, price_check), self.secrets))
         if trust_check:  # D-32: a warning only, like the price
             result["trust_warning"] = trust_check
         if sandbox_check and sandbox_check["note"]:  # T-103: what isolation this computer gives
             result["notes"].append(redact(sandbox_check["note"], self.secrets))  # names are user text
-            if sandbox_check["warning"]:
-                result["sandbox_warning"] = redact(sandbox_check["warning"], self.secrets)
+        if sandbox_check and sandbox_check["warning"]:
+            result["sandbox_warning"] = redact(sandbox_check["warning"], self.secrets)
         if skills_check:  # T-117: project skill edits not committed reach the roles only as the copy
             result["notes"].append(skills_check)
         if op["id"] in COST_OPERATIONS:  # T-116: today's pay-per-use spend against the daily cap
@@ -588,12 +585,20 @@ class AgentConsole:
             result["notes"].append(
                 "선택한 저장소에 게시합니다. 프로젝트 게시 권한과 검증 완료 조건이 필요합니다."
             )
-            note = self._foreign_note(payload.get("fields") or {})
-            if note:
-                result["notes"].append(note)
+            fields = payload.get("fields") or {}
+            for note in (self._foreign_note(fields), self._dependency_note(fields)):
+                if note:
+                    result["notes"].append(note)
         if op["id"] == "notification.drain":
             result["notes"].append("대기 건수만 조회합니다. 메시지는 발송하지 않습니다.")
         return result
+
+    def _dependency_note(self, fields):
+        """T-171: changed dependency files of the repository being published (counts only, a note)."""
+        task_id, repository = fields.get("task_id"), fields.get("repository")
+        if not isinstance(task_id, str) or not isinstance(repository, str) or not self.db_path.is_file():
+            return ""
+        return dependency_review.publish_note(Database(self.db_path, read_only=True), task_id, repository, self.secrets)
 
     def _foreign_note(self, fields):
         """D-19: commits on the task branch that DevRoster did not make go out with the publish."""
@@ -702,8 +707,9 @@ class AgentConsole:
         if not isinstance(request, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", request):
             invalid("요청 ID를 확인해주세요.")
         raw = {k: v for k, v in payload.items() if k not in {"request_id", "preview_digest"}}
-        fingerprint = digest(raw)
-        if payload.get("preview_digest") != fingerprint:
+        fingerprint = digest(raw)  # the request itself (commands.request_digest)
+        confirmed = raw.get("operation") in approval_prices.CONFIRMED  # T-201 D3-1: compared on a basis
+        if not confirmed and payload.get("preview_digest") != fingerprint:
             invalid("입력을 미리 확인한 후 실행해주세요.")
         op, _ = self.prepare(payload)
         from agent_dev.adapters.preparation import AI_OPERATIONS, require_ai
@@ -711,19 +717,15 @@ class AgentConsole:
         if op["id"] in AI_OPERATIONS:
             require_ai(self.root)
         key = "web:" + request
+        previous, token = approval_prices.confirm(self.db_path, self.root, raw, payload.get("preview_digest"), lambda: self._resent(
+            key, request, fingerprint)) if confirmed else (None, None)  # fmt: skip
+        if previous is not None:
+            return previous
         with self.lock:
             store = WorkflowRepository(Database(self.db_path))
             with store.db.transaction() as connection:
-                previous = connection.execute(
-                    "SELECT * FROM commands WHERE key=?", (key,)
-                ).fetchone()
-                if previous:
-                    if previous["request_digest"] != fingerprint:
-                        invalid("같은 요청 ID에 다른 내용을 사용할 수 없습니다.")
-                    return next(
-                        (j for j in self.history(100) if j.get("id") == request),
-                        json.loads(previous["result_json"]),
-                    )
+                if previous := connection.execute("SELECT * FROM commands WHERE key=?", (key,)).fetchone():
+                    return self._resent(key, request, fingerprint, previous)
                 op = commands()[raw["operation"]]
                 target = raw["fields"].get("task_id", "")
                 active = connection.execute(
@@ -768,6 +770,7 @@ class AgentConsole:
             lease = ExecutionSafety(store).acquire("agent-web:" + key, self.owner, ttl=60)
             try:
                 _, args = self.prepare(payload, materialize=True, request_id=request)
+                args._confirmed_basis = token  # T-201 D3-1: set by the server only
                 process_context = multiprocessing.get_context("spawn")
                 # Single writer timestamp: no interprocess mutex can be stranded by cancellation.
                 progress = (
@@ -803,6 +806,21 @@ class AgentConsole:
                 self.capture_progress[request] = progress
             threading.Thread(target=self._monitor, args=(request, process, lease), daemon=True).start()
             return job
+
+    def _resent(self, key, request, fingerprint, previous=None):
+        """The answer to a request ID already taken (read before any basis, T-201), or None."""
+        if previous is None:  # read as the server's intake does: not between a queued row and its lease
+            with self.lock:
+                return self._resent(key, request, fingerprint, self._command_row(key)) if self.db_path.is_file() else None
+        if not previous:
+            return None
+        if previous["request_digest"] != fingerprint:
+            invalid("같은 요청 ID에 다른 내용을 사용할 수 없습니다.")
+        return next((j for j in self.history(100) if j.get("id") == request), json.loads(previous["result_json"]))
+
+    def _command_row(self, key):
+        rows = Database(self.db_path, read_only=True).rows("SELECT * FROM commands WHERE key=?", (key,))
+        return rows[0] if rows else {}
 
     def _monitor(self, request, process, lease):
         process.join()
@@ -866,8 +884,6 @@ def _record(store, key, job, lease=None):
 
 
 def _worker(db_path, key, job, args, lease, dispatcher=None, parent_pid=None, capture_progress=None):
-    from agent_dev.adapters.secrets import registered_secrets
-
     store = WorkflowRepository(Database(Path(db_path)), secrets=registered_secrets(args.root))
     safety = ExecutionSafety(store)
     stop = threading.Event()
@@ -914,8 +930,6 @@ def _worker(db_path, key, job, args, lease, dispatcher=None, parent_pid=None, ca
             args._backup_self = {"request_id": job["id"], "lease": dict(lease)}
             args._backup_capture = capture.hold
         result = (dispatcher or dispatch)(args)
-        from agent_dev.adapters.secrets import registered_secrets
-
         job.update(state="completed", result=redact(result, registered_secrets(args.root)))
     except Exception as exc:  # noqa: BLE001 - isolate and persist worker failures
         job.update(
@@ -924,6 +938,7 @@ def _worker(db_path, key, job, args, lease, dispatcher=None, parent_pid=None, ca
             if isinstance(exc, DomainError)
             else "작업 실행에 실패했습니다. 입력과 환경 진단을 확인해주세요.",
             code=exc.code.value if isinstance(exc, DomainError) else "EXECUTION_FAILED",
+            **({"kind": kind} if isinstance(kind := getattr(exc, "kind", None), str) else {}),  # T-160: the screen's fix
         )
     finally:
         stop.set()

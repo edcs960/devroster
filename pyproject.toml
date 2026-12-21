@@ -1,6 +1,6 @@
 [project]
 name = "devroster"
-version = "0.6.1"
+version = "0.6.2"
 description = "Local AI development workbench: plan documents to specs, mockups and approved, verified tasks run by your AI CLIs"
 requires-python = ">=3.11"
 readme = "README.md"
@@ -40,6 +40,7 @@ include = ["agent_dev*"]
 "agent_dev.templates" = ["*.json", "*.md"]
 "agent_dev.adapters" = [
     "preview_worker.cjs",
+    "preview_relay.cjs",
     "global_schema.sql",
     "price_catalog.json",
     "price_catalog-LICENSE.txt",
@@ -81,3 +82,29 @@ skip_empty = true
 [tool.pyright]
 pythonVersion = "3.11"
 include = ["agent_dev"]
+strict = [
+    "agent_dev/domain/__init__.py",
+    "agent_dev/domain/blocked_report.py",
+    "agent_dev/domain/control_format.py",
+    "agent_dev/domain/dependency_changes.py",
+    "agent_dev/domain/design_criteria.py",
+    "agent_dev/domain/dotenv_format.py",
+    "agent_dev/domain/env_names.py",
+    "agent_dev/domain/env_routing.py",
+    "agent_dev/domain/env_secret_names.py",
+    "agent_dev/domain/errors.py",
+    "agent_dev/domain/honeytoken.py",
+    "agent_dev/domain/launchd_events.py",
+    "agent_dev/domain/launchd_overrides.py",
+    "agent_dev/domain/launchd_text.py",
+    "agent_dev/domain/local_ports.py",
+    "agent_dev/domain/markdown_read.py",
+    "agent_dev/domain/profile_keys.py",
+    "agent_dev/domain/public_failure.py",
+    "agent_dev/domain/ready_run.py",
+    "agent_dev/domain/resume_note.py",
+    "agent_dev/domain/sensitive_paths.py",
+    "agent_dev/domain/status.py",
+    "agent_dev/domain/task_reasons.py",
+    "agent_dev/ports/__init__.py",
+]

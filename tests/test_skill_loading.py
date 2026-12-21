@@ -374,3 +374,148 @@ def test_a_rebuilt_adapter_still_watches_copies_no_longer_granted(tmp_path):
     request = SimpleNamespace(purpose="phase", attempt_id="a", phase_id="qa", task=SimpleNamespace(definition={}))
     with pytest.raises(DomainError, match="Codex로 실행하지 않았습니다"):
         codex._call({}, {}, {}, "{}", request)  # a resumed session could still open the old path
+
+
+def _catalog_folder(name):
+    from agent_dev.adapters.skill_store import cache_root
+
+    folder = cache_root() / "catalog-t132" / name
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "SKILL.md").write_text(f"---\nname: {name}\n---\nbody", encoding="utf-8")
+    return str(folder)
+
+
+def _granting_adapter(tmp_path, monkeypatch, provider, folders, masks=()):
+    from agent_dev.adapters.cli_runner import CliRunnerAdapter
+
+    adapter = CliRunnerAdapter(provider, {"skill_dirs": folders, "mask_secrets": list(masks)}, tmp_path)
+    monkeypatch.setattr(adapter.runner, "run", lambda *a: "")
+    return adapter
+
+
+def _call_with(adapter, prompt, step_context=None):
+    from types import SimpleNamespace
+
+    request = SimpleNamespace(purpose="phase", attempt_id="a", phase_id="developer", task=SimpleNamespace(definition={}),
+                              context=prompt if step_context is None else step_context)  # fmt: skip
+    with contextlib.suppress(Exception):
+        adapter._call({}, {}, {}, prompt, request)
+    return {Path(d).resolve() for d in adapter.runner.add_dirs}, {Path(d).resolve() for d in adapter.runner.read_only_dirs}
+
+
+@pytest.mark.parametrize("provider", ["claude_cli", "gemini_cli"])
+def test_each_call_grants_only_the_skill_folders_its_step_names(tmp_path, monkeypatch, provider):
+    """T-132: the approved list holds every role's skills; a step reads only the ones its context
+    names, as a JSON string (so .../a never grants .../ab)."""
+    a, ab = _catalog_folder("a"), _catalog_folder("ab")
+    adapter = _granting_adapter(tmp_path, monkeypatch, provider, [a, ab])
+    added, read_only = _call_with(adapter, json.dumps({"approved_skills": [{"name": "a", "path": a}]}))
+    assert Path(a).resolve() in added and Path(ab).resolve() not in added
+    assert Path(a).resolve() in read_only and Path(ab).resolve() not in read_only
+    added, _ = _call_with(adapter, json.dumps({"task": {"title": "no skills here"}}))
+    assert not added & {Path(a).resolve(), Path(ab).resolve()}
+
+
+def test_a_resumed_call_keeps_the_folders_its_full_step_context_names(tmp_path, monkeypatch):
+    """A resumed prompt drops the skill list the earlier conversation saw: the step's full
+    context decides, so the session can still open what it was told about (ADR 0014 decision 7)."""
+    a, ab = _catalog_folder("a"), _catalog_folder("ab")
+    adapter = _granting_adapter(tmp_path, monkeypatch, "claude_cli", [a, ab])
+    full = json.dumps({"approved_skills": [{"name": "ab", "path": ab}]})
+    added, _ = _call_with(adapter, json.dumps({"resumed_session": "Continue"}), step_context=full)
+    assert Path(ab).resolve() in added and Path(a).resolve() not in added
+
+
+def test_a_folder_named_through_a_masked_value_is_still_granted(tmp_path, monkeypatch):
+    """The grant reads the step's context before masking: the prompt shows the masked form only."""
+    folder = _catalog_folder("secretword-skill")
+    adapter = _granting_adapter(tmp_path, monkeypatch, "claude_cli", [folder], masks=["secretword"])
+    original = json.dumps({"approved_skills": [{"name": "s", "path": folder}]})
+    sent = adapter._outbound(original)
+    assert folder not in sent
+    added, _ = _call_with(adapter, sent, step_context=original)
+    assert Path(folder).resolve() in added
+
+
+def test_a_folder_written_in_task_or_wiki_text_is_not_granted(tmp_path, monkeypatch):
+    """Task, decision and wiki text sit below other keys: a value naming another role's skill
+    folder grants nothing; only the step's own skill entries do (T-132)."""
+    mine, theirs = _catalog_folder("mine"), _catalog_folder("theirs")
+    adapter = _granting_adapter(tmp_path, monkeypatch, "claude_cli", [mine, theirs])
+    context = json.dumps({
+        "approved_skills": [{"name": "mine", "path": mine}],
+        "task": {"title": theirs, "scope": theirs}, "acceptance_criteria_untrusted": [theirs],
+        "user_decisions": [{"note": theirs}], "wiki_verified_data": {theirs: "x"},
+        "nodes": [{"approved_skills": [{"name": "theirs", "path": theirs}]}],
+    })  # fmt: skip
+    added, _ = _call_with(adapter, context, step_context=context)
+    assert Path(mine).resolve() in added and Path(theirs).resolve() not in added
+
+
+def test_a_session_context_grants_the_skills_its_nodes_share(tmp_path, monkeypatch):
+    """A session lists its nodes' skills once, by name, at the top: their union is granted."""
+    a, ab, other = _catalog_folder("a"), _catalog_folder("ab"), _catalog_folder("other")
+    adapter = _granting_adapter(tmp_path, monkeypatch, "gemini_cli", [a, ab, other])
+    context = json.dumps({"approved_skills": {"a": {"name": "a", "path": a}},
+                          "project_skills": {"ab": {"name": "ab", "folder": ab}}, "nodes": []})  # fmt: skip
+    added, _ = _call_with(adapter, context, step_context=context)
+    assert {Path(a).resolve(), Path(ab).resolve()} <= added and Path(other).resolve() not in added
+
+
+@pytest.mark.skipif(os.name == "nt", reason="symbolic links need privileges on Windows")
+def test_a_skill_path_written_through_a_linked_folder_is_still_granted(tmp_path, monkeypatch):
+    """T-152: the approved list and the step's context may spell one folder differently (a linked
+    DEVROSTER_HOME, /var and /private/var): both sides are resolved before they are compared."""
+    from agent_dev.adapters.skill_store import cache_root
+
+    a, b = _catalog_folder("a"), _catalog_folder("b")
+    alias = tmp_path / "linked-cache"
+    alias.symlink_to(cache_root(), target_is_directory=True)
+    via_link = str(alias / "catalog-t132" / "a")
+    adapter = _granting_adapter(tmp_path, monkeypatch, "claude_cli", [a, b])
+    added, read_only = _call_with(adapter, json.dumps({"approved_skills": [{"name": "a", "path": via_link}]}))
+    assert Path(a).resolve() in added and Path(a).resolve() in read_only
+    assert Path(b).resolve() not in added and Path(b).resolve() not in read_only  # narrowed, not the whole list
+
+
+def test_a_cross_check_request_names_no_skill_folder():
+    """T-152 (ADR 0014 decision 7): the cross-check request the registry builds carries no skill
+    entries, even when the reviewed step's context and its answer name skill folders, so the
+    reviewer's CLI call opens none."""
+    from types import SimpleNamespace
+
+    from agent_dev.adapters.cli_runner import skill_entries
+    from agent_dev.adapters.runner_registry import CapabilityRunnerRegistry, RunnerCandidate
+    from agent_dev.domain.contracts import (
+        PhaseRequest,
+        PhaseResult,
+        TaskRecord,
+        TaskStatus,
+        ToolConnection,
+    )
+
+    folder = _catalog_folder("a")
+    named = json.dumps({"approved_skills": [{"name": "a", "path": folder}]})
+    seen = []
+
+    class Reviewer:
+        provider = "openai_api"
+
+        def execute(self, request):
+            seen.append(request.context)
+            return PhaseResult("CROSS_CHECK_RESULT: PASS", "openai_api", {}, {})
+
+    connection = ToolConnection("r", "P", frozenset({"text.generate"}), True, True, True)
+    registry = CapabilityRunnerRegistry([RunnerCandidate(connection, Reviewer())], SimpleNamespace(available=lambda _id: True))
+    task = TaskRecord("T", "P", TaskStatus.RUNNING, 1, {"id": "T"}, None, None)
+    request = PhaseRequest(task, "developer", "A1", "d", 1, frozenset({"code.write"}), named)
+    assert skill_entries(named) == {Path(folder).resolve()}
+    registry.cross_check(request, PhaseResult(named, "claude_cli", {}, {}))
+    assert len(seen) == 1 and skill_entries(seen[0]) == set()
+
+
+def test_codex_still_gets_no_skill_folder(tmp_path, monkeypatch):
+    a = _catalog_folder("a")
+    adapter = _granting_adapter(tmp_path, monkeypatch, "codex_cli", [a])
+    added, _ = _call_with(adapter, json.dumps({"approved_skills": [{"name": "a", "path": a}]}))
+    assert Path(a).resolve() not in added

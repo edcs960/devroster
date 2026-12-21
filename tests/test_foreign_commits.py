@@ -6,6 +6,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from conftest import browser_timeout
 from test_budget_pause import runtime_with
 from test_development_review import SECRET as review_secret
 from test_development_review import (
@@ -185,7 +186,7 @@ def test_review_screen_shows_foreign_commits_in_a_real_browser(review):  # noqa:
     result = subprocess.run(
         ["node", str(Path(__file__).with_name("foreign_commits_browser.cjs")), module, executable,
          f"http://127.0.0.1:{server.server_port}"],
-        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120, check=False,
+        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=browser_timeout(120), check=False,
     )  # fmt: skip
     assert result.returncode == 0, result.stdout + result.stderr
 

@@ -53,7 +53,36 @@ GUARD_GRACE = 2.0  # process_guard.GUARD_GRACE (the supervisor's own grace for t
 SUPERVISOR = Path(__file__).with_name("process_guard.py")
 
 
-def _terminate(process, supervised=False):
+def supervisor_python() -> list:
+    """How every supervisor starts: -E ignores PYTHONPATH and the other PYTHON* variables a command
+    may be given (a sitecustomize.py in the worktree would run before the supervisor), -s leaves
+    out the user's site folder. The script's own folder stays first: DevRoster's adapters, which
+    process_guard falls back to when the package is not importable (T-137)."""
+    return [sys.executable, "-E", "-s", str(SUPERVISOR)]
+
+
+# DevRoster's package folder goes just before the first site folder (site.getsitepackages(): also
+# dist-packages and Windows' prefix), after the standard library; it is not added when it already
+# comes by then (a wheel's folder is site-packages itself). A later copy (another checkout's .pth)
+# cannot come first (T-148).
+_RUN_MODULE = ("import os, runpy, site, sys; root, name = sys.argv[1:3]; del sys.argv[1:3]; "
+               "same = lambda p: os.path.normcase(os.path.realpath(p)); sites = {same(p) for p in site.getsitepackages()}; "
+               "first = next((i for i, p in enumerate(sys.path) if same(p) in sites), len(sys.path)); "
+               "same(root) in [same(p) for p in sys.path[:first + 1]] or sys.path.insert(first, root); "
+               "runpy.run_module(name, run_name='__main__', alter_sys=True)")  # fmt: skip
+
+
+def module_python(module: str) -> list:
+    """``python -m MODULE`` for a DevRoster module another program starts in a worktree (an AI
+    CLI's MCP server): -m would put that folder first on sys.path, so a worktree's own
+    ``agent_dev/`` would run instead. -I keeps the folder and PYTHONPATH out; DevRoster's own
+    package folder is put in explicitly, before site-packages (T-137, T-148)."""
+    return [sys.executable, "-I", "-c", _RUN_MODULE, str(Path(__file__).resolve().parents[2]), module]
+
+
+def _terminate(process, supervised=False, wait=None):
+    """End the process group (a supervisor first gets the grace to end its command's group);
+    ``wait`` bounds the final reap (subprocess.TimeoutExpired past it)."""
     if os.name != "nt":
         if supervised and not exited_unreaped(process):
             # The supervisor ends the command's own group first; an immediate SIGKILL of the
@@ -65,7 +94,10 @@ def _terminate(process, supervised=False):
         signal_owned_group(process, signal.SIGKILL)
     else:
         terminate_tree(process)
-    process.wait()
+    process.wait(timeout=wait)
+
+
+terminate = _terminate  # an MCP server's supervisor too (stdio_transport, T-125)
 
 
 def _wait_entry(record_dir):
@@ -95,6 +127,18 @@ def _status(fd, deadline):
                 break
             data += chunk
     return data.decode("ascii", errors="replace").strip()
+
+
+start_status = _status  # an MCP server's supervisor too (stdio_transport, T-125)
+
+
+def guard_command(command, status_fd, *, keep=None, record=None, cpu_seconds=None, extra=()) -> list:
+    """process_guard's parent-mode argv for ``command`` (POSIX)."""
+    return [
+        *supervisor_python(), "--parent", str(os.getpid()),
+        "--status-fd", str(status_fd), *(["--record", str(record)] if record else []),
+        *(["--cpu-seconds", str(int(cpu_seconds))] if cpu_seconds else []), *guard_args(keep), *extra, "--", *command,
+    ]  # fmt: skip
 
 
 def run_bounded(command, *, cwd, env, timeout, limit, tail=None, stderr=subprocess.STDOUT,
@@ -133,7 +177,7 @@ def run_bounded(command, *, cwd, env, timeout, limit, tail=None, stderr=subproce
             stream = cast(io.BufferedReader, process.stdout)
             fd = stream.fileno()
             with selectors.DefaultSelector() if os.name != "nt" else nullcontext() as selector:
-                if selector is not None:
+                if os.name != "nt" and selector is not None:
                     os.set_blocking(fd, False)
                     selector.register(fd, selectors.EVENT_READ)
                 while not stop.is_set():
@@ -211,11 +255,7 @@ def _supervised(command, cwd, env, stderr, deadline, timeout, record_dir, cpu_se
     """Start ``command`` under process_guard's parent mode and wait for its start status."""
     entry = _wait_entry(record_dir) if record_dir else None
     read_end, write_end = os.pipe()
-    guard = [
-        sys.executable, "-E", "-s", str(SUPERVISOR), "--parent", str(os.getpid()),
-        "--status-fd", str(write_end), *(["--record", str(entry)] if entry else []),
-        *(["--cpu-seconds", str(int(cpu_seconds))] if cpu_seconds else []), *guard_args(keep), "--", *command,
-    ]  # fmt: skip
+    guard = guard_command(command, write_end, keep=keep, record=entry, cpu_seconds=cpu_seconds)
     try:
         process, job = spawn(
             guard, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,

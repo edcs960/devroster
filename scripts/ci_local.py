@@ -51,7 +51,7 @@ def scope(commands, tool):
     raise SystemExit(f"{tool} step not found in {WORKFLOW}")
 
 
-def test_commands(python):
+def test_commands(python, junit=None):
     """The tests step: the suite in parallel workers under coverage, then the coverage floors.
 
     pytest-xdist runs the suite on every core (`-n auto`; PYTEST_XDIST_AUTO_NUM_WORKERS lowers it)
@@ -60,7 +60,8 @@ def test_commands(python):
     apart from the interpreter path and the JUnit report the workflow uploads.
     """
     return [
-        [str(python), "-m", "pytest", "-q", "-n", "auto", "--dist", "loadgroup", "--cov", "--cov-report="],
+        [str(python), "-m", "pytest", "-q", "-n", "auto", "--dist", "loadgroup", "--cov", "--cov-report=",
+         *([f"--junitxml={junit}"] if junit else [])],
         [str(python), "scripts/coverage_floor.py"],
     ]
 
@@ -104,6 +105,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=(__doc__ or "ci").splitlines()[0])
     parser.add_argument("--python", help="Create a fresh virtualenv with this interpreter.")
     parser.add_argument("--step", action="append", choices=STEPS, help="Run only these steps.")
+    parser.add_argument("--junit", help="Also write the tests step's JUnit report to this file.")
     args = parser.parse_args(argv)
     commands = quality_commands(WORKFLOW.read_text(encoding="utf-8"))
     selected = args.step or list(STEPS)
@@ -121,7 +123,7 @@ def main(argv=None):
         plan = {
             "lint": [tool(python, "ruff") + ["check", *scope(commands, "ruff")]],
             "typing": typing_commands(python),
-            "tests": test_commands(python),
+            "tests": test_commands(python, args.junit),
             "wheel": [[str(python), "-m", "build", "--wheel", "--outdir", str(dist)]],
         }
         for step in STEPS:

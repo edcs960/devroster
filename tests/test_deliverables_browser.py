@@ -7,6 +7,7 @@ import threading
 from pathlib import Path
 
 import pytest
+from conftest import browser_timeout
 from test_deliverable_drafts import Fake, ready, wait
 from test_project_journey import workspace  # noqa: F401  (pytest fixture)
 
@@ -47,7 +48,7 @@ def test_deliverables_page_in_a_browser(workspace):  # noqa: F811
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=120,
+            timeout=browser_timeout(120),
             check=False,
         )
         assert result.returncode == 0, result.stdout + result.stderr

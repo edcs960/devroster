@@ -16,6 +16,13 @@ from agent_dev.domain.transitions import TransitionContext
 from agent_dev.domain.usage_record import valid as valid_detail
 from agent_dev.ports.workflow import ArtifactPort, PhaseCatalogPort, RunnerPort, WorkflowStore
 
+from . import blocking
+
+
+def _kind(exc):
+    """A refusal's kind, where it has one (T-160: the work room clears a Git settings refusal)."""
+    kind = getattr(exc, "kind", None)
+    return {"kind": kind} if isinstance(kind, str) else {}
 
 class WorkflowCoordinator:
     def __init__(
@@ -52,7 +59,7 @@ class WorkflowCoordinator:
             else min(max_reentries, budget["max_reentries"])
         )
         if not self.store.approved(task_id):
-            raise DomainError(ErrorCode.APPROVAL_REQUIRED, "Current approvals required.")
+            raise DomainError(ErrorCode.APPROVAL_REQUIRED, "현재 승인이 필요합니다. 설계 문서와 계획을 먼저 승인하세요.")
         context = TransitionContext(
             design_approved=True,
             plan_approved=True,
@@ -66,7 +73,7 @@ class WorkflowCoordinator:
         budget_pause = getattr(self.store, "budget_pause", None)
         if task.state == TaskStatus.BLOCKED and budget_pause:
             due, summary = budget_pause(task_id, policy)
-            if due and due != "DAILY_CAP":  # a daily cap is never approved past (T-72, U3)
+            if due and due not in {"DAILY_CAP", "READY_RUN_LIMIT"}:  # never approved past (T-72 U3, T-172)
                 approve = getattr(self.store, "approve_budget_pause", None)
                 if approve:
                     approve(task_id, summary)  # Resuming is the approval.
@@ -78,7 +85,7 @@ class WorkflowCoordinator:
         elif task.state == TaskStatus.VERIFYING:
             return {"task_id": task_id, "state": "verifying", "snapshot_digest": snapshot["digest"]}
         elif task.state != TaskStatus.RUNNING:
-            raise DomainError(ErrorCode.POLICY_VIOLATION, "Task is not executable.")
+            raise DomainError(ErrorCode.POLICY_VIOLATION, "지금은 이 작업을 실행할 수 없습니다.")
 
         self.store.recover_attempts(task_id, lease)
         phases = self.catalog.phases(task)
@@ -116,13 +123,13 @@ class WorkflowCoordinator:
                     recover(task_id, phase_id)  # A crashed attempt's leftovers are checked first.
             except DomainError as exc:
                 self.store.event(
-                    task_id, "ExecutionBlocked", {"code": exc.code.value, "reason": str(exc), "phase_id": phase_id}
+                    task_id, "ExecutionBlocked", {"code": exc.code.value, "reason": str(exc), "phase_id": phase_id, **_kind(exc)}
                 )
                 current = self.store.task(task_id)
                 self.store.transition(
                     task_id, TaskStatus.BLOCKED, TransitionContext(expected_version=current.version), lease
                 )
-                return {"task_id": task_id, "state": "blocked", "error": exc.code.value, "reason": str(exc)}
+                return {"task_id": task_id, "state": "blocked", "error": exc.code.value, "reason": str(exc), **_kind(exc)}
             paused = budget_pause(task_id, policy)[0] if budget_pause else False
             if paused:
                 reason = paused if isinstance(paused, str) else "BUDGET_PAUSE"  # DAILY_CAP, skills (T-113)
@@ -225,7 +232,7 @@ class WorkflowCoordinator:
                             "handoff_status": "issue",
                             "issue_type": "implementation",
                             "root_cause": f"after_edit 훅 '{failed['name']}' 실패 (종료 코드 {failed['exit_code']}): "
-                            + failed["output"][-1500:],
+                            + failure_repeat.shown_tail(failed["output"], 1500, failed.get("isolation")),
                             "owning_agent_id": phase_id,
                             "reentry_step_id": phase_id,
                         }
@@ -233,7 +240,7 @@ class WorkflowCoordinator:
                 self.store.event(
                     task_id,
                     "ExecutionBlocked",
-                    {"phase_id": phase_id, "code": exc.code.value, "reason": str(exc)},
+                    {"phase_id": phase_id, "code": exc.code.value, "reason": str(exc), **_kind(exc)},
                 )
                 state = (
                     "waiting_for_capacity" if exc.code == ErrorCode.CAPACITY_EXHAUSTED else "failed"
@@ -256,6 +263,7 @@ class WorkflowCoordinator:
                     "state": target.value,
                     "error": exc.code.value,
                     "reason": str(exc),
+                    **_kind(exc),
                 }
             except BaseException as exc:
                 self.store.finish_attempt(attempt["id"], "interrupted", lease)
@@ -327,10 +335,13 @@ class WorkflowCoordinator:
                                               limits(snapshot["resolved"].get("execution_limits"))["same_failure_limit"])  # fmt: skip
                 if guard["verdict"] == "stop":  # otherwise store.reenter records it with its outcome
                     self.store.event(task_id, "FailureRepeatChecked", dict(guard["event"], outcome="stopped"))
-                    self.store.event(task_id, "ExecutionBlocked", {"phase_id": phase_id, "code": ErrorCode.VERIFICATION_FAILED.value,
-                                                                   "reason": guard["reason"]})  # fmt: skip
+                    cause = blocking.linked_fields(self.store, task_id, failure_repeat.blocked_fields(
+                        fingerprint, phase_id, owner, "repeat_stop", guard))  # fmt: skip
+                    stop = self.store.event(task_id, "ExecutionBlocked", {"phase_id": phase_id, "code": ErrorCode.VERIFICATION_FAILED.value,
+                                                                          "reason": guard["reason"], **cause})  # fmt: skip
                     current = self.store.task(task_id)
-                    self.store.transition(task_id, TaskStatus.BLOCKED, TransitionContext(expected_version=current.version), lease)
+                    blocking.bind(self.store, task_id, stop, self.store.transition(
+                        task_id, TaskStatus.BLOCKED, TransitionContext(expected_version=current.version), lease))  # fmt: skip
                     return {"task_id": task_id, "state": "blocked", "error": ErrorCode.VERIFICATION_FAILED.value,
                             "reason": guard["reason"]}  # fmt: skip
             try:
@@ -342,14 +353,21 @@ class WorkflowCoordinator:
                     lease,
                     **failure_repeat.reentry(guard),
                 )
-            except DomainError:
+            except DomainError as exc:
+                stop = None
+                if exc.code == ErrorCode.POLICY_VIOLATION:  # the retries spent, not a lost lease (T-170)
+                    cause = blocking.linked_fields(self.store, task_id, failure_repeat.blocked_fields(
+                        fingerprint, phase_id, owner, "reentry_spent", guard))  # fmt: skip
+                    stop = self.store.event(task_id, "ExecutionBlocked", {"phase_id": phase_id, "reason": "REENTRY_EXHAUSTED",
+                                                                          "code": ErrorCode.POLICY_VIOLATION.value, **cause})  # fmt: skip
                 current = self.store.task(task_id)
-                self.store.transition(
+                record = self.store.transition(
                     task_id,
                     TaskStatus.BLOCKED,
                     TransitionContext(expected_version=current.version),
                     lease,
                 )
+                blocking.bind(self.store, task_id, stop, record)
                 return {
                     "task_id": task_id,
                     "state": "blocked",

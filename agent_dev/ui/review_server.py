@@ -4,6 +4,7 @@ from pathlib import Path
 from typing import ClassVar
 from urllib.parse import urlsplit
 
+from agent_dev.adapters import dependency_review
 from agent_dev.adapters import development_review as review
 from agent_dev.adapters import preview_host as preview
 from agent_dev.adapters.state.sqlite.database import Database
@@ -19,6 +20,7 @@ class ReviewWeb(LocalWeb):
         "/api/review/evidence",
         "/api/review/drift",
         "/api/review/test-signals",
+        "/api/review/dependency-signals",
         "/api/review/preview",
         "/api/review/preview-detail",
         "/api/review/preview-screenshot",
@@ -131,6 +133,8 @@ class ReviewWeb(LocalWeb):
             return review.evidence(context)
         if action == "test-signals":
             return review.weakening_signals(context)
+        if action == "dependency-signals":  # T-171: warnings only, never a gate
+            return dependency_review.dependency_signals(context)
         raise DomainError(ErrorCode.INVALID_INPUT, "조회 기능을 찾을 수 없습니다.")
 
     def post(self, action, payload):
@@ -139,7 +143,7 @@ class ReviewWeb(LocalWeb):
             handlers = {
                 "preview-prepare": lambda: preview.prepare(live, payload, self._agent_port),
                 "preview-start": lambda: preview.start(live, payload, self._agent_port, self.token),
-                "preview-capture": lambda: preview.capture(live, payload),
+                "preview-capture": lambda: preview.capture(live, payload, self._agent_port),
                 "preview-stop": lambda: preview.stop(live, payload),
                 "preview-comment": lambda: preview.add_comment(live, payload),
                 "preview-decision": lambda: preview.decide(live, payload),

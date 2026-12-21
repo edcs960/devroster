@@ -8,7 +8,7 @@ from pathlib import Path, PurePosixPath
 from typing import NoReturn
 from urllib.parse import urlencode
 
-from agent_dev.adapters import query_cursor
+from agent_dev.adapters import git_guard, git_store, query_cursor
 from agent_dev.adapters.pytest_attestation import canonical_selector, selector_passed
 from agent_dev.adapters.source_explorer import SourceExplorer, forbidden
 from agent_dev.adapters.state.sqlite.store import WorkflowRepository, identifier
@@ -19,6 +19,7 @@ from agent_dev.domain.errors import DomainError, ErrorCode
 from agent_dev.domain.role_policy import path_matches
 
 VALID_KINDS = {"screen", "plan_task", "task", "file", "test", "commit"}
+COMMIT_ID = re.compile(r"[0-9a-fA-F]{40}")  # a commit link: a full object id only, never a Git option or a range
 VALID_STATES = {"mapped", "verified", "stale", "historical", "retired", "unchanged_reference"}
 
 
@@ -295,6 +296,13 @@ def _proof(conn, db, link, context, cache=None):
     )
 
 
+def _pin(binding):
+    """A task worktree's own Git folders for every git run there (T-160 PR-3c): never its ``.git``.
+    None for a source checkout or a worktree already removed (git there fails as before)."""
+    worktree = binding.get("worktree")
+    return git_store.pin(binding) if worktree and Path(worktree).is_dir() else None
+
+
 def _mapped_digest(link, binding):
     if link["kind"] in {"file", "test"} and binding:
         target = (
@@ -308,15 +316,15 @@ def _mapped_digest(link, binding):
             if path.is_file() and path.stat().st_size <= 10_000_000
             else "missing"
         )
+    if link["kind"] == "commit" and not COMMIT_ID.fullmatch(str(link["target_ref"])):
+        fail("commit: 전체 Git SHA가 필요합니다.")  # with or without a repository binding (T-184)
     if link["kind"] == "commit" and binding:
-        if not __import__("re").fullmatch(r"[a-fA-F0-9]{40}", link["target_ref"]):
-            fail("commit: 전체 Git SHA가 필요합니다.")
         process = subprocess.run(
-            ["git", "-C", binding.get("worktree", binding.get("path", "")), "rev-parse", "HEAD"],
+            ["git", *git_guard.INTERNAL, "-C", binding.get("worktree", binding.get("path", "")), "rev-parse", "HEAD"],
             capture_output=True,
             text=True, encoding="utf-8", errors="replace",
             timeout=10,
-            check=True,
+            check=True, env=git_guard.env(pin=_pin(binding)),
         )
         return process.stdout.strip()
     return ""
@@ -405,6 +413,8 @@ def _evaluate(conn, db, row, cache=None):
         link["explanation"] = "적용된 요구사항 변경의 이전 근거입니다. 실제 이력은 보존되며 현재 수용 기준 검증에 합산하지 않습니다."
         return link
     try:
+        if link["kind"] == "commit" and not COMMIT_ID.fullmatch(str(link["target_ref"])):
+            fail("commit: 전체 Git SHA가 필요합니다.")  # an older or edited row, with or without evidence (T-184)
         context = _context(conn, link)
         cache = {} if cache is None else cache
         proof, explanation = _proof(conn, db, link, context, cache)
@@ -562,6 +572,19 @@ def create_link(db, params):
         return result
 
 
+def _worktree_diff(root, relative, pin=None):
+    """The work tree's file against HEAD (at most 30000 characters), no filter its settings name
+    run (T-160); settings that cannot be read, or Git folders not found, show no diff."""
+    try:
+        environment = git_guard.filters_off(root, pin=pin)
+    except DomainError:
+        return ""
+    return subprocess.run(  # a linked path is a file name, never a glob or pathspec magic (T-184)
+        ["git", *git_guard.INTERNAL, "--literal-pathspecs", "-C", root, "diff", git_guard.NO_SUBMODULES, "--no-ext-diff", "--no-textconv", "HEAD", "--", relative],
+        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10, check=True, env=environment,
+    ).stdout[:30000]
+
+
 def _changed_tests(db, task, definition):
     """Without named tests, link the test files this task changed to each of its
     requirements (criteria unknown, so the link stays "mapped")."""
@@ -576,24 +599,51 @@ def _changed_tests(db, task, definition):
     patterns = [p for p in resolved.get("test_paths", []) if p]
     if not worktree or not base or not patterns:
         return {}
+    try:
+        pinned = _pin(binding)
+        environment = git_guard.filters_off(worktree, pin=pinned)
+    except DomainError:
+        return {}  # no settings read, no links: never a filter run
     changed = subprocess.run(
-        ["git", "-C", worktree, "diff", "--name-only", base],
+        ["git", *git_guard.INTERNAL, "-C", worktree, "diff", git_guard.NO_SUBMODULES, "--name-only", base],
         capture_output=True,
         text=True, encoding="utf-8", errors="replace",
         timeout=30,
-        check=False,
+        check=False, env=environment,
     ).stdout.split() + subprocess.run(
-        ["git", "-C", worktree, "ls-files", "--others", "--exclude-standard"],
+        ["git", *git_guard.INTERNAL, "-C", worktree, "ls-files", "--others", "--exclude-standard"],
         capture_output=True,
         text=True, encoding="utf-8", errors="replace",
         timeout=30,
-        check=False,
+        check=False, env=git_guard.env(pin=pinned),
     ).stdout.split()
     tests = sorted({p for p in changed if any(path_matches(p, x) for x in patterns)})
     return {
         f"{requirement}:*{index}": path
         for requirement in definition.get("requirement_ids", [])
         for index, path in enumerate(tests)
+    }
+
+
+def design_criteria(db, task_id):
+    """A directly written design's criteria frozen in the snapshot, each with the test Test
+    Automation named for it, and the coverage (T-173). Read only: no requirement links."""
+    rows = db.rows(
+        "SELECT s.resolved_json FROM input_snapshots s JOIN tasks t ON t.snapshot_id=s.id WHERE t.id=?", (task_id,)
+    )
+    resolved = json.loads(rows[0]["resolved_json"]) if rows else {}
+    latest = db.rows(
+        "SELECT payload_json FROM events WHERE aggregate_id=? AND kind='CriteriaTestsNamed' ORDER BY version DESC LIMIT 1",
+        (task_id,),
+    )
+    named = json.loads(latest[0]["payload_json"]).get("criteria_tests", {}) if latest else {}
+    attached = criteria_tests.attach(criteria_tests.design_requirement(resolved.get("design_criteria", [])), named)
+    omitted = resolved.get("design_criteria_omitted", 0)
+    return {
+        "criteria": [c for r in attached for c in r["acceptance"]],
+        # The omitted count only where there is one: a snapshot without it keeps the old fields.
+        "coverage": dict(criteria_tests.coverage(attached), **({"omitted": omitted} if omitted else {})),
+        "omitted": omitted,
     }
 
 
@@ -1019,27 +1069,18 @@ def detail(db, link_id):
                 "frozen", str(path.relative_to(Path(root).resolve())), line
             )
             relative = str(path.relative_to(Path(root).resolve()))
-            result["diff"] = subprocess.run(
+            try:
+                result["diff"] = _worktree_diff(root, relative, _pin(binding))
+            except DomainError:
+                result["diff"] = ""
+        if link["kind"] == "commit" and not COMMIT_ID.fullmatch(str(link["target_ref"])):
+            # A stored value is checked again before it reaches Git (T-184): an older or edited row.
+            result["commit"] = "저장된 커밋 값이 전체 Git SHA가 아니라 보여 주지 않았습니다."
+        elif link["kind"] == "commit":
+            shown = subprocess.run(
                 [
                     "git",
-                    "-C",
-                    root,
-                    "diff",
-                    "--no-ext-diff",
-                    "--no-textconv",
-                    "HEAD",
-                    "--",
-                    relative,
-                ],
-                capture_output=True,
-                text=True, encoding="utf-8", errors="replace",
-                timeout=10,
-                check=True,
-            ).stdout[:30000]
-        if link["kind"] == "commit":
-            result["commit"] = subprocess.run(
-                [
-                    "git",
+                    *git_guard.INTERNAL,
                     "-C",
                     binding.get("worktree", binding.get("path", "")),
                     "show",
@@ -1047,11 +1088,14 @@ def detail(db, link_id):
                     "--no-textconv",
                     "--format=fuller",
                     "--stat",
-                    link["target_ref"],
+                    "--end-of-options",
+                    link["target_ref"] + "^{commit}",  # a blob or tree id would skip the path checks
                 ],
                 capture_output=True,
                 text=True, encoding="utf-8", errors="replace",
                 timeout=10,
-                check=True,
-            ).stdout[:30000]
+                check=False, env=git_guard.env(pin=_pin(binding)),
+            )
+            missing = "저장소에서 이 커밋을 찾을 수 없어 보여 주지 않았습니다."
+            result["commit"] = shown.stdout[:30000] if shown.returncode == 0 else missing
         return redact(result, _secrets(db))

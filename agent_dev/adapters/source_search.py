@@ -88,7 +88,7 @@ def cli_key(root, create=True):
 
     if source_explorer.PATH_READS and not source_explorer.descriptor_reads():
         return _path_key(Path(ProjectSetup(root).managed), create)
-    if not (
+    if os.name == "nt" or not (
         source_explorer.descriptor_reads()
         and hasattr(os, "getuid")
         and os.link in os.supports_dir_fd

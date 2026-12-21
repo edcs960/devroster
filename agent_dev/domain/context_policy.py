@@ -31,6 +31,8 @@ SECTION_LABELS = {
     "builtin_skills": "기본 스킬",
     "previous_evidence_untrusted": "이전 단계 결과",
     "findings_untrusted": "지적 사항",
+    "repeat_failure_history_untrusted": "이전 시도 이력",
+    "resume_note_untrusted": "사람 메모",
     "repositories": "저장소 정보",
     "task": "작업 정의",
     "design_reference_bundles_untrusted": "화면 참고 자료",

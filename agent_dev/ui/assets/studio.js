@@ -337,7 +337,7 @@
   window.addEventListener('focus',()=>{if(state.data)syncDesigns(true);});
   const designsFor=screen=>(state.history?[]:state.designs?.designs||[]).filter(d=>d.screens.includes(screen));
   function renderScreenDesign() {
-    const box=$('screen-design');box.replaceChildren();const items=designsFor(state.screen);
+    const box=$('screen-design');box.querySelectorAll('img').forEach(UI.releaseImage);box.replaceChildren();const items=designsFor(state.screen);
     const live=!state.history&&state.designs;
     const conflict=live&&(state.designs.conflicts||[]).includes(state.screen);
     const ambiguous=live&&(state.designs.ambiguous||[]).some(a=>a.screens.includes(state.screen));
@@ -351,7 +351,7 @@
     if(broken)box.append(make('p',`확인할 수 없는 확정 디자인이 ${broken}개 있습니다(기록이나 이미지가 바뀜). 화면 참고 자료에서 다시 확정해주세요. 인계가 막힙니다.`,'warning'));
     for(const item of items){
       const shot=item.assets.find(a=>a.media_type.startsWith('image/'));
-      if(shot){const img=document.createElement('img');img.src='/api/studio/design-asset?id='+encodeURIComponent(state.data.project.id)+'&name='+encodeURIComponent(shot.name);img.alt='확정 디자인 화면 이미지';img.loading='lazy';box.append(img);}
+      if(shot){const img=document.createElement('img');img.alt='확정 디자인 화면 이미지';UI.blobImage(img,'/api/studio/design-asset?id='+encodeURIComponent(state.data.project.id)+'&name='+encodeURIComponent(shot.name));box.append(img);}
       else box.append(make('p','화면 이미지 없이 구조만 확정되었습니다.','hint'));
       box.append(make('p',item.provider+' · 내용 '+item.content_digest.slice(0,12)));
       if(item.revision_changed)box.append(make('p','이전 명세 버전에서 연결한 디자인입니다. 화면이 같은지 확인해주세요.','warning'));

@@ -6,6 +6,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from conftest import browser_timeout
 from test_budget_pause import GRAPH, PRICE, USAGE, runtime_with
 
 from agent_dev.adapters.ai_calls import call_record, check_gate, deliver
@@ -233,7 +234,7 @@ def test_an_unsaved_call_record_never_hides_the_attempt_cost(tmp_path, monkeypat
         return event(task_id, kind, payload)
 
     monkeypatch.setattr(runtime.store, "event", flaky)
-    monkeypatch.setattr("agent_dev.adapters.workflow_runtime.time.sleep", lambda _s: None)
+    monkeypatch.setattr("agent_dev.adapters.runner_calls.time.sleep", lambda _s: None)
     runner = Recording()
     runtime.execute("T", "run-1", runner=registry_for(runtime, runner))
     db = runtime.store.db
@@ -260,7 +261,7 @@ def test_a_saved_failed_call_stays_counted_when_a_later_record_is_lost(tmp_path,
         return event(task_id, kind, payload)
 
     monkeypatch.setattr(runtime.store, "event", flaky)
-    monkeypatch.setattr("agent_dev.adapters.workflow_runtime.time.sleep", lambda _s: None)
+    monkeypatch.setattr("agent_dev.adapters.runner_calls.time.sleep", lambda _s: None)
     transient = DomainError(ErrorCode.EXTERNAL_TRANSIENT, "timed out")
     runner = Recording(transient, transient)
     result = runtime.execute("T", "run-1", runner=registry_for(runtime, runner))
@@ -319,7 +320,7 @@ def test_the_usage_page_names_failed_and_extra_calls(tmp_path):
         result = subprocess.run(
             ["node", str(Path(__file__).with_name("usage_failed_browser.cjs")), module, executable,
              f"http://127.0.0.1:{server.server_address[1]}"],
-            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120, check=False,
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=browser_timeout(120), check=False,
         )  # fmt: skip
         assert result.returncode == 0, result.stdout + result.stderr
     finally:
@@ -340,7 +341,7 @@ def test_an_unsaved_paid_failure_still_stops_the_retry(tmp_path, monkeypatch, gr
         return event(task_id, kind, payload)
 
     monkeypatch.setattr(runtime.store, "event", lost)
-    monkeypatch.setattr("agent_dev.adapters.workflow_runtime.time.sleep", lambda _s: None)
+    monkeypatch.setattr("agent_dev.adapters.runner_calls.time.sleep", lambda _s: None)
     runner = Recording(DomainError(ErrorCode.EXTERNAL_TRANSIENT, "timed out"))
     result = runtime.execute("T", "run-1", runner=registry_for(runtime, runner))
     assert result["state"] == "blocked" and runner.started == 1

@@ -8,7 +8,8 @@ from agent_dev.domain import failure_repeat as repeat_guard
 from agent_dev.domain.content import digest
 from agent_dev.domain.context_policy import profile as context_profile
 from agent_dev.domain.contracts import PhaseRequest, PhaseResult
-from agent_dev.domain.errors import DomainError, ErrorCode
+from agent_dev.domain.control_format import FORMAT_ERRORS, REPAIR_CHANGED_FILES
+from agent_dev.domain.errors import DomainError, ErrorCode, swallowed
 from agent_dev.domain.execution_limits import limits, safe_usage
 from agent_dev.domain.findings import retry_fingerprint
 from agent_dev.domain.role_policy import session_policy
@@ -27,6 +28,8 @@ from agent_dev.domain.workflow_graph import (
     session_spans,
 )
 
+from . import blocking
+
 # Gates DevRoster adds itself when a check rewrote the source or moved HEAD.
 INTEGRITY_GATES = frozenset({"source_unchanged", "commit_unchanged"})
 
@@ -44,9 +47,6 @@ def merge_usage(*usages):
 
 
 
-# Parser messages for a result block that is missing or not valid JSON; anything else
-# (unknown fields, bad status, wrong owner) is a real answer and is never "repaired".
-FORMAT_ERRORS = frozenset({"Malformed Harness Control JSON.", "Exactly one Harness Control block required."})
 REPAIR_NOTE = (
     "Your previous reply in this conversation did not end with exactly one valid Harness Control "
     "JSON block. Do not change, create or delete any file and do not redo the work. Reply with only "
@@ -91,7 +91,7 @@ def parse_with_repair(parser, phases, request, result, runners, capture=None, se
         save_repair(before)  # where the repair started: what it changes is undone later (T-31)
     repaired = runners.execute(repair)
     if capture and capture() != before:
-        raise DomainError(ErrorCode.POLICY_VIOLATION, "Control repair changed files.")
+        raise DomainError(ErrorCode.POLICY_VIOLATION, REPAIR_CHANGED_FILES)
     decision = parser(repaired.output, phases)
     if record:
         record()
@@ -144,26 +144,8 @@ class DagExecution:
             self.store.event(task_id, "FailureRepeatChecked", dict(guard["event"], outcome="stopped"))
         return guard
 
-    def block(self, task_id, lease, reason, code=ErrorCode.POLICY_VIOLATION):
-        current = self.store.task(task_id)
-        target = (
-            TaskStatus.WAITING_FOR_CAPACITY
-            if code == ErrorCode.CAPACITY_EXHAUSTED
-            else TaskStatus.BLOCKED
-        )
-        self.store.event(task_id, "ExecutionBlocked", {"code": code.value, "reason": reason})
-        if current.state == TaskStatus.RUNNING:
-            self.store.transition(
-                task_id,
-                target,
-                TransitionContext(
-                    capacity_exhausted=target == TaskStatus.WAITING_FOR_CAPACITY,
-                    expected_version=current.version,
-                ),
-                lease,
-            )
-        self.checkpoint(task_id, lease, reason)
-        return {"task_id": task_id, "state": target.value, "error": code.value, "reason": reason}
+    def block(self, task_id, lease, reason, code=ErrorCode.POLICY_VIOLATION, kind=None, extra=None):
+        return blocking.block(self.store, self.checkpoint, task_id, lease, reason, code, kind, extra)
 
     def execute(self, task_id, lease, max_reentries=None):
         self.store.assert_change_allowed(task_id)
@@ -187,11 +169,11 @@ class DagExecution:
         }:
             return {"task_id": task_id, "state": task.state.value}
         if not self.store.approved(task_id):
-            raise DomainError(ErrorCode.APPROVAL_REQUIRED, "Current task approvals required.")
+            raise DomainError(ErrorCode.APPROVAL_REQUIRED, "현재 작업 승인이 필요합니다. 설계 문서와 계획을 먼저 승인하세요.")
         missing = preview(graph, metadata)["missing_roles"]
         if missing:
             raise DomainError(
-                ErrorCode.POLICY_VIOLATION, "Workflow required roles missing: " + ", ".join(missing)
+                ErrorCode.POLICY_VIOLATION, "Workflow에 필요한 역할이 없습니다: " + ", ".join(missing)
             )
         states = self.store.node_runs(task_id)
         if any(x["state"] in {"awaiting_approval", "rejected"} for x in states.values()):
@@ -214,7 +196,7 @@ class DagExecution:
         budget_pause = getattr(self.store, "budget_pause", None)
         if task.state == TaskStatus.BLOCKED and budget_pause:
             due, summary = budget_pause(task_id, self.store.snapshot(task_id)["resolved"].get("usage_policy"))
-            if due and due != "DAILY_CAP":  # a daily cap is never approved past (T-72, U3)
+            if due and due not in {"DAILY_CAP", "READY_RUN_LIMIT"}:  # never approved past (T-72 U3, T-172)
                 approve = getattr(self.store, "approve_budget_pause", None)
                 if approve:
                     approve(task_id, summary)  # Resuming is the approval.
@@ -227,7 +209,7 @@ class DagExecution:
                 task_id, TaskStatus.RUNNING, replace(context, expected_version=task.version), lease
             )
         elif task.state != TaskStatus.RUNNING:
-            raise DomainError(ErrorCode.POLICY_VIOLATION, "Task is not executable.")
+            raise DomainError(ErrorCode.POLICY_VIOLATION, "지금은 이 작업을 실행할 수 없습니다.")
         self.store.recover_attempts(task_id, lease)
         while True:
             generation = self.store.generation(task_id)
@@ -276,7 +258,7 @@ class DagExecution:
                 if kind == "verification" and node.get("expect") == "fail":
                     # Red check: the tests written from the acceptance criteria must fail before
                     # development; tests that already pass cannot show the work was done.
-                    results = self.c.catalog.verify_node(task_id, node.get("gate_ids", []), lease)
+                    basis = (results := self.c.catalog.verify_node(task_id, node.get("gate_ids", []), lease)).pop("repeat_basis", {})
                     tampered = [
                         g["gate"]
                         for g in results.get("gates", [])
@@ -306,10 +288,11 @@ class DagExecution:
                     }
                     fingerprint = retry_fingerprint(task_id, node_id, target, decision["issue_type"])
                     self.store.event(task_id, "FindingDetected", {"fingerprint": fingerprint, "decision": decision})
-                    items = repeat_guard.gate_items(results.get("gates", []), places, required_only=False)
+                    items = repeat_guard.gate_items(results.get("gates", []), places, basis=basis, required_only=False)
                     guard = self.repeat(task_id, fingerprint, node_id, items, results.get("source_state"), budget)
                     if guard["verdict"] == "stop":
-                        return self.block(task_id, lease, guard["reason"], ErrorCode.VERIFICATION_FAILED)
+                        cause = repeat_guard.blocked_fields(fingerprint, node_id, target, "repeat_stop", guard)
+                        return self.block(task_id, lease, guard["reason"], ErrorCode.VERIFICATION_FAILED, extra=cause)
                     try:
                         self.store.reenter(
                             task_id,
@@ -319,12 +302,14 @@ class DagExecution:
                             lease,
                             **repeat_guard.reentry(guard),
                         )
-                    except DomainError:
-                        return self.block(task_id, lease, "RED_CHECK_PASSED", ErrorCode.VERIFICATION_FAILED)
+                    except DomainError as exc:  # spent (POLICY_VIOLATION) or the lease lost
+                        spent = exc.code == ErrorCode.POLICY_VIOLATION
+                        cause = repeat_guard.blocked_fields(fingerprint, node_id, target, "reentry_spent", guard) if spent else None
+                        return self.block(task_id, lease, "RED_CHECK_PASSED", ErrorCode.VERIFICATION_FAILED, extra=cause)
                     self.checkpoint(task_id, lease, "reentry: " + target)
                     continue
                 if kind == "verification":
-                    results = self.c.catalog.verify_node(task_id, node.get("gate_ids", []), lease)
+                    basis = (results := self.c.catalog.verify_node(task_id, node.get("gate_ids", []), lease)).pop("repeat_basis", {})
                     if not results["passed"]:
                         record("failed", results)
                         target = verification_reentry(graph)
@@ -347,15 +332,17 @@ class DagExecution:
                             "root_cause": "필수 검증 실패: "
                             + ", ".join(f"{g.get('gate')}(exit {g.get('exit_code')})" for g in failed),
                             "gate_output_tail": {
-                                str(g.get("gate")): str(g.get("evidence", ""))[-4000:] for g in failed
+                                str(g.get("gate")): repeat_guard.shown_tail(g.get("evidence", ""), 4000, g.get("isolation"))
+                                for g in failed
                             },
                         }
                         fingerprint = retry_fingerprint(task_id, node_id, target, decision["issue_type"])
                         self.store.event(task_id, "FindingDetected", {"fingerprint": fingerprint, "decision": decision})
-                        items = repeat_guard.gate_items(results.get("gates", []), places)
+                        items = repeat_guard.gate_items(results.get("gates", []), places, basis=basis)
                         guard = self.repeat(task_id, fingerprint, node_id, items, results.get("source_state"), budget)
                         if guard["verdict"] == "stop":
-                            return self.block(task_id, lease, guard["reason"], ErrorCode.VERIFICATION_FAILED)
+                            cause = repeat_guard.blocked_fields(fingerprint, node_id, target, "repeat_stop", guard)
+                            return self.block(task_id, lease, guard["reason"], ErrorCode.VERIFICATION_FAILED, extra=cause)
                         try:
                             self.store.reenter(
                                 task_id,
@@ -365,13 +352,10 @@ class DagExecution:
                                 lease,
                                 **repeat_guard.reentry(guard),
                             )
-                        except DomainError:  # retry budget spent: still a verification failure
-                            return self.block(
-                                task_id,
-                                lease,
-                                "WORKFLOW_VERIFICATION_FAILED",
-                                ErrorCode.VERIFICATION_FAILED,
-                            )
+                        except DomainError as exc:  # retry budget spent: still a verification failure
+                            spent = exc.code == ErrorCode.POLICY_VIOLATION  # not a lost lease (T-170)
+                            cause = repeat_guard.blocked_fields(fingerprint, node_id, target, "reentry_spent", guard) if spent else None
+                            return self.block(task_id, lease, "WORKFLOW_VERIFICATION_FAILED", ErrorCode.VERIFICATION_FAILED, extra=cause)
                         self.reset_session()
                         self.checkpoint(task_id, lease, "reentry: " + target)
                         continue
@@ -405,22 +389,24 @@ class DagExecution:
                             guard = self.repeat(task_id, fingerprint, node_id, result["repeat_items"],
                                                 result.get("repeat_source"), budget)  # fmt: skip
                             if guard["verdict"] == "stop":
-                                return self.block(task_id, lease, guard["reason"], ErrorCode.VERIFICATION_FAILED)
-                        self.store.reenter(
-                            task_id,
-                            [target] + sorted(affected - {target}),
-                            fingerprint,
-                            maximum,
-                            lease,
-                            **repeat_guard.reentry(guard),
-                        )
+                                cause = repeat_guard.blocked_fields(fingerprint, node_id, target, "repeat_stop", guard)
+                                return self.block(task_id, lease, guard["reason"], ErrorCode.VERIFICATION_FAILED, extra=cause)
+                        try:
+                            self.store.reenter(task_id, [target] + sorted(affected - {target}), fingerprint,
+                                               maximum, lease, **repeat_guard.reentry(guard))  # fmt: skip
+                        except DomainError as exc:  # the issue's retries spent: tied to it (T-170)
+                            if exc.code != ErrorCode.POLICY_VIOLATION:
+                                raise
+                            record("failed", {"code": exc.code.value, "reason": str(exc)})
+                            cause = repeat_guard.blocked_fields(fingerprint, node_id, target, "reentry_spent", guard)
+                            return self.block(task_id, lease, str(exc), exc.code, getattr(exc, "kind", None), cause)
                         # Later session sections were written before this issue; rerun them.
                         self.reset_session()
                         self.checkpoint(task_id, lease, "reentry: " + target)
                         continue
             except DomainError as exc:
                 record("failed", {"code": exc.code.value, "reason": str(exc)})
-                return self.block(task_id, lease, str(exc), exc.code)
+                return self.block(task_id, lease, str(exc), exc.code, getattr(exc, "kind", None))
             except Exception:  # noqa: BLE001 - preserve interruption evidence and block safely
                 record("interrupted", {"reason": "EXECUTION_INTERRUPTED"})
                 return self.block(
@@ -442,7 +428,7 @@ class DagExecution:
             if not node.get("required", True):
                 return {"state": "skipped", "reason": "TOOL_HOST_UNAVAILABLE"}
             raise DomainError(
-                ErrorCode.CAPABILITY_UNAVAILABLE, "Required Workflow tool host unavailable."
+                ErrorCode.CAPABILITY_UNAVAILABLE, "필요한 Workflow 도구 실행기를 쓸 수 없습니다. 도구 연결 상태를 확인하세요."
             )
         grants = sorted(
             resolved.get("tools", []),
@@ -463,7 +449,7 @@ class DagExecution:
         if permitted is None:
             raise DomainError(
                 ErrorCode.POLICY_VIOLATION,
-                "Workflow tool exceeds snapshot operation/capability/scope grant.",
+                "Workflow 도구가 실행 조건(스냅샷)에서 허용한 작업·기능·범위를 넘습니다.",
             )
         tool_budget = node.get("budget", {})
         if task_id is not None:
@@ -491,7 +477,7 @@ class DagExecution:
                 raise
             return {"state": "skipped", "reason": exc.code.value}
         if not isinstance(result, dict) or len(json.dumps(result).encode()) > 1_000_000:
-            raise DomainError(ErrorCode.INVALID_INPUT, "Tool bundle exceeds evidence limit.")
+            raise DomainError(ErrorCode.INVALID_INPUT, "도구 결과 묶음이 근거 한도를 넘습니다.")
         return dict(result, trust="untrusted_data")
 
     def role(self, task, snapshot, node, generation, budget, lease):
@@ -507,7 +493,7 @@ class DagExecution:
                 payload = json.loads(item["payload_json"])
                 if payload.get("attempt_id") == passed["id"]:
                     return payload["result"]
-            raise DomainError(ErrorCode.POLICY_VIOLATION, "Passed attempt missing Workflow node evidence.")
+            raise DomainError(ErrorCode.POLICY_VIOLATION, "통과한 시도에 Workflow 단계 근거가 없습니다.")
         usage = self.store.execution_usage(task_id)
         remaining = budget["max_runner_seconds"] - usage["runner_seconds"]
         if usage["attempts"] >= budget["max_attempts"] or remaining < 1:
@@ -524,7 +510,7 @@ class DagExecution:
         )
         if attempt["state"] == "passed":
             raise DomainError(
-                ErrorCode.POLICY_VIOLATION, "Passed attempt missing Workflow node evidence."
+                ErrorCode.POLICY_VIOLATION, "통과한 시도에 Workflow 단계 근거가 없습니다."
             )
         resolved = snapshot["resolved"]
         context = json.loads(self.c.artifacts.context(task_id, node_id))
@@ -577,7 +563,7 @@ class DagExecution:
                 before = None
                 result = self.session_results.pop(node_id)
             elif node.get("session") and node_id not in self.session_fallback:
-                raise DomainError(ErrorCode.POLICY_VIOLATION, "Session node result missing.")
+                raise DomainError(ErrorCode.POLICY_VIOLATION, "세션 단계 결과가 없습니다.")
             else:
                 # A plain node, or a session node whose section was missing: run it alone once.
                 fallback = node_id in self.session_fallback
@@ -642,7 +628,7 @@ class DagExecution:
                     method(task_id, node_id, result.output, before, lease, generation)
                 else:
                     method(task_id, node_id, "", before, lease, generation)
-            hook_results, failed = [], None
+            hook_results, failed, said = [], None, None
             hooks = getattr(self.c, "hooks", None)
             if hooks and decision["handoff_status"] == "pass" and "code.write" in request.capabilities:
                 # after_edit hooks (lint, format checks): a failure sends the node back to fix it.
@@ -651,16 +637,18 @@ class DagExecution:
                 if not failed and hasattr(self.store, "reset_repeat"):  # passing hooks end their streak (T-45)
                     self.store.reset_repeat(task_id, node_id, lease)
                 if failed:
+                    said = decision.get("summary")  # the AI's own report, kept for the stop report (T-170)
                     decision = {
                         "handoff_status": "issue",
                         "issue_type": "implementation",
                         "root_cause": f"after_edit 훅 '{failed['name']}' 실패 (종료 코드 {failed['exit_code']}): "
-                        + failed["output"][-1500:],
+                        + repeat_guard.shown_tail(failed["output"], 1500, failed.get("isolation")),
                         "owning_agent_id": node_id,
                         "reentry_step_id": node_id,
                     }
             evidence = {
                 "decision": decision,
+                **({"role_summary": said} if failed and said else {}),
                 "attempt_id": attempt["id"],
                 "output_digest": digest(result.output),
                 "provider": result.provider,
@@ -738,13 +726,13 @@ class DagExecution:
             task.task_id, graph, resolved.get("workflow_metadata", task.definition), node
         )
         if not members or members[0]["id"] != node["id"]:
-            raise DomainError(ErrorCode.POLICY_VIOLATION, "Session schedule mismatch.")
+            raise DomainError(ErrorCode.POLICY_VIOLATION, "세션 실행 순서가 Workflow와 다릅니다.")
         ids = [m["id"] for m in members]
         policies = resolved.get("role_policies", {})
         policy = session_policy([policies.get(i, {}) for i in ids])
         context = json.loads(self.c.artifacts.session_context(task.task_id, node["session"], ids))
         # The context stays complete; the runner that really resumes trims it.
-        resume = self.resume_session(task.task_id, graph, node, generation)
+        resume = self.resume_session(task.task_id, graph, node, generation, ids)
         context["role_policy"] = policy
         context["node_config"] = session_config(node["session"], members)
         context["tool_evidence_untrusted"] = [
@@ -771,11 +759,12 @@ class DagExecution:
         )
         return request
 
-    def resume_session(self, task_id, graph, node, generation):
+    def resume_session(self, task_id, graph, node, generation, members):
         """Earlier conversation of the session that owns the latest reentry target, if any.
 
         Only the session being fixed continues its conversation; downstream sessions that
-        rerun as descendants start fresh so verification stays independent.
+        rerun as descendants start fresh so verification stays independent, and so does the
+        "another approach" retry when this call's ``members`` hold the node it starts at (T-169).
         """
         if generation < 1:
             return ""
@@ -798,23 +787,24 @@ class DagExecution:
             )
             if row["phase_id"] in span
         }
-        dropped = self.store.db.rows("SELECT MAX(version) AS v FROM events WHERE aggregate_id=? AND kind='SkillsDropped'", (task_id,))
+        void = self.store.void_version(task_id) or 0  # skills dropped or a decoy seen (T-143)
+        fresh = getattr(self.c.artifacts, "note_retry", lambda *_: False)(task_id, members)
         for row in self.store.db.rows(
             "SELECT version,payload_json FROM events WHERE aggregate_id=? AND kind='WorkflowRoleResult' ORDER BY version DESC",
             (task_id,),
         ):
             payload = json.loads(row["payload_json"])
-            if dict(row).get("version", 0) < ((dict(dropped[0]).get("v") if dropped else 0) or 0):
+            if dict(row).get("version", 0) < void:
                 return ""  # that conversation had skills a resume chose to go on without (T-113)
             if payload.get("attempt_id") in attempts and payload["result"].get("resume_session"):
                 stored = payload["result"]["resume_session"]
-                if split_session(stored)[1]:
+                if split_session(stored)[1] and not fresh:
                     return stored
-                # Not an id a CLI gave: start a new conversation, never pass it on (T-49, D6).
+                # Not an id a CLI gave (T-49, D6), or a note retry's new conversation (T-169).
                 provider = stored.partition(":")[0] if isinstance(stored, str) else ""
                 self.store.event(task_id, "ResumeSessionIgnored", {  # never the value itself
                     "attempt_id": payload["attempt_id"], "node_id": node.get("id"),
-                    "provider": provider if provider in SESSION_PROVIDERS else "", "reason": "invalid_format",
+                    "provider": provider if provider in SESSION_PROVIDERS else "", "reason": "repeat_note" if split_session(stored)[1] else "invalid_format",
                 })  # fmt: skip
                 return ""
         return ""
@@ -904,8 +894,8 @@ class DagExecution:
             try:
                 if self.c.parser(sections[node_id], allowed).get("handoff_status") != "pass":
                     return False
-            except DomainError:
-                return False  # The node's own parse reports this; reformatting cannot help.
+            except DomainError as exc:  # the node's own parse reports this; reformatting cannot help
+                return swallowed(exc, False)
         return False
 
     def declared_changes(self, sections, graph):
@@ -917,8 +907,9 @@ class DagExecution:
                 continue
             try:
                 decision = self.c.parser(section, allowed)
-            except DomainError:
-                continue  # The node's own parse reports this later.
+            except DomainError as exc:  # the node's own parse reports this later
+                swallowed(exc)
+                continue
             paths = [p.strip() for p in decision.get("changed_paths", "").split(",") if p.strip()]
             if paths:
                 declared[node_id] = paths
@@ -947,7 +938,7 @@ class DagExecution:
             if policy == "required":
                 raise DomainError(
                     ErrorCode.CAPABILITY_UNAVAILABLE,
-                    "Required independent cross-check unavailable.",
+                    "필요한 독립 교차 확인을 할 수 없습니다. 교차 확인에 쓸 다른 AI 연결을 확인하세요.",
                 )
             return {"state": "skipped", "reason": "INDEPENDENT_REVIEW_UNAVAILABLE"}
         return method(request, result, required=policy == "required")

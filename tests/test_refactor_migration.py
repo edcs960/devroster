@@ -126,10 +126,14 @@ def test_cli_rejects_dry_run_where_it_would_run_for_real(tmp_path):
     envelope = json.loads(dry.stdout)
     assert envelope["status"] == "rejected"
     assert envelope["error"]["code"] == "INVALID_INPUT"
-    assert "nothing was changed" in envelope["error"]["message"]
+    assert "아무것도 바꾸지 않았습니다" in envelope["error"]["message"]
     after = WorkflowRuntime(root).store.db.rows("SELECT state FROM tasks WHERE id=?", (task["id"],))
     assert after[0]["state"] == task["state"]
     both = cli("refactor", "retention", "--root", root, "--dry-run", "--apply", "--json")
     assert json.loads(both.stdout)["status"] == "rejected"
+    assert json.loads(both.stdout)["error"]["message"] == (
+        "`refactor retention`은(는) --dry-run을 --apply와 함께 미리 볼 수 없어 아무것도 바꾸지 않았습니다. "
+        "--dry-run을 빼고 다시 실행하세요."
+    )
     preview = cli("refactor", "retention", "--root", root, "--dry-run", "--json")
     assert json.loads(preview.stdout)["result"]["dry_run"]

@@ -1,6 +1,7 @@
 """Task-specific Git worktrees; the user's checkout is never a write target."""
 
 import contextlib
+import dataclasses
 import os
 import re
 import shutil
@@ -9,26 +10,63 @@ import time
 from pathlib import Path
 from typing import Any
 
-from agent_dev.adapters import gate_sandbox, sandbox_cache_use, sandbox_env, sandbox_ipc
+from agent_dev.adapters import (
+    gate_sandbox,
+    git_guard,
+    git_shape,
+    git_store,
+    git_trust,
+    sandbox_cache_use,
+    sandbox_env,
+    sandbox_ipc,
+)
 from agent_dev.adapters.bounded_process import run_bounded
-from agent_dev.adapters.dependency_links import DEPENDENCY_DIRS, is_link, link_dependencies
+from agent_dev.adapters.dependency_links import (
+    DEPENDENCY_DIRS,
+    git_common,
+    is_link,
+    link_dependencies,
+)
+from agent_dev.domain import public_failure
 from agent_dev.domain.content import redact
 from agent_dev.domain.errors import DomainError, ErrorCode
 
 
-def git(root, *arguments):
+def git(root, *arguments, fetch_missing=False, work_tree=None, pin=None):
+    """``work_tree``: the folder whose files this git reads (status, a diff against it), whose
+    settings may name filters: they are all off (git_guard.filters_off), and no git runs in a
+    submodule there (git_guard.NO_SUBMODULES). ``pin``: a task worktree's own Git folders
+    (git_store.Pin), for every git run on one (T-160 PR-3c)."""
+    if work_tree is not None and arguments[:1] in (("status",), ("diff",)):
+        arguments = (arguments[0], git_guard.NO_SUBMODULES, *arguments[1:])
+    environment = (
+        git_guard.env(fetch_missing=fetch_missing, pin=pin) if work_tree is None
+        else git_guard.filters_off(work_tree, fetch_missing=fetch_missing, pin=pin)
+    )  # fmt: skip
     process = subprocess.run(
-        ["git", "-C", str(root), *arguments],
+        ["git", *git_guard.INTERNAL, "-C", str(root), *arguments],
         text=True, encoding="utf-8", errors="replace",
-        capture_output=True,
+        capture_output=True, env=environment,
         timeout=60,
         check=False,
     )
     if process.returncode:
         raise DomainError(
-            ErrorCode.POLICY_VIOLATION, "Git operation failed; check repository configuration."
+            ErrorCode.POLICY_VIOLATION, "Git 작업이 실패했습니다. 저장소 설정을 확인하세요."
         )
     return process.stdout.strip()
+
+
+def checkout_of(repository, branch, common):
+    """The working tree that has ``branch`` checked out, if any; refused (DomainError) when its Git
+    folder is not ``common``'s or holds a link a fast-forward merge would follow (T-160 PR-3b)."""
+    current = None
+    for line in git(repository, "worktree", "list", "--porcelain").splitlines():
+        if line.startswith("worktree "):
+            current = line.removeprefix("worktree ")
+        elif line == f"branch refs/heads/{branch}":
+            return git_shape.checkout(current, common, branch) if current else None
+    return None
 
 
 class WorktreeManager:
@@ -37,39 +75,36 @@ class WorktreeManager:
 
     def prepare(self, task_id, repositories):
         if not task_id or Path(task_id).name != task_id or task_id in {".", ".."}:
-            raise DomainError(ErrorCode.INVALID_INPUT, "Invalid task identifier.")
+            raise DomainError(ErrorCode.INVALID_INPUT, "작업 ID는 경로 구분자가 없는 폴더 이름 하나여야 합니다(. 과 .. 은 안 됨). 계획의 작업 ID를 고치세요.")
         result = {}
         for name, binding in repositories.items():
             if Path(name).name != name or name in {".", ".."}:
-                raise DomainError(ErrorCode.INVALID_INPUT, "Invalid repository role.")
+                raise DomainError(ErrorCode.INVALID_INPUT, "저장소 역할 이름은 경로 구분자가 없는 폴더 이름 하나여야 합니다(. 과 .. 은 안 됨). 설정의 저장소 역할 이름을 고치세요.")
             source = Path(binding["path"]).resolve()
             if Path(git(source, "rev-parse", "--show-toplevel")).resolve() != source:
                 raise DomainError(
                     ErrorCode.POLICY_VIOLATION,
-                    "Repository path is a Git subdirectory. Save devroster setup again to normalize module paths before task approval.",
+                    "저장소 경로가 Git 저장소의 하위 폴더입니다. 작업을 승인하기 전에 devroster setup을 다시 저장해 모듈 경로를 정리하세요.",
                 )
-            common = Path(
-                git(source, "rev-parse", "--path-format=absolute", "--git-common-dir")
-            ).resolve()
+            found = git_common(source)  # never another repository's folder named by a commondir file
+            if found is None:
+                raise DomainError(ErrorCode.CAPABILITY_UNAVAILABLE, "Git이 저장소 폴더를 알려 주지 않았습니다. 저장소 경로가 Git 저장소인지 확인해 주세요.")
+            common = found[0]
             destination = self.root / task_id / name
             branch = f"task/{task_id}/{name}"
             with self.safety.lease(f"repository:{common}"):
+                git_trust.require(source, common, name=name)  # T-160 D2: the add follows its smudge filters
                 if destination.exists():
-                    if (
-                        Path(
-                            git(
-                                destination,
-                                "rev-parse",
-                                "--path-format=absolute",
-                                "--git-common-dir",
-                            )
-                        ).resolve()
-                        != common
-                        or git(destination, "branch", "--show-current") != branch
-                    ):
+                    # Its admin folder is found in this repository's common folder, or it is another's.
+                    try:
+                        pinned = git_store.pin({"worktree": str(destination), "common_dir": str(common)}, name)
+                        branched = git(destination, "branch", "--show-current", pin=pinned) == branch
+                    except DomainError:
+                        branched = False
+                    if not branched:
                         raise DomainError(
                             ErrorCode.POLICY_VIOLATION,
-                            "Worktree belongs to another repository or branch.",
+                            "작업 폴더가 다른 저장소나 브랜치의 것입니다.",
                         )
                 else:
                     destination.parent.mkdir(parents=True, exist_ok=True)
@@ -81,15 +116,17 @@ class WorktreeManager:
                         branch,
                         str(destination),
                         binding.get("base_ref", "HEAD"),
+                        fetch_missing=True,  # a partial clone's files come from its promisor remote
                     )
-                link_dependencies(source, destination, common)
+                pinned = git_store.pin({"worktree": str(destination), "common_dir": str(common)}, name)
+                link_dependencies(source, destination, common, pin=pinned)
             result[name] = dict(
                 binding,
                 path=str(source),
                 worktree=str(destination),
                 branch=branch,
                 common_dir=str(common),
-                base_commit=git(destination, "rev-parse", "HEAD"),
+                base_commit=git(destination, "rev-parse", "HEAD", pin=pinned),
             )
         return result
 
@@ -99,13 +136,18 @@ class WorktreeManager:
         if not worktree.is_dir():
             return "missing"
         try:
-            if not self.validate(binding):
+            pinned = git_store.own_worktree(binding)  # T-160 PR-3a·3c: its own Git folders, its .git naming them
+            if not self.validate(binding, pinned):
                 return "kept: worktree belongs to another branch"
-            if git(worktree, "status", "--porcelain"):
+            if git_store.populated(pinned):
+                return "kept: a submodule or repository is populated in it"
+            if git(worktree, "status", "--porcelain", work_tree=worktree, pin=pinned):
                 return "kept: uncommitted changes"
-            if git(worktree, "rev-list", "--count", binding["base_commit"] + "..HEAD") != "0":
+            if git(worktree, "rev-list", "--count", binding["base_commit"] + "..HEAD", pin=pinned) != "0":
                 return "kept: commits not in the base"
             with self.safety.lease(f"repository:{binding['common_dir']}"):
+                _unchanged_now(git_store.own_worktree(binding))  # found again: the folder may be a link by now
+                git_shape.require(binding["common_dir"], root=binding["path"])  # T-160 PR-3b: no link in it
                 unlink_dependencies(worktree)
                 remove_worktree(binding["path"], worktree)
                 # The branch has no commits of its own, so deleting it loses nothing.
@@ -115,18 +157,16 @@ class WorktreeManager:
         return "removed"
 
     @staticmethod
-    def validate(binding):
-        root = Path(binding["worktree"]).resolve()
-        # Compare paths, not strings: Git prints C:/x/.git on Windows while the binding
-        # stores the resolved C:\x\.git, and drive letters may differ in case.
-        return (
-            root.is_dir()
-            and git(root, "branch", "--show-current") == binding["branch"]
-            and Path(
-                git(root, "rev-parse", "--path-format=absolute", "--git-common-dir")
-            ).resolve()
-            == Path(binding["common_dir"]).resolve()
-        )
+    def validate(binding, pinned=None):
+        """The worktree is on the task branch. Its Git folders are the pin's, found in this
+        repository's common folder, so it is never another repository's (T-160 PR-3c), and its
+        ``.git`` names them too (``own_worktree``): a replaced one is shown to the person, whose
+        own git and editor still follow it. ``DomainError`` when either fails."""
+        root = Path(binding["worktree"])
+        if not root.is_dir():
+            return False
+        pinned = pinned or git_store.own_worktree(binding)
+        return git(root, "branch", "--show-current", pin=pinned) == binding["branch"]
 
 
 def unlink_dependencies(worktree):
@@ -141,12 +181,27 @@ def unlink_dependencies(worktree):
             os.rmdir(link)  # A Windows junction is removed as an (empty-looking) directory.
 
 
+def _unchanged_now(pinned):
+    """Checked again right before the removal, which with --force refuses neither uncommitted work
+    nor a populated submodule itself (Git skips its submodule check then, measured)."""
+    if git_store.populated(pinned):
+        raise DomainError(ErrorCode.POLICY_VIOLATION, git_store.KEEP)
+    if git(pinned.worktree, "status", "--porcelain", work_tree=pinned.worktree, pin=pinned):
+        raise DomainError(ErrorCode.POLICY_VIOLATION, "커밋하지 않은 변경이 있어 작업 폴더를 지우지 않았습니다.")
+
+
 def remove_worktree(repository, worktree, attempts=None, delay=0.5):
     """`git worktree remove`, retried on Windows while an exiting process still holds a file."""
     attempts = attempts or (4 if os.name == "nt" else 1)
     for attempt in range(attempts):
         try:
-            git(repository, "worktree", "remove", str(worktree))
+            # --force: no status of its own there (it reads submodules with --ignore-submodules=none,
+            # which nothing overrides; a submodule .git made between the checks would run its filter,
+            # T-160 PR-3a). It also skips Git's own populated-submodule refusal, so the callers run
+            # _unchanged_now under the lease right before, on a worktree found again there (never a
+            # link: the removal would follow it, measured). A git of the repository itself, whose
+            # settings no role writes: Git checks the worktree's .git names its admin folder back.
+            git(repository, "worktree", "remove", "--force", str(worktree))
             return
         except DomainError:
             if attempt == attempts - 1:
@@ -158,8 +213,8 @@ def commit_fingerprint(bindings):
     """Read bounded local Git revisions independently of the executable-byte policy."""
     return {
         name: subprocess.run(
-            ["git", "-C", str(binding["worktree"]), "rev-parse", "--verify", "HEAD"],
-            capture_output=True,
+            ["git", *git_guard.INTERNAL, "-C", str(binding["worktree"]), "rev-parse", "--verify", "HEAD"],
+            capture_output=True, env=git_guard.env(pin=git_store.pin(binding, name)),
             text=True, encoding="utf-8", errors="replace",
             check=True,
             timeout=5,
@@ -191,12 +246,13 @@ def foreign_commits(binding, task_id, secrets=(), *, own) -> dict[str, Any]:
     fields = f"%x00%H%x00%(trailers:key={OWN_TRAILER},valueonly,separator=%x1d)%x00%s"
     unreadable: dict[str, Any] = {"count": None, "commits": [], "truncated": False, "error": "작업 브랜치 커밋을 읽지 못했습니다."}
     try:
+        pinned = git_store.pin(binding)
         result = run_bounded(
-            ["git", "-C", str(binding["worktree"]), "-c", "log.showSignature=false", "log", "--no-color",
+            ["git", *git_guard.INTERNAL, "-C", str(binding["worktree"]), "log", "--no-color",
              f"--max-count={FOREIGN_SCAN}", f"--format={fields}", f"{base}..HEAD", "--"],
-            cwd=binding["worktree"], env=None, timeout=30, limit=FOREIGN_BYTES, stderr=subprocess.DEVNULL,
+            cwd=binding["worktree"], env=git_guard.env(pin=pinned), timeout=30, limit=FOREIGN_BYTES, stderr=subprocess.DEVNULL,
         )  # fmt: skip
-    except (OSError, subprocess.SubprocessError):
+    except (DomainError, OSError, subprocess.SubprocessError):
         return unreadable
     if result.returncode and not result.truncated:
         return unreadable
@@ -236,15 +292,25 @@ def changed_repositories(bindings):
         if not base:
             changed.add(name)
             continue
+        try:
+            pinned = git_store.pin(binding, name)
+            environment = git_guard.filters_off(root, pin=pinned)
+            if git_store.populated(pinned):  # what changed in it is not read (T-160 PR-3a)
+                raise DomainError(ErrorCode.POLICY_VIOLATION, git_store.KEEP)
+        except DomainError:
+            changed.add(name)
+            continue
         diff = subprocess.run(
-            ["git", "-c", "core.fsmonitor=false", "-C", str(root), "diff", "--quiet", base, "--"],
-            capture_output=True,
+            # No diff program the repository names: its exit code would decide "unchanged" (T-160).
+            ["git", *git_guard.INTERNAL, "-C", str(root), "diff", "--quiet", git_guard.NO_SUBMODULES, "--no-ext-diff", "--no-textconv",
+             base, "--"],
+            capture_output=True, env=environment,
             timeout=30,
             check=False,
         )
         untracked = subprocess.run(
-            ["git", "-c", "core.fsmonitor=false", "-C", str(root), "ls-files", "-z", "--others", "--exclude-standard"],
-            capture_output=True,
+            ["git", *git_guard.INTERNAL, "-C", str(root), "ls-files", "-z", "--others", "--exclude-standard"],
+            capture_output=True, env=git_guard.env(pin=pinned),
             timeout=30,
             check=False,
         )
@@ -271,8 +337,7 @@ def evidence_digest(bindings):
             subprocess.run(
                 [
                     "git",
-                    "-c",
-                    "core.fsmonitor=false",  # a role could set one in the shared config (T-31)
+                    *git_guard.INTERNAL,  # a role could set an fsmonitor in the shared config (T-31)
                     "-C",
                     str(root),
                     "ls-files",
@@ -284,6 +349,7 @@ def evidence_digest(bindings):
                 capture_output=True,
                 check=True,
                 timeout=30,
+                env=git_guard.env(pin=git_store.pin(binding, name)),
             )
             .stdout.decode(errors="surrogateescape")
             .split("\0")
@@ -293,7 +359,7 @@ def evidence_digest(bindings):
             path = root / filename
             if path.is_symlink() or not path.resolve().is_relative_to(root):
                 raise DomainError(
-                    ErrorCode.POLICY_VIOLATION, "Source evidence contains an escaping symlink."
+                    ErrorCode.POLICY_VIOLATION, "소스 근거에 밖을 가리키는 심볼릭 링크가 있습니다."
                 )
             files[filename] = (
                 {
@@ -326,19 +392,19 @@ def _folder_size(root):
     return total
 
 
-def _contained(binding):
+def _contained(binding, pinned):
     """The task branch's work is in the source checkout's current branch or its base ref."""
     worktree = Path(binding["worktree"])
     head = subprocess.run(
-        ["git", "-C", str(worktree), "rev-parse", "HEAD"], capture_output=True, text=True,
-        encoding="utf-8", errors="replace", timeout=30, check=False,
+        ["git", *git_guard.INTERNAL, "-C", str(worktree), "rev-parse", "HEAD"], capture_output=True, text=True,
+        encoding="utf-8", errors="replace", timeout=30, check=False, env=git_guard.env(pin=pinned),
     ).stdout.strip()
     if not head:
         return False
     for ref in dict.fromkeys(["HEAD", binding.get("base_ref") or "HEAD"]):
         check = subprocess.run(
-            ["git", "-C", str(binding["path"]), "merge-base", "--is-ancestor", head, ref],
-            capture_output=True, timeout=30, check=False,
+            ["git", *git_guard.INTERNAL, "-C", str(binding["path"]), "merge-base", "--is-ancestor", head, ref],
+            capture_output=True, timeout=30, check=False, env=git_guard.env(),
         )
         if check.returncode == 0:
             return True
@@ -367,19 +433,29 @@ def cleanup_plan(store, task_id="") -> dict[str, Any]:
             if not worktree.is_dir():
                 continue
             try:
-                if not WorktreeManager.validate(binding):
+                try:
+                    pinned = git_store.own_worktree(binding, name)
+                    git_shape.require(binding["common_dir"], name=name, root=binding["path"])
+                except DomainError as exc:  # its own guidance (git worktree repair), not a generic one
+                    rows.append(dict(row, action="keep", reason=str(exc)))
+                    continue
+                if not WorktreeManager.validate(binding, pinned):
                     rows.append(dict(row, action="keep", reason="다른 저장소나 브랜치의 폴더입니다."))
                     continue
+                if git_store.populated(pinned):
+                    rows.append(dict(row, action="keep", reason=git_store.KEEP))
+                    continue
                 dirty = subprocess.run(
-                    ["git", "-C", str(worktree), "status", "--porcelain"], capture_output=True, text=True,
-                    encoding="utf-8", errors="replace", timeout=60, check=True,
+                    ["git", *git_guard.INTERNAL, "-C", str(worktree), "status", git_guard.NO_SUBMODULES, "--porcelain"], capture_output=True,
+                    text=True, encoding="utf-8", errors="replace", timeout=60, check=True,
+                    env=git_guard.filters_off(worktree, pin=pinned),
                 ).stdout.strip()
             except (DomainError, subprocess.SubprocessError, OSError):
                 rows.append(dict(row, action="keep", reason="Git으로 상태를 확인하지 못했습니다."))
                 continue
             if dirty:
                 rows.append(dict(row, action="keep", reason="커밋하지 않은 변경이 있습니다."))
-            elif name in merged or _contained(binding):
+            elif name in merged or _contained(binding, pinned):
                 rows.append(dict(row, action="remove", reason="작업이 기준 브랜치에 병합되었습니다.",
                                  bytes=_folder_size(worktree)))
             else:
@@ -407,6 +483,9 @@ def cleanup(store, safety, task_id="", apply=False, only=None) -> dict[str, Any]
         binding = store.snapshot(row["task_id"])["resolved"]["repositories"][row["repository"]]
         try:
             with safety.lease(f"repository:{binding['common_dir']}"):
+                # Found again under the lease (T-160 PR-3a·3c): what the preview saw may have changed since.
+                _unchanged_now(git_store.own_worktree(binding, row["repository"]))
+                git_shape.require(binding["common_dir"], name=row["repository"], root=binding["path"])
                 unlink_dependencies(binding["worktree"])
                 remove_worktree(binding["path"], binding["worktree"])
                 with contextlib.suppress(DomainError):
@@ -427,36 +506,52 @@ def cleanup(store, safety, task_id="", apply=False, only=None) -> dict[str, Any]
 
 
 def clear_sandbox_cache(store, config_root, apply=False) -> dict[str, Any]:
-    """The isolation cache of this workspace (tool caches its isolated commands use, T-108): shown,
-    and with apply removed so the next isolated command makes and fills it again. Never while a
-    task is running or verifying, nor while any isolated command holds it in use (a preview, a
-    hook started after its task: sandbox_cache_use, T-111). ``config_root`` is the workspace's
-    settings root, the one its commands use (WorkflowRuntime.root)."""
+    """The isolation cache of this workspace (tool caches its isolated commands use, T-108) and its
+    MCP servers' caches (one per connection, T-125): shown, and with apply removed so the next
+    isolated command makes and fills them again. Never while a task is running or verifying, nor
+    while any isolated command or MCP server holds one of them in use (a preview, a hook started
+    after its task: sandbox_cache_use, T-111). ``config_root`` is the workspace's settings root, the
+    one its commands use (WorkflowRuntime.root)."""
     spec = gate_sandbox.spec_maker(store, config_root, {}, {})(False, 0)
-    cache, tmp = spec.cache, spec.tmp
+    cache = spec.cache
     if not cache:  # never a quiet "nothing there" when the commands' key could not be found
         raise DomainError(ErrorCode.POLICY_VIOLATION, "이 작업 공간의 격리 캐시 위치를 알 수 없어 비우지 않았습니다.")
+    record = sandbox_env.mcp_record(spec.cache_root, os.path.basename(cache))
     busy = [row["id"] for row in store.db.rows("SELECT id FROM tasks WHERE state IN ('running','verifying')")]
-    exists = bool(cache) and os.path.isdir(cache) or bool(tmp) and os.path.lexists(tmp)
-    result: dict[str, Any] = {"cache": cache, "exists": exists, "busy_tasks": busy, "applied": False}
-    if not apply or not result["exists"]:
-        return result
-    if busy:
-        raise DomainError(ErrorCode.POLICY_VIOLATION, "실행 중이거나 검증 중인 작업이 있어 격리 캐시를 비우지 않았습니다: "
-                          + ", ".join(busy))  # fmt: skip
+    holds: list = []
     try:
-        held = sandbox_cache_use.hold_exclusive(sandbox_cache_use.lock_path(spec.cache_root, os.path.basename(cache)))
-    except OSError as exc:
-        raise DomainError(ErrorCode.POLICY_VIOLATION, str(exc)) from exc
-    if held is None:  # whatever the tasks' states: a preview or a hook after its task holds it too
-        raise DomainError(ErrorCode.POLICY_VIOLATION, "격리 캐시를 쓰는 명령(미리보기·훅·검증 등)이 실행 중이라 비우지 않았습니다.")
-    try:
-        sandbox_env.clear(cache)
-        if tmp:  # macOS: the project's own temporary folder and its record (T-110), under its lock
-            sandbox_ipc.clear_tmp(tmp, gate_sandbox.tmp_state(spec))
-    except OSError as exc:
-        raise DomainError(ErrorCode.POLICY_VIOLATION, str(exc)) from exc
+        try:
+            # The keys read and every cache taken under the record's lock: a server records its key
+            # only once it holds its cache, so none starts unseen in between (Codex review of 51734a0).
+            with sandbox_env.mcp_record_held(record) if record else contextlib.nullcontext():
+                servers = sandbox_env.mcp_keys(record) if record else []
+                places = [(cache, spec.tmp)] + [
+                    (os.path.join(spec.cache_root, key), os.path.join(spec.tmp_root, key) if spec.tmp_root else "")
+                    for key in servers]  # fmt: skip
+                exists = any(os.path.isdir(c) or bool(t) and os.path.lexists(t) for c, t in places)
+                result: dict[str, Any] = {"cache": cache, "exists": exists, "busy_tasks": busy, "applied": False,
+                                          "mcp_caches": len(servers)}  # fmt: skip
+                if not apply or not exists:
+                    return result
+                if busy:
+                    raise DomainError(ErrorCode.POLICY_VIOLATION, "실행 중이거나 검증 중인 작업이 있어 격리 캐시를 비우지 않았습니다: "
+                                      + ", ".join(busy))  # fmt: skip
+                for folder, _ in places:  # every one held before any is removed: all of them or none
+                    held = sandbox_cache_use.hold_exclusive(sandbox_cache_use.lock_path(spec.cache_root, os.path.basename(folder)))
+                    if held is None:  # whatever the tasks' states: a preview, a hook after its task or an MCP server holds it
+                        raise DomainError(ErrorCode.POLICY_VIOLATION, "격리 캐시를 쓰는 명령(미리보기·훅·검증·MCP 서버 등)이 실행 중이라 비우지 않았습니다.")
+                    holds.append(held)
+            # Removed outside the record's lock (a server starting meanwhile is not kept waiting on
+            # it): one whose cache is held here waits for its hold, then records its key again.
+            for folder, folder_tmp in places:
+                sandbox_env.clear(folder)
+                if folder_tmp:  # macOS: the project's own temporary folder and its record (T-110), under its lock
+                    sandbox_ipc.clear_tmp(folder_tmp, gate_sandbox.tmp_state(dataclasses.replace(spec, cache=folder)))
+            if servers:  # still held
+                sandbox_env.forget_mcp(record, servers)
+        except OSError as exc:
+            raise DomainError(ErrorCode.POLICY_VIOLATION, public_failure.describe(exc, subject="격리 캐시를 비우지 못했습니다")) from exc
     finally:
-        held.close()
+        for held in holds:
+            held.close()
     return dict(result, exists=False, applied=True)
-

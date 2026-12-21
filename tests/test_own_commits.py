@@ -59,13 +59,29 @@ def test_a_local_publish_records_the_commit_it_made(runtime):  # noqa: F811
     assert record["foreign_commits"]["count"] == 0 and own_commits.shas(runtime.store.db, "T") == {head}
 
 
-def _recording_gh(inner, bodies):
+def _recording_gh(inner, bodies, paths=None):
     def call(arguments):
         if arguments[:2] == ["pr", "create"]:
-            bodies.append(Path(arguments[arguments.index("--body-file") + 1]).read_text(encoding="utf-8"))
+            path = Path(arguments[arguments.index("--body-file") + 1])
+            bodies.append(path.read_text(encoding="utf-8"))
+            if paths is not None:
+                paths.append(path)
         return inner(arguments)
 
     return call
+
+
+def test_the_pull_request_body_file_is_kept_in_the_cli_folder(tmp_path):
+    """T-157 2c: the body was checked (outbound_strings) and then left in the temporary folder a
+    Codex role may write until the PR was made; it lives in DevRoster's CLI folder now."""
+    from agent_dev.core.cli_home import app_home
+
+    workflow, task, binding = publish_ready(tmp_path, github=True)
+    bodies, paths = [], []
+    external = _recording_gh(FileGh(tmp_path / "crash" / "gh.json", Path(binding["worktree"])), bodies, paths)
+    PublishAdapter(workflow, external=external).publish(task, "source", "publish-1")
+    base = app_home() / "cli" / "pr-body"
+    assert len(paths) == 1 and paths[0].parent.parent == base and not paths[0].exists()
 
 
 @pytest.mark.parametrize("manual", [False, True], ids=["clean", "with-a-manual-commit"])

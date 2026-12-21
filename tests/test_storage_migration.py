@@ -1,6 +1,7 @@
 """Copy -> verify -> switch moves of a workspace or the management root, with recovery."""
 
 import json
+import logging
 import os
 from pathlib import Path
 
@@ -183,7 +184,7 @@ def test_verification_failure_keeps_original_and_resume_completes(prepared, tmp_
     assert configuration_root(source) == target
 
 
-def test_disk_error_during_copy_fails_cleanly(prepared, tmp_path, monkeypatch):
+def test_disk_error_during_copy_fails_cleanly(prepared, tmp_path, monkeypatch, caplog):
     source, _ = prepared
     target = tmp_path / "managed"
     plan = plan_move(source, target, scope="workspace")
@@ -192,9 +193,14 @@ def test_disk_error_during_copy_fails_cleanly(prepared, tmp_path, monkeypatch):
         raise OSError(28, "No space left on device")
 
     monkeypatch.setattr(storage_migration, "_sqlite_copy", full)
-    with pytest.raises(OSError):
+    with caplog.at_level(logging.WARNING, logger="agent_dev.adapters.failure_log"), pytest.raises(OSError):
         apply_move(plan["plan_id"], expected_registry_revision=0)
-    assert storage_migration.journal(plan["plan_id"])["state"] == "failed"
+    record = storage_migration.journal(plan["plan_id"])
+    assert record["state"] == "failed"
+    # The kept failure is the user's sentence; the standard text and its cause go to the log only.
+    assert record["error"] == "저장 위치 이동: 디스크 공간이 부족합니다." and "No space" not in json.dumps(record)
+    written = "\n".join(r.getMessage() for r in caplog.records)
+    assert "storage migration failed" in written and "errno=28" in written
     assert not target.exists()
     assert not list(tmp_path.glob(".managed.staging-*"))
     assert configuration_root(source) == source / ".agent-dev"
@@ -325,3 +331,20 @@ def test_unknown_scope_and_migration_ids_are_rejected(tmp_path):
         recover_move("missing", action="resume")
     with pytest.raises(DomainError):
         recover_move("missing", action="delete")
+
+
+def test_a_management_move_failure_masks_this_devices_shared_values(monkeypatch, caplog):
+    """A management folder move has no project root: the log is still masked with the shared
+    connection values held on this device, and the kept failure is the user's sentence."""
+    from agent_dev.adapters import failure_log
+
+    shared = "shared-connection-value-5150"
+    monkeypatch.setattr(failure_log.CredentialStore, "shared_state", staticmethod(lambda directory=None: ((shared,), [])))
+    kept = {}
+    monkeypatch.setattr(storage_migration, "_state", lambda record, state, **changes: kept.update(changes, state=state))
+    record = {"scope": "management", "source": "/old", "destination": "/new"}
+    with caplog.at_level(logging.WARNING, logger="agent_dev.adapters.failure_log"):
+        storage_migration._fail(record, PermissionError(13, f"denied {shared}", f"/old/{shared}.json"))
+    assert kept == {"state": "failed", "error": "저장 위치 이동: 권한이 없어 열 수 없습니다. 폴더 접근 권한을 확인하세요."}
+    written = "\n".join(r.getMessage() for r in caplog.records)
+    assert "PermissionError" in written and shared not in written

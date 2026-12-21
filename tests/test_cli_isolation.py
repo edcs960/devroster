@@ -94,8 +94,12 @@ def test_codex_runner_ignores_project_agents_md_and_uses_app_home(tmp_path, monk
     assert env["CODEX_HOME"] == homes()["CODEX_HOME"]
 
 
-def test_codex_runner_never_waits_for_input_on_the_app_stdin(tmp_path, monkeypatch):
-    """Codex reads extra input from a non-terminal stdin until it ends (seen in T-08): close it."""
+@pytest.mark.parametrize("resume", ["", "0199a213-81c0-7800-8aa1-bbab2a035a53"])
+def test_codex_runner_sends_the_prompt_on_stdin_never_on_the_command_line(tmp_path, monkeypatch, resume):
+    """T-185: the whole task prompt goes on stdin ("-"), for a new call and ``exec resume`` alike,
+    never in the arguments every process of the same user can list; the pipe is closed after it
+    (Codex reads a non-terminal stdin until it ends, seen in T-08). An older ``stdin_prompt``
+    setting changes nothing."""
     import subprocess
 
     from agent_dev.runners.codex_cli import CodexCliRunner
@@ -112,12 +116,20 @@ def test_codex_runner_never_waits_for_input_on_the_app_stdin(tmp_path, monkeypat
             return "done", ""
 
     monkeypatch.setattr("subprocess.Popen", Process)
-    route_runs(monkeypatch, Process)
+    calls = route_runs(monkeypatch, Process)
     config = {"load_env_files": False, "inject_shared_mcp": False, "inline_prompt": True,
               "workspace_path": str(tmp_path), "process_registry_path": str(tmp_path / "registry.json")}  # fmt: skip
-    _run(CodexCliRunner(config), tmp_path)
-    _run(CodexCliRunner(dict(config, stdin_prompt=True)), tmp_path)
-    assert seen == [subprocess.DEVNULL, subprocess.PIPE]
+    for setting in (config, dict(config, stdin_prompt=False)):
+        runner = CodexCliRunner(setting)
+        runner.resume_session_id = resume
+        _run(runner, tmp_path)
+    runs = [call for call in calls if "exec" in call["command"] and "--help" not in call["command"]]
+    assert len(runs) == 2 and seen[-2:] == [subprocess.PIPE, subprocess.PIPE]
+    for call in runs:
+        assert call["command"][-1] == "-"
+        assert call["input"].endswith("prompt")
+        assert not any(call["input"] in str(part) or "Harness Control" in str(part) for part in call["command"])
+        assert ("resume" in call["command"]) == bool(resume)
 
 
 def test_claude_runner_uses_only_devroster_mcp_and_app_home(tmp_path, monkeypatch):
@@ -404,10 +416,13 @@ def test_launcher_serves_setup_and_falls_back_when_port_busy(tmp_path):
     import threading
     import urllib.request
 
+    from agent_dev.core import ui_ports
+
     with socket.socket() as busy:
-        busy.bind(("127.0.0.1", 0))
+        held = ui_ports.pick(lambda port: busy.bind(("127.0.0.1", port)))  # a screen port, taken
         busy.listen()
-        server = app.make_server(tmp_path, busy.getsockname()[1])
+        server = app.make_server(tmp_path, held)
+        assert server.server_port != held and server.server_port in ui_ports.TEST_BLOCK
     try:
         threading.Thread(target=server.serve_forever, daemon=True).start()
         url = f"http://127.0.0.1:{server.server_port}/setup"
@@ -495,7 +510,7 @@ def test_every_parser_namespace_reaches_the_parser(capsys):
         with pytest.raises(SystemExit) as exit_info:
             entrypoints.main([namespace, "--help"])
         assert exit_info.value.code == 0
-        assert "usage: devroster " + namespace in capsys.readouterr().out
+        assert "사용법: devroster " + namespace in capsys.readouterr().out
 
 
 @pytest.mark.parametrize(

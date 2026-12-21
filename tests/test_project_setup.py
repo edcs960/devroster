@@ -313,7 +313,7 @@ def test_web_save_masking_csrf_conflict_and_directory_only_browser(tmp_path):
 
 
 def test_saved_defaults_reach_studio_job_config(tmp_path):
-    from test_studio import BRIEF, specifications
+    from test_studio import BRIEF, WAIT_LIMIT, specifications
 
     settings = config(tmp_path)
     settings["ai"]["provider"] = "claude_cli"
@@ -334,9 +334,8 @@ def test_saved_defaults_reach_studio_job_config(tmp_path):
     jobs = StudioJobs(studio, generation, config_root=configuration_root(tmp_path))
     try:
         jobs.start(item["project"]["id"], item["project"]["version"], "specs")
-        for _ in range(100):
-            if called:
-                break
+        deadline = time.monotonic() + WAIT_LIMIT
+        while not called and time.monotonic() < deadline:
             time.sleep(0.02)
         # The first call is enough: staged specs make more calls with the same configuration.
         assert called[0] == ("claude_cli", "configured-model", "configured-claude")

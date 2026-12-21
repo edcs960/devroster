@@ -294,6 +294,72 @@
       if (error !== stale) $('test-signals-summary').textContent = '테스트 약화 경고를 불러오지 못했습니다: ' + errText(error);
     }
   }
+  // Dependency changes (domain/dependency_changes.py, T-171): warnings only, never a gate.
+  const DEP_REASONS = {
+    link: '선언 파일이 링크입니다. 설치 도구는 링크를 따라가지만 이 검사는 읽지 않았습니다.',
+    private: '비밀 이름(secrets, credentials, .env*, .npmrc 등)이 든 경로라 읽지 않았습니다. 설치 도구는 이 파일을 읽으니 직접 확인하세요.',
+    excluded: '빌드 결과·설치 폴더(node_modules, build, dist 등) 안의 선언 파일이 바뀌었습니다. 읽지 않았으니 의도한 변경인지 확인하세요.',
+    unreadable: '너무 크거나 UTF-8이 아니거나 형식이 깨져 읽지 못했습니다. 파일을 직접 확인하세요.',
+    lock_only: '선언 파일은 그대로인데 잠금 파일만 바뀌었습니다. 내려받는 주소나 해시가 바뀌었는지 확인하세요.',
+    tool_config: '설치·빌드 도구 설정이 바뀌었습니다(내용은 읽지 않음). 내려받는 주소나 실행 스크립트를 확인하세요.',
+    new_file: '새로 생긴 선언 파일입니다.',
+    added: '새 의존성이 추가되었습니다.',
+    source: '버전의 출처가 바뀌었습니다(레지스트리 ↔ git·URL·경로·별칭, 또는 다른 저장소·주소).',
+    install_hook: '설치할 때 실행되는 스크립트(preinstall·postinstall 등)가 바뀌었습니다.',
+  };
+  const DEP_NOTES = {
+    lock: '함께 바뀐 선언 파일에 맞춰 잠금 파일도 바뀌었습니다.',
+    python_setup: 'Python 설치 스크립트가 바뀌었습니다(내용은 읽지 않음). 의존성 목록(install_requires 등)이 바뀌었는지 확인하세요.',
+  };
+  function depList(summary, entries, line, open) {
+    const more = node('details'), list = node('ol');
+    more.open = open;
+    more.append(node('summary', summary));
+    for (const entry of entries) { const row = node('li'); row.append(node('code', line(entry))); list.append(row); }
+    more.append(list);
+    return more;
+  }
+  function renderDeps(result) {
+    const list = $('dependency-signals-list');
+    list.replaceChildren();
+    for (const item of result.items) {
+      const li = node('li', undefined, 'test-signal dependency-signal'); li.dataset.level = item.level;
+      li.append(node('strong', `${item.level === 'warning' ? '경고' : '참고'} · ${item.label}`));
+      li.append(node('p', `${item.module} · ${item.old_path && item.old_path !== item.path ? item.old_path + ' → ' : ''}${item.path}`, 'review-meta'));
+      const c = item.counts;
+      if (c.added || c.changed || c.removed) li.append(node('p', `새 의존성 ${c.added}개 · 버전 변경 ${c.changed}개 · 제거 ${c.removed}개`));
+      for (const reason of item.reasons) if (DEP_REASONS[reason]) li.append(node('p', DEP_REASONS[reason], 'review-meta'));
+      if (!item.reasons.length && DEP_NOTES[item.kind]) li.append(node('p', DEP_NOTES[item.kind], 'review-meta'));
+      if (item.kind === 'gradle') li.append(node('p', item.script_only ? 'Gradle 스크립트가 바뀌었지만 의존성 변화는 찾지 못했습니다. Gradle은 근사로 읽으니 의존성 선언을 바꾸지 않았는지 직접 확인하세요.' : 'Gradle은 근사로 읽으므로 이 목록 밖의 선언 변경(변수·문자열 보간 등)이 있을 수 있습니다. 변경 보기로 직접 확인하세요.', 'review-meta'));
+      const cut = (shown, total) => shown < total ? ` (앞 ${shown}개만 표시)` : '';
+      if (item.added.length) li.append(depList(`새 의존성 ${c.added}개${cut(item.added.length, c.added)}`, item.added, e => `${e.name} ${e.spec}`.trim(), item.added.length <= 10));
+      if (item.changed.length) li.append(depList(`버전 변경 ${c.changed}개${cut(item.changed.length, c.changed)}`, item.changed, e => `${e.name}: ${e.old || '(없음)'} → ${e.new || '(없음)'}${e.source_changed ? ' · 출처 바뀜' : ''}`, item.changed.some(e => e.source_changed)));
+      if (item.removed.length) li.append(depList(`제거 ${c.removed}개${cut(item.removed.length, c.removed)}`, item.removed, e => `${e.name} ${e.spec}`.trim(), false));
+      const stage = latestStage(item.module, item.path);
+      if (stage) {
+        const open = node('button', '변경 보기', 'secondary test-signal-open'); open.type = 'button';
+        open.setAttribute('aria-label', `${item.path} 변경 보기`);
+        open.addEventListener('click', () => openFile(item.module, stage, item.path));
+        li.append(open);
+      }
+      list.append(li);
+    }
+    $('dependency-signals-hint').hidden = !result.items.length;
+    const unread = result.unchecked ? ` · 읽지 않은 파일 ${result.unchecked}개 이상` : '';
+    $('dependency-signals-summary').textContent = (!result.items.length
+      ? (!result.complete ? '일부만 검사해 의존성 변경이 없다고 볼 수 없습니다' + unread : result.checked ? `의존성 변경 없음 (선언 파일 ${result.checked}개 검사)` : '바뀐 의존성 선언 파일이 없습니다.')
+      : (!result.complete ? '일부만 검사' + unread + ' · ' : '') + `경고 ${result.warnings}건 · 참고 ${result.notices}건 · 선언 파일 ${result.checked}개 검사`) + (result.truncated ? ' · 파일이 많아 일부만 표시' : '');
+  }
+  async function loadDeps(g) {
+    $('dependency-signals-summary').textContent = '의존성 변경을 확인하는 중…';
+    $('dependency-signals-list').replaceChildren();
+    $('dependency-signals-hint').hidden = true;
+    try {
+      renderDeps(await request('dependency-signals?' + new URLSearchParams({task}), undefined, g));
+    } catch (error) {
+      if (error !== stale) $('dependency-signals-summary').textContent = '의존성 변경 경고를 불러오지 못했습니다: ' + errText(error);
+    }
+  }
   // Drift check (adapters/drift_check.py): approved requirements vs this task's scoped diff.
   const DRIFT_STATE = {open: '열림', resolved: '코드에 반영함', accepted: '위험 수용', rebutted: '반박'}, DRIFT_SEVERITY = {high: '심각', medium: '보통', low: '낮음'};
   let driftTimer = null;
@@ -309,7 +375,8 @@
       // Which acceptance criteria have a test named for them (counted from records, no AI).
       const cover = drift.criteria || {total: 0}, coverage = $('drift-criteria');
       coverage.hidden = !cover.total;
-      coverage.textContent = !cover.total ? '' : `수용 기준 ${cover.total}개 중 ${cover.named}개에 확인 테스트가 지정됨` + (cover.unnamed.length ? ` · 지정 없음: ${cover.unnamed.slice(0, 8).join(', ')}${cover.unnamed.length > 8 ? ` 외 ${cover.unnamed.length - 8}개` : ''}` : '');
+      // A snapshot holds at most 100 design criteria: the rest are counted, not hidden (T-173).
+      coverage.textContent = !cover.total ? '' : `수용 기준 ${cover.total}개 중 ${cover.named}개에 확인 테스트가 지정됨` + (cover.omitted ? ` · 스냅샷에 담지 못한 기준 ${cover.omitted}개(설계 원문 참고)` : '') + (cover.unnamed.length ? ` · 지정 없음: ${cover.unnamed.slice(0, 8).join(', ')}${cover.unnamed.length > 8 ? ` 외 ${cover.unnamed.length - 8}개` : ''}` : '');
       // The project's drift gate (setup: 드리프트 검사): why publishing waits, or that it may go on.
       const gate = drift.gate || {state: 'off'}, banner = $('drift-gate');
       banner.hidden = gate.state === 'off'; banner.dataset.blocks = gate.blocks ? 'true' : 'false';
@@ -389,7 +456,7 @@
     if (ending) { previewStatus('이 화면이 시작한 서비스를 종료하는 중…'); setTimeout(() => { if (g === generation) loadPreview(g).catch(() => {}); }, 1000); }
     else if ($('preview-status').textContent === '이 화면이 시작한 서비스를 종료하는 중…') previewStatus('');  // ended without a reason to show
     if (!session && previewData.sessions[0] && previewData.sessions[0].process_lost) previewStatus('DevRoster가 다시 시작되어 이전에 시작한 미리보기 서비스가 종료되었습니다. 서비스를 다시 시작해주세요.');
-    if (!previewData.browser_available && !ending) previewStatus('설치된 브라우저 실행기가 설정되지 않아 캡처할 수 없습니다. 변경 검토와 Studio 목업 검토는 계속 사용할 수 있습니다.');
+    if (!previewData.browser_available && !ending) previewStatus((previewData.browser_reason || '설치된 브라우저 실행기가 설정되지 않아 캡처할 수 없습니다.') + ' 변경 검토와 Studio 목업 검토는 계속 사용할 수 있습니다.');
     if (relaunch) previewStatus(last.ended_message + (previewData.browser_available ? '' : ' 캡처하려면 설치된 브라우저 실행기도 설정해주세요.'));
     threadList($('preview-threads'), previewData.threads, '아직 화면 코멘트가 없습니다.', thread => node('span', `${thread.anchor.path} · ${thread.anchor.element.testid || thread.anchor.element.text || thread.anchor.element.path}`, 'review-meta'));
     $('preview-decisions').replaceChildren(...previewData.decisions.map(d => node('p', `${d.decision === 'approved' ? '화면 확정' : '수정 요청'} · ${d.actor} · ${d.current ? '최신 캡처 기준' : '이전 캡처 기준 (현재 결정 아님)'}${d.design ? ' · 비교한 확정 디자인 ' + d.design.approval_id.slice(0, 12) : ''}${d.note ? ' · ' + d.note : ''}`, 'review-meta')));
@@ -435,21 +502,21 @@
     $('preview-design-width').disabled = !usable;
     $('preview-decision-design-label').hidden = !usable;
     image.hidden = !usable;
-    if (!usable) { image.removeAttribute('src'); $('preview-design-meta').textContent = ''; return; }
+    if (!usable) { globalThis.DevRosterUI.releaseImage(image); $('preview-design-meta').textContent = ''; return; }
     const option = $('preview-design-select').selectedOptions[0];
     image.alt = '확정 디자인: ' + option.textContent;
-    image.src = '/api/review/design-image?' + new URLSearchParams({task, approval: picked.design.id, name: picked.name});
+    globalThis.DevRosterUI.blobImage(image, '/api/review/design-image?' + new URLSearchParams({task, approval: picked.design.id, name: picked.name})).then(shown => { if (shown === false) designImageFailed(); });
     $('preview-design-meta').textContent = `출처 ${picked.design.provider} · digest ${picked.design.content_digest.slice(0, 12)} · 승인 ID ${picked.design.id.slice(0, 12)}`;
   }
   $('preview-design-select').addEventListener('change', showDesign);
-  $('preview-design-image').addEventListener('error', () => {
-    if (!$('preview-design-image').getAttribute('src')) return;
+  function designImageFailed() {
     $('preview-design-image').hidden = true;
     $('preview-design-warning').textContent = '확정 디자인 이미지를 불러오지 못했습니다. ' + DESIGN_RECOVERY;
     $('preview-design-warning').hidden = false;
     $('preview-design-width').disabled = true;
     $('preview-decision-design-label').hidden = true;
-  });
+  }
+  $('preview-design-image').addEventListener('error', () => { if ($('preview-design-image').getAttribute('src')) designImageFailed(); });
   $('preview-design-width').addEventListener('click', () => {
     const width = $('preview-design-image').naturalWidth;
     if (!width) { previewStatus('디자인 이미지를 불러온 뒤 다시 눌러주세요.'); return; }
@@ -457,12 +524,13 @@
     $('preview-width').value = String(value);
     previewStatus(`캡처 너비를 ${value}px로 맞췄습니다. 디자인 이미지를 2배 배율로 내보냈다면 절반 폭(${Math.max(320, Math.round(width / 2))}px)으로 캡처하세요.`);
   });
+  const CAPTURE_UNREADABLE = '캡처 이미지를 불러오지 못했습니다. 화면을 새로고침하거나 새로 캡처하세요.';
   function compareShot(manifest) {
     const image = $('preview-compare-shot');
     image.hidden = !manifest;
     $('preview-compare-empty').hidden = Boolean(manifest);
-    if (!manifest) { image.removeAttribute('src'); image.alt = ''; return; }
-    image.src = '/api/review/preview-screenshot?' + new URLSearchParams({task, capture: manifest.id});
+    if (!manifest) { globalThis.DevRosterUI.releaseImage(image); image.alt = ''; return; }
+    globalThis.DevRosterUI.blobImage(image, '/api/review/preview-screenshot?' + new URLSearchParams({task, capture: manifest.id})).then(shown => { if (shown === false) { image.hidden = true; previewStatus(CAPTURE_UNREADABLE); } });
     image.alt = `${manifest.path} 구현 캡처 (${manifest.viewport.width}×${manifest.viewport.height})`;
   }
   function showCapture(manifest) {
@@ -471,7 +539,9 @@
     element = null;
     $('preview-comment').hidden = true;
     $('preview-capture-view').hidden = false;
-    $('preview-image').src = '/api/review/preview-screenshot?' + new URLSearchParams({task, capture: manifest.id});
+    // The picture and its boxes go together: an unreadable picture hides both (the element list stays).
+    $('preview-image').hidden = $('preview-overlay').hidden = false;
+    globalThis.DevRosterUI.blobImage($('preview-image'), '/api/review/preview-screenshot?' + new URLSearchParams({task, capture: manifest.id})).then(shown => { if (shown === false && shot === manifest) { $('preview-image').hidden = $('preview-overlay').hidden = true; previewStatus(CAPTURE_UNREADABLE); } });
     $('preview-image').alt = `${manifest.path} 화면 캡처 (${manifest.viewport.width}×${manifest.viewport.height})`;
     const overlay = $('preview-overlay'), list = $('preview-elements');
     overlay.replaceChildren();
@@ -558,6 +628,7 @@
       renderDecisions();
       loadEvidence(g);
       loadSignals(g);
+      loadDeps(g);
       loadDrift(g);
       loadScan(g, true);
       loadPreview(g);

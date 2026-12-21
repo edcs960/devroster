@@ -120,7 +120,8 @@ def test_cli_runner_sends_the_masked_prompt_and_keeps_local_control(tmp_path, mo
     seen = {}
 
     def call(task, agent, step, prompt, request):
-        seen.update(prompt=prompt, original=request.context)
+        # Built inside the call from the list read there (T-173): build it as the call would.
+        seen.update(prompt=prompt(adapter.mask_secrets) if callable(prompt) else prompt, original=request.context)
         raise RuntimeError("stop after the call")
 
     monkeypatch.setattr(adapter, "_call", call)
@@ -595,7 +596,7 @@ def test_a_retry_does_not_push_an_earlier_commit_holding_a_value_registered_sinc
     import subprocess
     from pathlib import Path
 
-    from test_workflow_runtime import Runner, git
+    from test_workflow_runtime import Runner, git, trust_git_settings
     from test_workflow_runtime import runtime as runtime_fixture
 
     from agent_dev.adapters.publishing import PublishAdapter
@@ -603,6 +604,7 @@ def test_a_retry_does_not_push_an_earlier_commit_holding_a_value_registered_sinc
     runtime = runtime_fixture.__wrapped__(tmp_path)
     profile = json.loads(runtime.store.db.rows("SELECT content_json FROM project_profile_versions")[0]["content_json"])
     profile["repositories"]["source"]["required_ci_checks"] = ["unit"]  # GitHub completion: pushes
+    profile["repositories"]["source"]["github_repository"] = "github.com/o/r"  # T-161: a local remote
     runtime.store.revise_profile("P", profile, 0)
     runtime.store.create_plan("P", "PUBLISH", "D", 1, [{"id": "PUB", "title": "Publish login-fixture-77"}])
     runtime.store.approve("plan", "PUBLISH", 1, "user")
@@ -615,12 +617,14 @@ def test_a_retry_does_not_push_an_earlier_commit_holding_a_value_registered_sinc
     )
     publishing = PublishAdapter(runtime, external=lambda arguments: "[]")
     git(Path(binding["path"]), "remote", "add", "origin", str(tmp_path / "missing.git"))
+    trust_git_settings(binding["path"])
     with pytest.raises(Exception):  # noqa: B017 -- the remote is missing: committed, the push fails
         publishing.publish("PUB", "source", "publish-1")
     assert "login-fixture-77" in git(Path(binding["worktree"]), "log", "-1", "--format=%B")
     bare = tmp_path / "remote.git"
     subprocess.run(["git", "init", "--bare", "-q", str(bare)], check=True)
     git(Path(binding["path"]), "remote", "set-url", "origin", str(bare))
+    trust_git_settings(binding["path"])
     monkeypatch.setattr("agent_dev.adapters.secrets.boundary", lambda *a, **k: ("login-fixture-77",))
     with pytest.raises(DomainError) as error:
         publishing.publish("PUB", "source", "publish-2")
@@ -631,7 +635,7 @@ def test_a_retry_does_not_push_an_earlier_commit_holding_a_value_registered_sinc
 def test_a_branch_or_module_name_holding_a_secret_stops_publishing_before_github(tmp_path, monkeypatch):
     from pathlib import Path
 
-    from test_workflow_runtime import Runner, git
+    from test_workflow_runtime import Runner, git, trust_git_settings
     from test_workflow_runtime import runtime as runtime_fixture
 
     from agent_dev.adapters.publishing import PublishAdapter
@@ -647,6 +651,7 @@ def test_a_branch_or_module_name_holding_a_secret_stops_publishing_before_github
     assert runtime.execute("PUB", "pub-verify", verify=True)["passed"]
     binding = runtime.store.snapshot("PUB")["resolved"]["repositories"]["source"]
     git(Path(binding["path"]), "remote", "add", "origin", str(tmp_path / "remote.git"))
+    trust_git_settings(binding["path"])
     (runtime.root / "config/runtime.json").write_text(
         json.dumps({"orchestrator_v2": {"execute": True, "publish": True}}), encoding="utf-8"
     )
@@ -662,7 +667,7 @@ def test_a_branch_or_module_name_holding_a_secret_stops_publishing_before_github
 def test_unpushed_ancestors_and_default_names_are_checked_before_github(tmp_path, monkeypatch):
     from pathlib import Path
 
-    from test_workflow_runtime import Runner, git
+    from test_workflow_runtime import Runner, git, trust_git_settings
     from test_workflow_runtime import runtime as runtime_fixture
 
     from agent_dev.adapters.publishing import PublishAdapter
@@ -678,6 +683,7 @@ def test_unpushed_ancestors_and_default_names_are_checked_before_github(tmp_path
     assert runtime.execute("PUB", "pub-verify", verify=True)["passed"]
     binding = runtime.store.snapshot("PUB")["resolved"]["repositories"]["source"]
     git(Path(binding["path"]), "remote", "add", "origin", str(tmp_path / "remote.git"))
+    trust_git_settings(binding["path"])
     (runtime.root / "config/runtime.json").write_text(
         json.dumps({"orchestrator_v2": {"execute": True, "publish": True}}), encoding="utf-8"
     )

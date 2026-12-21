@@ -2,6 +2,7 @@
 
 from pathlib import Path
 
+from agent_dev.adapters import git_guard
 from agent_dev.adapters.state.sqlite.store import identifier
 from agent_dev.domain.content import content_digest, digest, redact
 from agent_dev.domain.errors import DomainError, ErrorCode
@@ -38,7 +39,7 @@ class GovernanceRepository:
     def plan_feedback(self, feedback_id, plan_id, design_id, design_version):
         rows = self.repository.db.rows("SELECT * FROM feedback_tasks WHERE id=?", (feedback_id,))
         if not rows:
-            raise DomainError(ErrorCode.INVALID_INPUT, "Unknown feedback.")
+            raise DomainError(ErrorCode.INVALID_INPUT, "알 수 없는 피드백입니다.")
         feedback = rows[0]
         task_id = "FB-" + feedback_id
         if feedback["state"] != "planned":
@@ -73,7 +74,7 @@ class GovernanceRepository:
         path = (self.root / source).resolve()
         if not path.is_relative_to(self.root) or not path.is_file() or not commit:
             raise DomainError(
-                ErrorCode.INVALID_INPUT, "Knowledge requires bounded source and commit."
+                ErrorCode.INVALID_INPUT, "지식에는 범위가 정해진 출처와 커밋이 필요합니다."
             )
         from agent_dev.adapters.worktrees import git
 
@@ -82,6 +83,7 @@ class GovernanceRepository:
         committed = __import__("subprocess").run(
             [
                 "git",
+                *git_guard.INTERNAL,
                 "-C",
                 str(self.root),
                 "show",
@@ -89,11 +91,11 @@ class GovernanceRepository:
             ],
             capture_output=True,
             check=False,
-            timeout=30,
+            timeout=30, env=git_guard.env(),
         )
         if committed.returncode or committed.stdout != path.read_bytes():
             raise DomainError(
-                ErrorCode.STALE_VERSION, "Knowledge source differs from its recorded commit."
+                ErrorCode.STALE_VERSION, "지식의 출처가 기록한 커밋과 다릅니다. 지식을 다시 확인하세요."
             )
         commit = resolved_commit
         candidate_id = identifier()
@@ -129,7 +131,7 @@ class GovernanceRepository:
             ):
                 raise DomainError(
                     ErrorCode.POLICY_VIOLATION,
-                    "Confirmed knowledge needs same-project passing evidence.",
+                    "확정한 지식에는 같은 프로젝트의 통과한 근거가 필요합니다.",
                 )
             path = (self.root / candidate["source_path"]).resolve()
             if (
@@ -137,7 +139,7 @@ class GovernanceRepository:
                 or not path.is_file()
                 or content_digest(path.read_bytes()) != candidate["source_digest"]
             ):
-                raise DomainError(ErrorCode.STALE_VERSION, "Knowledge source changed.")
+                raise DomainError(ErrorCode.STALE_VERSION, "지식의 출처가 바뀌었습니다. 지식을 다시 확인하세요.")
             connection.execute(
                 "UPDATE knowledge_candidates SET state='confirmed',evidence=? WHERE id=?",
                 (evidence_id, candidate_id),

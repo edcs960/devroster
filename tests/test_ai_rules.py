@@ -230,16 +230,29 @@ def test_skill_prompt_budget_omits_bodies_beyond_the_limit(tmp_path):
         lambda r: write_skill(r, "Bad_Name"),
         lambda r: write_skill(r, "nodesc", description=""),
         lambda r: write_skill(r, "secret", body="ghp_" + "a" * 30),
+        lambda r: write_skill(r, "aws", body="key " + "AKIA" + "QWERTYUIOPASDFGH"),
         lambda r: write_skill(r, "huge", body="x" * (32 * 1024)),
         lambda r: os.symlink(r / "outside.md", write_skill(r, "linked") / "extra.md"),
         lambda r: (r / ".ai/skills/empty").mkdir(parents=True),
     ],
-    ids=["name", "description", "secret", "size", "link-inside", "no-skill-md"],
+    ids=["name", "description", "secret", "aws", "size", "link-inside", "no-skill-md"],
 )
 def test_unsafe_skills_are_refused(tmp_path, setup):
     (tmp_path / "outside.md").write_text("outside", encoding="utf-8")
     setup(tmp_path)
     with pytest.raises(DomainError):
+        ai_rules.read_skills(tmp_path)
+
+
+def test_skill_with_documented_example_keys_is_approved(tmp_path):
+    body = "AWS 예: " + "AKIA" + "IOSFODNN7EXAMPLE" + ", Slack 예: xoxb-…, xoxb-your-token"
+    write_skill(tmp_path, "examples", body=body)
+    assert "examples" in ai_rules.read_skills(tmp_path)["items"]
+
+
+def test_secret_refusal_says_how_to_write_an_example(tmp_path):
+    write_skill(tmp_path, "aws", body="AKIA" + "QWERTYUIOPASDFGH")
+    with pytest.raises(DomainError, match="앞부분만 남겨"):
         ai_rules.read_skills(tmp_path)
 
 
@@ -306,3 +319,109 @@ def test_skill_links_stay_out_of_git(tmp_path):
     ).stdout
     assert ".ai/skills/component/SKILL.md" in status
     assert ".claude/skills" not in status and ".agents/skills" not in status
+
+
+posix_links = pytest.mark.skipif(sys.platform == "win32", reason="symbolic links need extra rights on Windows")
+
+
+@posix_links
+def test_sync_never_writes_through_a_committed_temporary_name_link(tmp_path):
+    """T-157: the old fixed temporary name (.CLAUDE.md.devroster-tmp) could be a link a repository
+    commits; the write went wherever it pointed and the entry file became that link."""
+    write_rule(tmp_path, "style.md", "# 스타일\n- 짧게 쓴다\n")
+    (tmp_path / "CLAUDE.md").write_text("손으로 쓴 내용\n", encoding="utf-8")
+    victim = tmp_path.parent / f"{tmp_path.name}-victim"
+    victim.write_text("남의 파일\n", encoding="utf-8")
+    for name in ai_rules.ENTRY_FILES:
+        os.symlink(victim, tmp_path / f".{name}.devroster-tmp")
+    assert ai_rules.sync(tmp_path)["ok"]
+    assert victim.read_text(encoding="utf-8") == "남의 파일\n"
+    entry = tmp_path / "CLAUDE.md"
+    assert not entry.is_symlink() and "style.md" in entry.read_text(encoding="utf-8")
+
+
+@posix_links
+@pytest.mark.parametrize("linked", [".claude", ".claude/skills", ".agents"])
+def test_sync_writes_no_skill_link_through_a_linked_skill_folder(tmp_path, linked):
+    """T-157: a .claude (or .agents) that is a link, e.g. to the user's own ~/.claude, is left alone."""
+    write_skill(tmp_path, "component")
+    home = tmp_path.parent / f"{tmp_path.name}-home"
+    (home / "skills" / "component").mkdir(parents=True)
+    (home / "skills" / "component" / ai_rules.SKILL_COPY_MARKER).write_text("{}", encoding="utf-8")
+    place = tmp_path / linked
+    place.parent.mkdir(parents=True, exist_ok=True)
+    os.symlink(home if linked != ".claude/skills" else home / "skills", place, target_is_directory=True)
+    before = sorted(p.relative_to(home).as_posix() for p in home.rglob("*"))
+    result = ai_rules.sync(tmp_path)
+    assert not result["ok"]
+    assert any(r["state"] == "conflict" and "심볼릭 링크" in r.get("reason", "") for r in result["files"])
+    assert sorted(p.relative_to(home).as_posix() for p in home.rglob("*")) == before  # nothing made or removed
+
+
+@posix_links
+def test_attach_init_and_remove_never_go_through_links(tmp_path):
+    outside = tmp_path.parent / f"{tmp_path.name}-outside"
+    outside.mkdir()
+    (outside / "keep.md").write_text("바깥\n", encoding="utf-8")
+    ai_rules.init(tmp_path)
+    target = tmp_path / ai_rules.RULES_DIR / "keep.md"
+    os.symlink(outside / "keep.md", target)  # replace=True replaces the link, never what it points at
+    ai_rules.attach(tmp_path, "keep.md", "# 안쪽\n- 규칙\n", replace=True)
+    assert (outside / "keep.md").read_text(encoding="utf-8") == "바깥\n"
+    assert not target.is_symlink() and "규칙" in target.read_text(encoding="utf-8")
+    readme = tmp_path / ".ai" / "README.md"
+    readme.unlink()
+    os.symlink(outside / "readme-target.md", readme)  # dangling: init does not create its target
+    ai_rules.init(tmp_path)
+    assert not (outside / "readme-target.md").exists()
+    rules = tmp_path / ai_rules.RULES_DIR
+    import shutil
+
+    shutil.rmtree(rules)
+    os.symlink(outside, rules, target_is_directory=True)
+    with pytest.raises(DomainError):
+        ai_rules.remove(tmp_path, "keep.md")
+    with pytest.raises(DomainError):
+        ai_rules.attach(tmp_path, "new.md", "# 새 규칙\n- 하나\n")
+    assert sorted(p.name for p in outside.iterdir()) == ["keep.md"]
+
+
+@posix_links
+def test_a_linked_skill_folder_without_project_skills_is_no_conflict(tmp_path):
+    """T-157 review P2-1: nothing to link, so a .claude link (a user's own setup) never fails sync."""
+    write_rule(tmp_path, "style.md", "# 스타일\n- 짧게 쓴다\n")
+    home = tmp_path.parent / f"{tmp_path.name}-home"
+    (home / "skills" / "theirs").mkdir(parents=True)
+    # Entries that look like DevRoster's own (a marked copy, a link into some .ai/skills) must survive
+    # too: with no project skills every one of them would count as stale and be removed (review P3-5).
+    (home / "skills" / "copied").mkdir()
+    (home / "skills" / "copied" / ai_rules.SKILL_COPY_MARKER).write_text("{}", encoding="utf-8")
+    elsewhere = tmp_path.parent / f"{tmp_path.name}-other" / ".ai" / "skills" / "linked"
+    elsewhere.mkdir(parents=True)
+    os.symlink(elsewhere, home / "skills" / "linked", target_is_directory=True)
+    os.symlink(home, tmp_path / ".claude", target_is_directory=True)
+    before = sorted(p.relative_to(home).as_posix() for p in home.rglob("*"))
+    assert ai_rules.sync(tmp_path)["ok"] and ai_rules.sync(tmp_path, check=True)["ok"]
+    assert sorted(p.relative_to(home).as_posix() for p in home.rglob("*")) == before
+
+
+@posix_links
+def test_rules_work_through_a_root_given_as_a_link(tmp_path):
+    """T-157 review P2-2: the project folder itself may be reached through a link (e.g. /tmp on
+    macOS); safe_write starts from the resolved folder."""
+    real = tmp_path / "real"
+    real.mkdir()
+    write_rule(real, "style.md", "# 스타일\n- 짧게 쓴다\n")
+    write_skill(real, "component")
+    alias = tmp_path / "alias"
+    os.symlink(real, alias, target_is_directory=True)
+    assert ai_rules.sync(alias)["ok"]
+    assert "style.md" in (real / "CLAUDE.md").read_text(encoding="utf-8")
+    ai_rules.attach(alias, "more.md", "# 더\n- 하나\n")
+    assert ai_rules.remove(alias, "more.md")["removed"].endswith("more.md")
+    fresh = tmp_path / "fresh"
+    fresh.mkdir()
+    fresh_alias = tmp_path / "fresh-alias"
+    os.symlink(fresh, fresh_alias, target_is_directory=True)
+    ai_rules.init(fresh_alias)  # `rules init` passes the folder as typed (review P3-a)
+    assert (fresh / ".ai" / "README.md").is_file()

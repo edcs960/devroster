@@ -347,7 +347,10 @@ def permission_report(repair=False, extra=()):
     targets += [(path, 0o600) for path in map(Path, extra) if path.is_file() and not path.is_symlink()]
     loose, repaired = [], []
     for path, mode in targets:
-        current = stat.S_IMODE(path.stat().st_mode)
+        try:
+            current = stat.S_IMODE(path.stat().st_mode)
+        except FileNotFoundError:  # a draft or set-aside file removed meanwhile (T-143)
+            continue
         if current & 0o077:
             loose.append({"path": str(path), "mode": oct(current), "expected": oct(mode)})
             if repair:

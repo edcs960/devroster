@@ -132,3 +132,32 @@ def test_a_linux_command_allowed_the_network_is_told_what_it_still_reaches(tmp_p
     assert P.NOTE_LINUX_NETWORK not in spec(tmp_path, network=False).notes  # its own namespace
     monkeypatch.setattr(sys, "platform", "darwin")
     assert P.NOTE_LINUX_NETWORK not in spec(tmp_path, network=True).notes  # macOS denies the debug ports
+
+
+def test_a_temporary_folder_inside_a_protected_place_is_not_opened_again(tmp_path):
+    """T-131: opened again, a temporary folder inside a protected place (here the home's .ssh) would
+    be read and written there; one beside it still is."""
+    home = tmp_path / "home"
+    for folder in (home / ".ssh" / "tmp", home / "tmp"):
+        folder.mkdir(parents=True)
+    inside = spec(tmp_path, tempdir=str(home / ".ssh" / "tmp"))
+    assert inside.reopen == () and P.NOTE_TMP_PROTECTED in inside.notes
+    beside = spec(tmp_path, tempdir=str(home / "tmp"))
+    assert beside.reopen == (os.path.realpath(home / "tmp"),) and P.NOTE_TMP_PROTECTED not in beside.notes
+
+
+def test_a_temporary_folder_inside_the_cache_root_is_not_opened_again(tmp_path):
+    """T-149: TMPDIR set to the cache root or another project's cache would open that cache for
+    reading, writing and running: not opened again, with a note."""
+    from agent_dev.adapters import gate_sandbox as G
+    from agent_dev.adapters import sandbox_env
+
+    home = tmp_path / "home"
+    root = home / "caches" / "sbx"
+    other = root / "otherkey"
+    other.mkdir(parents=True)
+    base = {"bindings": {}, "home": home, "management": tmp_path / "mgmt", "default_home": tmp_path / "defhome",
+            "cache_anchor": tmp_path / "cfg", "environ": {sandbox_env.CACHE_OVERRIDE: str(root)}}  # fmt: skip
+    for tempdir in (root, other):
+        s = G.spec_for({"verification": {"sandbox": "prefer"}}, tempdir=str(tempdir), **base)
+        assert s.reopen == () and any("보호하는 위치" in note for note in s.notes), (tempdir, s.notes)

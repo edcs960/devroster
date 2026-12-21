@@ -1,5 +1,10 @@
+import os
+import signal
+import subprocess
 import sys
 import time
+from types import SimpleNamespace
+from typing import ClassVar
 
 import pytest
 
@@ -113,6 +118,107 @@ def test_process_timeout_kills_descendants(tmp_path):
     assert error.value.code == ErrorCode.EXTERNAL_TRANSIENT
     time.sleep(1.2)
     assert not marker.exists()
+
+
+posix = pytest.mark.skipif(os.name == "nt", reason="the stand-in Job ends a POSIX process group")
+
+
+class StandInJob:
+    """A kill-on-close Job for a POSIX run: close() ends the tool's group, like the Windows Job."""
+
+    made: ClassVar[list] = []
+
+    def __init__(self, process, kills=True):
+        self.process, self.kills, self.closes = process, kills, 0
+        StandInJob.made.append(self)
+
+    def close(self):
+        self.closes += 1
+        if self.kills and self.closes == 1:
+            try:
+                os.killpg(self.process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass  # the group is already gone
+
+
+@pytest.fixture
+def windows_tools(monkeypatch):
+    """external_tools as on Windows: the gated spawn hands back the process with its Job."""
+    from agent_dev.adapters import external_tools
+
+    StandInJob.made = []
+    calls = []
+
+    def gated(command, keep_stdin=False, **kwargs):
+        calls.append((command, keep_stdin, kwargs.get("start_new_session")))
+        process = subprocess.Popen(command, **dict(kwargs, start_new_session=True))
+        return process, StandInJob(process)
+
+    monkeypatch.setattr(external_tools, "os", SimpleNamespace(name="nt", environ=os.environ))
+    monkeypatch.setattr(external_tools, "spawn", gated)
+    monkeypatch.setattr(external_tools, "find_executable", lambda name, cwd=None: None)  # not found: kept
+    monkeypatch.setattr(external_tools, "DRAIN_SECONDS", 1)
+    return SimpleNamespace(made=StandInJob.made, calls=calls)
+
+
+@posix
+def test_a_tool_on_windows_starts_behind_the_job_gate_with_its_input(tmp_path, monkeypatch, windows_tools):
+    # The tool name is pinned first; the gate keeps stdin open for the tool's own input.
+    from agent_dev.adapters import external_tools
+
+    monkeypatch.setattr(external_tools, "find_executable", lambda name, cwd=None: sys.executable)
+    script = "import sys; sys.stdout.write(sys.stdin.read().upper() + '\\r\\nend')"
+    output = ProcessOperation(["python", "-c", script], tmp_path, input_text="안녕 ok").execute(30)
+    assert output == "안녕 OK\nend"
+    assert windows_tools.calls == [([sys.executable, "-c", script], True, False)]
+    assert [job.closes for job in windows_tools.made] == [1]
+
+
+@posix
+def test_a_timed_out_tool_on_windows_is_ended_through_its_job(tmp_path, windows_tools):
+    operation = ProcessOperation([sys.executable, "-c", "import time; time.sleep(30)"], tmp_path)
+    with pytest.raises(DomainError) as error:
+        operation.execute(1)
+    assert error.value.code == ErrorCode.EXTERNAL_TRANSIENT
+    assert [job.closes for job in windows_tools.made] == [2]  # the kill, then the final close
+
+
+def test_input_that_utf8_cannot_carry_is_replaced_like_text_pipes(tmp_path):
+    script = "import sys; sys.stdout.write(sys.stdin.read())"
+    output = ProcessOperation([sys.executable, "-c", script], tmp_path, input_text="a\ud800b").execute(30)
+    assert output == "a?b"
+
+
+@posix
+def test_a_tool_that_exited_first_does_not_leave_its_descendants_holding_the_output(tmp_path, windows_tools):
+    # The tool exits at once; a descendant keeps its stdout open (taskkill /T cannot find it then).
+    script = "import subprocess,sys; subprocess.Popen([sys.executable,'-c','import time; time.sleep(30)'])"
+    operation = ProcessOperation([sys.executable, "-c", script], tmp_path)
+    started = time.monotonic()
+    with pytest.raises(DomainError) as error:
+        operation.execute(1)
+    assert error.value.code == ErrorCode.EXTERNAL_TRANSIENT and time.monotonic() - started < 5
+    assert [job.closes for job in windows_tools.made] == [2]
+
+
+@posix
+def test_the_wait_after_the_kill_is_bounded(tmp_path, monkeypatch, windows_tools):
+    # A Job that ends nothing: the output stays held, yet the call returns after DRAIN_SECONDS.
+    from agent_dev.adapters import external_tools
+
+    def gated(command, keep_stdin=False, **kwargs):
+        process = subprocess.Popen(command, **dict(kwargs, start_new_session=True))
+        return process, StandInJob(process, kills=False)
+
+    monkeypatch.setattr(external_tools, "spawn", gated)
+    operation = ProcessOperation([sys.executable, "-c", "import time; time.sleep(30)"], tmp_path)
+    started = time.monotonic()
+    try:
+        with pytest.raises(DomainError) as error:
+            operation.execute(1)
+        assert error.value.code == ErrorCode.EXTERNAL_TRANSIENT and time.monotonic() - started < 5
+    finally:
+        os.killpg(windows_tools.made[0].process.pid, signal.SIGKILL)
 
 
 class Runner:

@@ -122,3 +122,28 @@ def test_first_of_several_errors_is_located():
     with pytest.raises(WorkflowValidationError) as error:
         normalize(value, modules={"backend"}, gates={"unit"})
     assert error.value.location == {"node": "ui", "field": "module"}
+
+
+def test_input_errors_name_the_value_and_the_fix():
+    # T-107: a user-fixable error names what was wrong and what to do (D3), and the ID rule it
+    # states matches the pattern really checked.
+    from agent_dev.domain.errors import ErrorCode
+    from agent_dev.domain.execution_limits import limits
+    from agent_dev.domain.role_policy import role_id
+
+    document = graph()
+    document["nodes"][1]["colour"] = "red"
+    with pytest.raises(DomainError) as caught:
+        normalize(document, gates=["unit"])
+    assert caught.value.code == ErrorCode.INVALID_INPUT
+    assert "(colour)" in str(caught.value) and "지우세요" in str(caught.value)
+    document = graph()
+    document["id"] = "has.dot"
+    with pytest.raises(DomainError, match="영문·숫자로 시작하고 영문·숫자·_·- 로 된 1~80자"):
+        normalize(document, gates=["unit"])
+    with pytest.raises(DomainError, match=r"\(nope\)") as caught:
+        limits({"nope": 1})
+    assert caught.value.code == ErrorCode.INVALID_INPUT
+    with pytest.raises(DomainError, match=r"role_id입니다\(ghost\)\. 등록된 역할 ID") as caught:
+        role_id("ghost")
+    assert caught.value.code == ErrorCode.INVALID_INPUT

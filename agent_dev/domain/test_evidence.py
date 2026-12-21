@@ -39,6 +39,31 @@ TRACE_VERDICTS = {
 }
 DECISION_KINDS = {"code": "코드 검토", "screen": "실제 화면 검토"}
 DECISIONS = {"approved": "승인", "rejected": "수정 요청"}
+# Fixed evidence DevRoster writes for a gate it could not run, or for a check that changed what it
+# checks (T-107 D15), by evidence ID. EVIDENCE_TEXT is what the user reads and may be reworded.
+# LEGACY_EVIDENCE is the English these points wrote before T-107, kept byte for byte: a failure's
+# repeat key is computed from it (phase_catalog repeat_basis, failure_repeat.gate_items), so a key
+# stored before the upgrade still matches (D18). Never edit LEGACY_EVIDENCE.
+EVIDENCE_TEXT = {
+    "timeout": "검사가 정해진 시간 안에 끝나지 않았습니다.",
+    "unavailable": "검사 명령을 실행할 수 없습니다(실행 파일이 없거나 실행 권한이 없음).",
+    "output_truncated": "[출력이 길어 마지막 12000바이트만 남겼습니다.]",
+    "output_limit": "검사 출력이 한도(2000000바이트)를 넘었습니다.",
+    "cleanup_unproven": "검사 명령의 프로세스 정리를 확인할 수 없습니다.",
+    "source_changed": "검증 중에 실행 소스가 바뀌었습니다.",
+    "source_modified": "검증 중에 실행 소스가 바뀌었습니다.",
+    "commit_changed": "검증 중에 Git 리비전이 바뀌었습니다.",
+}
+LEGACY_EVIDENCE = {
+    "timeout": "Verification timeout.",
+    "unavailable": "Verification executable unavailable.",
+    "output_truncated": "[Output truncated; last 12000 bytes retained.]",
+    "output_limit": "Verification output limit exceeded (2000000 bytes).",
+    "cleanup_unproven": "Verification process cleanup could not be proven.",
+    "source_changed": "Verification changed executable source.",  # verification.py
+    "source_modified": "Verification modified executable source.",  # phase_catalog.verify_node
+    "commit_changed": "Verification changed Git revision.",
+}
 # What worktrees.skipped_gate_evidence wrote before results carried a status.
 _LEGACY_SKIP = re.compile(r"Skipped: repository '.+' has no changes since base commit [0-9a-f]{0,12} \(verification scope: changed\)\.")
 

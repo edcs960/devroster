@@ -1,6 +1,7 @@
 """Desktop app behaviour: quit from the screen, one running copy, fast local server start."""
 
 import json
+import os
 import socket
 import threading
 import urllib.error
@@ -9,6 +10,7 @@ import urllib.request
 import pytest
 
 from agent_dev import app
+from agent_dev.ui import session
 from agent_dev.ui.local_server import LocalHTTPServer
 from agent_dev.ui.studio_server import make_server
 
@@ -53,13 +55,13 @@ def test_quit_is_offered_only_by_the_desktop_launcher(server):
 
 def test_second_launch_finds_the_running_copy(server, monkeypatch):
     server.studio.quit = lambda: None
-    app.record_instance(server.server_port)
-    assert app.running_instance() == f"http://127.0.0.1:{server.server_port}"
-    app.clear_instance()
-    assert not (app.app_home() / app.INSTANCE_FILE).exists()
+    server.studio.instance_secret = app.record_instance(server.server_port)
+    assert app.running_instance() == (f"http://127.0.0.1:{server.server_port}", os.getpid())
+    app.clear_instance(server.studio.instance_secret)
+    assert not app.instance_path(session.launch_dir()).exists()
     monkeypatch.setattr(app, "DEFAULT_PORT", server.server_port)
-    # Still starting (no instance file yet): the default port answers.
-    assert app.running_instance() == f"http://127.0.0.1:{server.server_port}"
+    # Without a record nothing is trusted, not even an answer on the default port (T-182 D21).
+    assert app.running_instance() is None
 
 
 def test_no_running_copy_when_nothing_answers(tmp_path, monkeypatch):
@@ -76,16 +78,13 @@ def test_no_running_copy_when_nothing_answers(tmp_path, monkeypatch):
 
 def test_clear_instance_keeps_another_process_file(tmp_path, monkeypatch):
     monkeypatch.setenv("DEVROSTER_HOME", str(tmp_path / "home"))
-    path = app.app_home() / app.INSTANCE_FILE
-    path.parent.mkdir(parents=True)
-    path.write_text(json.dumps({"port": 1, "pid": -1}), encoding="utf-8")
-    app.clear_instance()
+    path = app.instance_path(session.launch_dir())
+    path.write_text(json.dumps({"port": 1, "pid": os.getpid() + 1, "secret": "x" * 43}), encoding="utf-8")
+    app.clear_instance("x" * 43)
     assert path.exists()
 
 
 def test_packaged_app_finds_cli_folders():
-    import os
-
     shell = os.pathsep.join(["/opt/homebrew/bin", "/usr/bin"])
     assert app.packaged_path("/usr/bin:/bin".replace(":", os.pathsep), shell).split(os.pathsep) == [
         "/opt/homebrew/bin",

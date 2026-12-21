@@ -60,6 +60,8 @@
     requestAnimationFrame(()=>{invalidTarget.focus();invalidTarget=null;});
   },true);
   $('settings-form').addEventListener('input',event=>clearFieldError(event.target));
+  // T-199: a port shared with a preview service is warned under the verification command's port field.
+  $('preview-services').addEventListener('input',()=>document.querySelectorAll('#gates [data-field=local_ports]').forEach(checkPorts));
   // Input errors under the field (ui rule), linked to it for screen readers.
   function fieldError(input,message) {
     if(!input)return;input.setAttribute('aria-invalid','true');let box=document.getElementById(input.id+'-error');
@@ -125,8 +127,32 @@
     const card=make('div',undefined,'card');card.dataset.kind='gate';const header=make('div',undefined,'card-title');header.append(make('h3','완료 확인 명령'),removeButton(card));card.append(header);
     const cols=make('div',undefined,'columns');field(cols,'검증 이름',row.name,'text','name');field(cols,'실행할 모듈',row.module,'text','module',[...$('modules').children].map(c=>{const key=c.querySelector('[data-field=id]').value;return [key,key];}));card.append(cols);
     field(card,'명령 (실행파일 + 인수)',argvText(row.command||[]),'text','command');card.append(make('p','예: npm run build / python -m pytest -q. &&, 파이프 등 shell 문법은 사용하지 않습니다.','hint'));
-    const advanced=make('details',undefined,'gate-advanced');advanced.append(make('summary','실행 폴더·시간·시험 단계·필수 검증'));card.append(advanced);const second=make('div',undefined,'columns');field(second,'실행 폴더 (모듈 기준)',row.cwd||'.','text','cwd');field(second,'제한시간 (초)',row.timeout_seconds||900,'number','timeout_seconds');field(second,'시험 단계',row.level||'','text','level',[['','미분류'],['unit','단위 시험'],['integration','통합 시험'],['system','시스템 시험'],['check','검사(빌드·lint 등)']]);advanced.append(second);
-    const label=make('label',undefined,'check'),check=make('input');check.type='checkbox';check.checked=row.required!==false;check.dataset.field='required';label.append(check,document.createTextNode('필수 검증: 실패하면 개발 완료를 차단'));advanced.append(label);const netLabel=make('label',undefined,'check'),net=make('input');net.type='checkbox';net.checked=row.network===true;net.dataset.field='network';netLabel.append(net,document.createTextNode('네트워크 허용: 격리 실행에서도 이 명령은 외부 네트워크에 접속할 수 있음(필요한 명령만)'));advanced.append(netLabel);$('gates').append(card);
+    const advanced=make('details',undefined,'gate-advanced');advanced.append(make('summary','실행 폴더·시간·시험 단계·필수 검증·네트워크'));card.append(advanced);const second=make('div',undefined,'columns');field(second,'실행 폴더 (모듈 기준)',row.cwd||'.','text','cwd');field(second,'제한시간 (초)',row.timeout_seconds||900,'number','timeout_seconds');field(second,'시험 단계',row.level||'','text','level',[['','미분류'],['unit','단위 시험'],['integration','통합 시험'],['system','시스템 시험'],['check','검사(빌드·lint 등)']]);advanced.append(second);
+    const label=make('label',undefined,'check'),check=make('input');check.type='checkbox';check.checked=row.required!==false;check.dataset.field='required';label.append(check,document.createTextNode('필수 검증: 실패하면 개발 완료를 차단'));advanced.append(label);const netLabel=make('label',undefined,'check'),net=make('input');net.type='checkbox';net.checked=row.network===true;net.dataset.field='network';netLabel.append(net,document.createTextNode('네트워크 허용: 격리 실행에서도 이 명령은 외부 네트워크와 실행 전부터 떠 있던 로컬 서버(DB 등)에 접속할 수 있음(필요한 명령만)'));advanced.append(netLabel);
+    // T-199: local TCP ports this command may reach with the network off (macOS); checked like the server checks them.
+    const ports=field(advanced,'허용 로컬 포트 (macOS, 쉼표 구분)',(row.local_ports||[]).join(', '),'text','local_ports');ports.inputMode='numeric';ports.placeholder='예: 5432, 6379';
+    const warn=make('p',undefined,'hint port-warning');warn.id=ports.id+'-warning';warn.hidden=true;warn.setAttribute('aria-live','polite');ports.setAttribute('aria-describedby',warn.id);
+    advanced.append(make('p','네트워크를 끈 이 명령이 실행 전부터 떠 있던 그 로컬 서버(DB 등)에만 접속합니다. 외부 네트워크와 다른 포트는 계속 막히고, 그 포트를 서버로 열 수는 없습니다. 클라이언트는 localhost 대신 127.0.0.1로 접속하세요. 그 서버가 허락하는 일은 격리 밖에서 일어나니 테스트 전용 서버만 적으세요. Linux에서는 쓰이지 않습니다.','hint'),warn);
+    const sync=()=>{ports.dataset.networkOn=String(net.checked);ports.disabled=net.checked||!!state.pending;checkPorts(ports);};
+    net.addEventListener('change',sync);ports.addEventListener('input',()=>checkPorts(ports));ports.addEventListener('change',()=>{checkPorts(ports);if(!ports.checkValidity())fieldError(ports,ports.validationMessage);});
+    $('gates').append(card);sync();
+  }
+  function portList(text){return String(text||'').split(/[\s,]+/).map(v=>v.trim()).filter(Boolean);}
+  function previewPorts(){const found=new Set();for(const row of cards('preview-services')){if(row.port)found.add(Number(row.port));for(const origin of String(row.allowed_origins||'').split(',')){const m=origin.trim().match(/:(\d+)$/);if(m)found.add(Number(m[1]));}}return found;}
+  // The same limits the server applies (bootstrap local_ports): a message under the field on save, warnings below it.
+  function checkPorts(input){
+    const rules=state.localPorts||{most:16,ephemeral_first:49152,refused:[],risky:{}},top=rules.ephemeral_first-1,raw=portList(input.value),off=input.dataset.networkOn!=='true';let message='';
+    if(off){for(const value of raw){const n=Number(value);
+      if(!/^\d+$/.test(value)||n<1||n>65535){message=`허용 로컬 포트는 1~${top} 사이 숫자를 쉼표로 구분해 적어주세요: ${value}`;break;}
+      if(rules.refused.includes(n)){message=`포트 ${n}은(는) DevRoster 화면·디버그 포트라 허용할 수 없습니다.`;break;}
+      if(n>=rules.ephemeral_first){message=`포트 ${n}은(는) macOS가 빈 포트를 자동으로 나눠 주는 범위(${rules.ephemeral_first}~65535)라 허용할 수 없습니다. 서버 포트를 ${top} 이하로 바꿔주세요.`;break;}}
+      if(!message&&new Set(raw.map(Number)).size>rules.most)message=`허용 로컬 포트는 ${rules.most}개까지 적을 수 있습니다.`;}
+    input.setCustomValidity(message);const warn=document.getElementById(input.id+'-warning');if(!warn)return;const notes=[];
+    if(!off&&raw.length)notes.push('네트워크 허용을 켠 명령은 이미 모든 포트에 접속하므로, 저장하면 이 포트 목록은 지워집니다.');
+    else if(!message){const nums=[...new Set(raw.map(Number))],shared=previewPorts();
+      for(const n of nums)if(rules.risky[String(n)])notes.push(`주의 ${n}: ${rules.risky[String(n)]}`);
+      const overlap=nums.filter(n=>shared.has(n));if(overlap.length)notes.push(`미리보기 서비스·허용 origin도 ${overlap.join('·')} 포트를 씁니다. 허용한 포트는 이 작업에서 서버로 열 수 없어 그 미리보기는 시작 전에 멈춥니다.`);}
+    warn.textContent=notes.join(' ');warn.hidden=!notes.length;
   }
   function previewCard(row={}) {
     const card=make('div',undefined,'card');card.dataset.kind='preview';const header=make('div',undefined,'card-title');header.append(make('h3','미리보기 서비스'),removeButton(card));card.append(header);
@@ -279,20 +305,24 @@
     development(settings){$('gates').replaceChildren();$('preview-services').replaceChildren();settings.verification.forEach(gateCard);(settings.preview_services||[]).forEach(previewCard);renderPolicy(settings.usage_policy);renderBilling();
       $('limits').replaceChildren();const labels={max_attempts:'최대 AI 실행 횟수',max_runner_seconds:'총 AI 실행 시간 (초)',phase_timeout_seconds:'단계별 제한시간 (초)',max_reentries:'재진입 횟수',session_timeout_seconds:'세션 제한시간 (초, 0: 역할별 합)',same_failure_limit:'같은 실패 반복 한도'};Object.entries(settings.limits).forEach(([k,v])=>field($('limits'),labels[k],v,'number',k));
       $('ports').replaceChildren();Object.entries(settings.ports).forEach(([k,v])=>field($('ports'),({setup:'설정 화면',studio:'기획·화면 검토',dashboard:'개발 현황'})[k]+' 포트',v,'number',k));
-      $('verification-scope').value=settings.verification_scope||'all';$('verification-sandbox').value=settings.verification_sandbox||'prefer';$('completion-mode').value=settings.completion_mode||'local';$('drift-gate').value=settings.drift_gate||'off';$('untrusted-repository').checked=!!settings.untrusted_repository;$('output-language').value=settings.output_language||'';$('test-paths').value=(settings.test_paths||[]).join(', ');$('document-paths').value=(settings.document_paths||[]).join(', ');$('wiki-dir').value=settings.wiki_dir||'';renderStructuredWarning();},
+      $('verification-scope').value=settings.verification_scope||'all';$('verification-sandbox').value=settings.verification_sandbox||'prefer';$('completion-mode').value=settings.completion_mode||'local';$('drift-gate').value=settings.drift_gate||'off';$('untrusted-repository').checked=!!settings.untrusted_repository;$('repository-hooks').checked=!!settings.repository_hooks;$('output-language').value=settings.output_language||'';$('test-paths').value=(settings.test_paths||[]).join(', ');$('document-paths').value=(settings.document_paths||[]).join(', ');$('wiki-dir').value=settings.wiki_dir||'';renderStructuredWarning();},
     ai(settings){$('context-token').value=settings.context_policy?.token_mode||'balanced';$('context-ponytail').value=settings.context_policy?.ponytail||'off';$('provider').replaceChildren();Object.entries(state.providers).forEach(([p,info])=>{const option=make('option',info.label);option.value=p;$('provider').append(option);});$('provider').value=settings.ai.provider;$('runners').replaceChildren();Object.keys(state.providers).forEach(p=>runnerCard(p,settings.ai.runners[p]));
       state.aiTools=settings.ai_tools?{selected:[...settings.ai_tools.selected]}:null;renderSharedAi();},
     roles(settings){state.roles=structuredClone(settings.roles);$('role-domain').value=state.roles.domain;renderRoles();},
     guidance(settings){state.skills={bundles:[],repositories:{},roles:{},exclude:[],...(settings.skills||{})};renderSkills();$('skill-status').replaceChildren();loadRules();},
     environment(settings){$('env-rows').replaceChildren();state.classificationTouched=false;settings.environment.forEach(envRow);classifyNotice(settings);},
   };
-  function renderMeta(settings){$('revision').textContent=settings.revision?`설정 ${settings.revision} · 프로필 ${settings.profile_version}`:'아직 저장하지 않음';if(settings.preparation_mode)$('revision').textContent+=' · 준비 모드';$('checks').replaceChildren(make('p','저장된 설정으로 준비 상태를 확인해주세요.','hint'));$('next-actions').hidden=!settings.revision;syncContext();}
+  function renderMeta(settings){portsNotice(settings.ports_notice);$('revision').textContent=settings.revision?`설정 ${settings.revision} · 프로필 ${settings.profile_version}`:'아직 저장하지 않음';if(settings.preparation_mode)$('revision').textContent+=' · 준비 모드';$('checks').replaceChildren(make('p','저장된 설정으로 준비 상태를 확인해주세요.','hint'));$('next-actions').hidden=!settings.revision;syncContext();}
   function render(settings) {
     state.settings=settings;state.dirty=false;dirtySteps.clear();
     for(const step of Object.keys(STEP_RENDER))STEP_RENDER[step](settings);
     dirtySteps.clear();  // a full redraw is the saved state
     renderMeta(settings);syncStepBars();
   }
+  // T-182 D47: saved screen ports outside the allowed range were moved; say so on top until saved.
+  // Only the development step's save (where the ports are) is ready meanwhile: nothing counts as an
+  // unsaved edit, so leaving, checks and logins are not held back.
+  function portsNotice(text){state.portsMoved=!!text;syncStepBars();let banner=$('setup-ports-notice');if(!text){banner?.remove();return;}if(!banner){banner=make('div',undefined,'app-restart-notice');banner.id='setup-ports-notice';banner.setAttribute('role','status');const skip=document.querySelector('body > .app-skip-link');document.body.insertBefore(banner,skip?skip.nextSibling:document.body.firstChild);}banner.textContent=text;}
   const catalogIds=()=>state.roleCatalog.map(r=>r.id);
   // Shared AI tools: the project only picks tools and their order; /ai manages the rest.
   async function loadSharedAi() {try{const r=await fetch('/api/settings/ai');state.sharedAi=r.ok?await r.json():null;}catch(e){state.sharedAi=null;}}
@@ -343,7 +373,7 @@
     for(const [m,row] of Object.entries(data.status?.repositories||{})){const counts={};Object.values(row.skills).forEach(v=>counts[v]=(counts[v]||0)+1);box.append(make('p',`${repoLabel(m,row)}: `+(Object.entries(counts).map(([k,n])=>`${SKILL_STATES[k]||k} ${n}`).join(' · ')||'선택한 스킬 없음')));
       for(const [role,names] of Object.entries(row.limits||{}))box.append(make('p',`${repoLabel(m,row)} · ${role}: 역할당 한도(12개·설명 4,000자)로 빠지는 스킬 ${names.join(', ')}`,'warning'));}
     for(const [m,row] of Object.entries(data.repositories||{})){const failed=Object.keys(row.failed||{}),origin=Object.values(row.origin||{}),count=k=>origin.filter(v=>v===k).length;box.append(make('p',`${repoLabel(m,row)}: 설치 ${row.installed.length} · 유지 ${row.unchanged.length} · 제거 ${row.removed.length} · 캐시 사용 ${count('cache')} · 새로 받음 ${count('fetched')} · 내장 ${count('local')}`+(row.conflicts.length?` · 건너뜀(같은 이름) ${row.conflicts.join(', ')}`:''),failed.length||row.conflicts.length?'warning':''));
-      for(const name of failed){const code=row.codes?.[name],message=row.failed[name]||'',why=code==='CAPABILITY_UNAVAILABLE'?'네트워크 필요(캐시 없음, 원본을 받지 못함)':code==='POLICY_VIOLATION'&&message.startsWith('Pinned commit not found')?'고정 버전이 원본에 없음(카탈로그 재검토 필요, 설치하지 않음)':code==='POLICY_VIOLATION'?'무결성 실패(고정한 해시·링크 검사와 다름, 설치하지 않음)':'설치 실패';box.append(make('p',`${name}: ${why} · ${row.failed[name]}`,'warning'));}}}
+      for(const name of failed){const code=row.codes?.[name],kind=row.kinds?.[name],why=code==='CAPABILITY_UNAVAILABLE'?'네트워크 필요(캐시 없음, 원본을 받지 못함)':code==='POLICY_VIOLATION'&&kind==='pin_missing'?'고정 버전이 원본에 없음(카탈로그 재검토 필요, 설치하지 않음)':code==='POLICY_VIOLATION'?'무결성 실패(고정한 해시·링크 검사와 다름, 설치하지 않음)':'설치 실패';box.append(make('p',`${name}: ${why} · ${row.failed[name]}`,'warning'));}}}
   function roleInfo(id) {const base=state.roleCatalog.find(r=>r.id===id);if(base)return base;const row=state.roles.custom.find(r=>r.id===id);return {id,label:row?row.name:id,kind:'custom',locked:false};}
   function insertCatalogRole(id) {const order=state.roles.order,ids=catalogIds(),next=ids.slice(ids.indexOf(id)+1).find(r=>order.includes(r));order.splice(next?order.indexOf(next):order.length,0,id);}
   function removeRole(id) {state.roles.order=state.roles.order.filter(r=>r!==id);state.roles.custom=state.roles.custom.filter(r=>r.id!==id);}
@@ -406,9 +436,9 @@
     ai:()=>({context_policy:{token_mode:$('context-token').value,ponytail:$('context-ponytail').value},ai:state.aiTools?state.settings.ai:{provider:$('provider').value,runners:collectRunners()},ai_tools:collectAiTools()}),
     roles:()=>({roles:state.roles}),
     guidance:()=>({skills:collectSkills()}),
-    development:()=>({verification:cards('gates').map(row=>({...row,command:parseArgs(row.command)})),
+    development:()=>({verification:cards('gates').map(({local_ports,...row})=>{const ports=row.network?[]:[...new Set(portList(local_ports).map(Number))].sort((x,y)=>x-y);/* stored as sent: sorted like the server's check */return {...row,command:parseArgs(row.command),...(ports.length?{local_ports:ports}:{})};}),
       preview_services:cards('preview-services').map(row=>({id:row.id,module:row.module,argv:parseArgs(row.argv),cwd:row.cwd||'.',port:row.port,readiness_path:row.readiness_path||'/',startup_timeout:row.startup_timeout,env_refs:row.env_refs.split(',').map(v=>v.trim()).filter(Boolean),allowed_origins:row.allowed_origins.split(',').map(v=>v.trim()).filter(Boolean)})),
-      usage_policy:collectPolicy(),verification_scope:$('verification-scope').value,verification_sandbox:$('verification-sandbox').value,completion_mode:$('completion-mode').value,drift_gate:$('drift-gate').value,untrusted_repository:$('untrusted-repository').checked,output_language:$('output-language').value.trim(),test_paths:splitPaths($('test-paths').value),document_paths:splitPaths($('document-paths').value),wiki_dir:$('wiki-dir').value.trim(),
+      usage_policy:collectPolicy(),verification_scope:$('verification-scope').value,verification_sandbox:$('verification-sandbox').value,completion_mode:$('completion-mode').value,drift_gate:$('drift-gate').value,untrusted_repository:$('untrusted-repository').checked,repository_hooks:$('repository-hooks').checked,output_language:$('output-language').value.trim(),test_paths:splitPaths($('test-paths').value),document_paths:splitPaths($('document-paths').value),wiki_dir:$('wiki-dir').value.trim(),
       limits:Object.fromEntries([...$('limits').querySelectorAll('[data-field]')].map(i=>[i.dataset.field,Number(i.value)])),ports:Object.fromEntries([...$('ports').querySelectorAll('[data-field]')].map(i=>[i.dataset.field,Number(i.value)]))}),
     environment:()=>({environment:cards('env-rows'),environment_classified:!!(state.settings?.environment_classified||state.classificationTouched)}),
   };
@@ -418,8 +448,8 @@
     return Object.assign({...state.settings},...steps.map(step=>STEP_COLLECT[step]()));
   }
 
-  function busy(value) {if(value&&!state.pending){const el=document.activeElement;/* a step save button that turns off (nothing left to save) hands focus to its step state */state.restoreFocus=hold(el,[el?.parentElement?.querySelector?.('[data-step-state]')]);}state.pending=value;workspaceStatus();DevRosterProgress.busyAfter($('notice'),value,'설정 작업 처리 중');document.querySelectorAll('#settings-form input,#settings-form select,#settings-form textarea,#settings-form button').forEach(el=>el.disabled=value||el.dataset.catalogUnavailable==='true'||(el.id==='project-id'&&state.settings?.profile_version>0));if(!value){const restore=state.restoreFocus;state.restoreFocus=null;/* after the screen is redrawn; see DevRosterUI.holdFocus */if(restore)setTimeout(()=>restore([]),0);}}
-  async function load(root) {const data=await api('bootstrap'+(root?'?root='+encodeURIComponent(root):''));state.token=data.token;state.presets=data.presets;state.catalog=data.model_catalog||{};state.providers=data.providers;state.roleCatalog=data.role_catalog||[];state.skillCatalog=data.skill_catalog||{bundles:{}};await loadSharedAi();render(data.settings);loadPrices();await loadTrust();refreshCliAuth();notice('설정을 확인하고 저장해주세요.');}
+  function busy(value) {if(value&&!state.pending){const el=document.activeElement;/* a step save button that turns off (nothing left to save) hands focus to its step state */state.restoreFocus=hold(el,[el?.parentElement?.querySelector?.('[data-step-state]')]);}state.pending=value;workspaceStatus();DevRosterProgress.busyAfter($('notice'),value,'설정 작업 처리 중');document.querySelectorAll('#settings-form input,#settings-form select,#settings-form textarea,#settings-form button').forEach(el=>el.disabled=value||el.dataset.catalogUnavailable==='true'||el.dataset.networkOn==='true'||(el.id==='project-id'&&state.settings?.profile_version>0));if(!value){const restore=state.restoreFocus;state.restoreFocus=null;/* after the screen is redrawn; see DevRosterUI.holdFocus */if(restore)setTimeout(()=>restore([]),0);}}
+  async function load(root) {const data=await api('bootstrap'+(root?'?root='+encodeURIComponent(root):''));state.token=data.token;state.presets=data.presets;state.catalog=data.model_catalog||{};state.providers=data.providers;state.roleCatalog=data.role_catalog||[];state.skillCatalog=data.skill_catalog||{bundles:{}};state.localPorts=data.local_ports||null;await loadSharedAi();render(data.settings);loadPrices();await loadTrust();refreshCliAuth();notice('설정을 확인하고 저장해주세요.');}
   $('settings-form').addEventListener('input',e=>{if(!['routing-task','routing-phase'].includes(e.target.id))state.dirty=true;});
   // T-24 K17: save one step (or several) as "saved settings + these steps' drafts". The first
   // registration saves everything at once, as before. One save at a time; late answers for another
@@ -475,9 +505,9 @@
     syncStepBars();done('저장한 값으로 되돌렸습니다.');}
   function syncStepBars(){
     const first=!state.settings?.profile_version;
-    for(const step of SAVABLE){const bar=$(step+'-actions');if(!bar)continue;bar.hidden=first;const changed=dirtySteps.has(step);
-      bar.querySelector('[data-step-state]').textContent=changed?'변경됨 · 저장 필요':'저장됨';
-      for(const b of bar.querySelectorAll('button'))b.disabled=!!state.pending||!changed;}
+    for(const step of SAVABLE){const bar=$(step+'-actions');if(!bar)continue;bar.hidden=first;const changed=dirtySteps.has(step),moved=step==='development'&&!!state.portsMoved;
+      bar.querySelector('[data-step-state]').textContent=changed?'변경됨 · 저장 필요':moved?'옮긴 포트 · 저장 필요':'저장됨';
+      for(const b of bar.querySelectorAll('button'))b.disabled=!!state.pending||!(changed||moved&&b.dataset.stepSave!==undefined);}
     if($('save'))$('save').textContent=first?'설정 저장':'변경한 단계 모두 저장';
   }
   for(const step of SAVABLE){
@@ -488,7 +518,7 @@
     bar.append(status,revert,save);$(step).append(bar);
   }
   $('settings-form').noValidate=true;  // each save checks only the steps it saves
-  $('settings-form').addEventListener('submit',e=>{e.preventDefault();saveSteps(state.settings?.profile_version?[...dirtySteps]:SAVABLE);});
+  $('settings-form').addEventListener('submit',e=>{e.preventDefault();saveSteps(state.settings?.profile_version?[...new Set([...dirtySteps,...(state.portsMoved?['development']:[])])]:SAVABLE);});
   $('load-root').addEventListener('click',async()=>{if(state.dirty&&!(await ask('저장하지 않은 설정이 있습니다','선택한 폴더의 설정을 불러오면 지금 수정한 내용이 사라집니다.','변경 버리고 불러오기',{cancel:'계속 편집'})))return;try{busy(true);await load($('root').value);}catch(e){notice(errText(e),true);}finally{busy(false);}});
   $('provider').addEventListener('change',()=>{const card=[...$('runners').children].find(c=>c.dataset.provider===$('provider').value);if(card){card.open=true;card.querySelector('[data-field=enabled]').checked=true;}state.dirty=true;renderBilling();});
   $('add-module').addEventListener('click',()=>{const ids=cards('modules').map(m=>m.id),key=!ids.includes('frontend')?'frontend':!ids.includes('backend')?'backend':'module'+(ids.length+1),preset=key==='frontend'?'react':key==='backend'?'spring-boot':'generic';moduleCard({id:key,path:key,preset,allowed_paths:state.presets[preset].paths,base_ref:'HEAD'});state.dirty=true;});
@@ -530,7 +560,11 @@
     const events=Object.entries(data.events||{});
     if(data.error)list.append(make('li',data.error,'field-error'));
     else if(!events.length)list.append(make('li','프로젝트 훅이 없습니다.','hint'));
-    for(const [event,hooks] of events)for(const hook of hooks){const li=make('li');li.append(make('span',hookLabels[event]||event,'badge '+(data.modes[event]==='block'?'warning':'')),make('code',hook.run.join(' ')),make('span',data.modes[event]==='block'?'실패 시 막음':'기록만','hint'));list.append(li);}
+    for(const [event,hooks] of events)for(const hook of hooks){const li=make('li');li.append(make('span',hookLabels[event]||event,'badge '+(data.modes[event]==='block'?'warning':'')),make('code',hook.run.join(' ')),make('span',data.modes[event]==='block'?'실패 시 막음':'기록만','hint'));
+      // T-199 S7: what the hook may reach, and what an approved port means here (studio_confirmed runs outside any task).
+      if(hook.network)li.append(make('span','네트워크 허용','badge warning'));
+      if((hook.local_ports||[]).length){const iso=data.isolation||{};li.append(make('span','로컬 포트 '+hook.local_ports.join('·'),'badge warning'),make('span',(event==='studio_confirmed'?iso.outside:iso.where)||'','hint'));}
+      list.append(li);}
     $('hooks-approve').hidden=!events.length||data.approved;
     $('hooks-status').textContent=!events.length?'':data.approved?'승인된 훅입니다. 새로 승인하는 작업부터 실행됩니다.':'승인 전입니다. 승인하기 전에는 작업을 승인할 수 없습니다.';
     const last=(data.recent||[])[0];if(last)$('hooks-status').textContent+=` 최근 Studio 훅: ${last.results.every(r=>r.ok)?'성공':'실패'} (${new Date(last.at*1000).toLocaleString('ko-KR')})`;
@@ -564,9 +598,9 @@
   $('trust-reload').addEventListener('click',()=>loadTrust());
   $('trust-approve').addEventListener('click',async()=>{try{busy(true);const data=await api('trust/approve',{root:sourceRoot(),digest:state.trustDigest});$('trust').hidden=!(data.needs_trust&&!data.trusted);done('이 프로젝트의 설정을 신뢰했습니다.','이제 설정의 명령을 실행할 수 있습니다. 훅은 아래에서 따로 승인해주세요.');refreshCliAuth();loadHooks();}catch(e){notice(errText(e),true);loadTrust();}finally{busy(false);}});
   async function loadHooks(){try{renderHooks(await api('hooks',{root:sourceRoot()}));}catch(e){$('ai-hooks-list').replaceChildren();$('hooks-approve').hidden=true;$('hooks-status').textContent='';}}
-  $('hooks-approve').addEventListener('click',async()=>{if(!hooksData)return;const lines=Object.entries(hooksData.events).flatMap(([event,hooks])=>hooks.map(h=>`${hookLabels[event]||event}: ${h.run.join(' ')}`));
-    if(!await ask('이 명령들을 실행해도 될까요?','저장소의 .ai/hooks에 있는 명령입니다. 승인하면 정해진 순간에 이 컴퓨터에서 실행됩니다.\n\n'+lines.join('\n'),'승인'))return;
-    try{busy(true);renderHooks(await api('hooks/approve',{root:sourceRoot(),digest:hooksData.digest}));notice('');/* #hooks-status (role=status) states the approval and when it applies: one announcement */}catch(e){notice(errText(e),true);}finally{busy(false);}});
+  $('hooks-approve').addEventListener('click',async()=>{if(!hooksData)return;const shown=hooksData,root=sourceRoot();const lines=Object.entries(shown.events).flatMap(([event,hooks])=>hooks.map(h=>`${hookLabels[event]||event}: ${h.run.join(' ')}`+(h.network?' (네트워크 허용)':'')+((h.local_ports||[]).length?` (로컬 포트 ${h.local_ports.join('·')} 허용, macOS, 격리 밖 서버)`:'')));const ports=Object.values(shown.events).some(hooks=>hooks.some(h=>(h.local_ports||[]).length));
+    if(!await ask('이 명령들을 실행해도 될까요?','저장소의 .ai/hooks에 있는 명령입니다. 승인하면 정해진 순간에 이 컴퓨터에서 실행됩니다.\n\n'+lines.join('\n')+(ports?'\n\n허용한 포트의 서버가 허락하는 일은 격리 밖에서 일어납니다.':''),'승인'))return;
+    try{busy(true);renderHooks(await api('hooks/approve',{root,digest:shown.digest}));notice('');/* #hooks-status (role=status) states the approval and when it applies: one announcement */}catch(e){notice(errText(e),true);}finally{busy(false);}});
   async function loadRules(){loadHooks();try{renderRules(await api('rules',{root:sourceRoot()}));}catch(e){$('rules-builtin').textContent='';$('rules-list').replaceChildren(make('li','프로젝트 설정을 저장하면 규칙을 관리할 수 있습니다.','hint'));$('rules-files').textContent='';$('rules-preview').textContent='';}}
   async function removeRule(name){if(!await ask(`${name} 규칙을 삭제할까요?`,'이 프로젝트의 .ai/rules에서 파일을 지웁니다. 이미 승인된 작업에는 영향이 없습니다.','삭제',{danger:true}))return;try{busy(true);renderRules(await api('rules/remove',{root:sourceRoot(),name}));done(`${name} 규칙을 삭제했습니다.`);}catch(e){notice(errText(e),true);}finally{busy(false);}}
   $('rules-upload').addEventListener('change',async e=>{const file=e.target.files[0];e.target.value='';if(!file)return;if(file.size>65536){notice('규칙 파일은 64KB 이하만 첨부할 수 있습니다.',true);return;}
@@ -590,7 +624,10 @@
   async function refreshWorkspaces(selected){const data=await api('projects');if(!state.token)state.token=data.token;workspaceRows=data.projects;activeWorkspace=data.active_root;$('workspace-active').textContent='현재 작업 폴더: '+activeWorkspace;$('workspace-select').replaceChildren();for(const row of workspaceRows){const option=make('option',row.name+' · '+row.root+(row.current?' · 현재 작업':''));option.value=row.root;option.disabled=!row.available;$('workspace-select').append(option);}$('workspace-select').value=selected||state.settings?.root||activeWorkspace;if(!$('workspace-select').value)$('workspace-select').value=activeWorkspace;workspaceStatus();}
   async function discardWorkspaceDraft(){if(document.activeElement?.closest('#settings-form'))document.activeElement.blur();return !state.dirty||!!(await ask('저장하지 않은 설정이 있습니다','다른 프로젝트로 전환하면 지금 수정한 설정이 사라집니다.','변경 버리고 전환',{cancel:'계속 편집'}));}
   $('workspace-select').addEventListener('change',async()=>{if(workspaceBusy||state.pending)return;const selected=$('workspace-select').value;if(!(await discardWorkspaceDraft())){$('workspace-select').value=state.settings?.root||activeWorkspace;workspaceStatus();return;}try{workspaceBusy=true;workspaceStatus();const row=workspaceRows.find(p=>p.root===selected);await load(row?.configuration_root||selected);}catch(e){notice(errText(e),true);}finally{workspaceBusy=false;workspaceStatus();}});
-  $('workspace-open').addEventListener('click',async()=>{if(workspaceBusy||state.pending||!(await discardWorkspaceDraft()))return;const root=$('workspace-select').value;try{workspaceBusy=true;workspaceStatus();const data=await api('project-open',{root});const destination=new URL(data.url);if(destination.protocol!=='http:'||destination.hostname!=='127.0.0.1'||!['/setup','/agent'].includes(destination.pathname))throw new Error('작업 공간 주소를 확인하지 못했습니다.');state.dirty=false;location.assign(destination.href);}catch(e){notice(errText(e),true);}finally{workspaceBusy=false;workspaceStatus();}});
+  // T-182 D34·D36 ⑥: another project opens in a new tab only. The unnamed tab is opened on the click
+  // itself (before any await, so no popup blocker stops it) and cut from this page; it then goes to
+  // the one-time start address. This tab keeps its unsaved input: it cannot know whether that tab worked.
+  $('workspace-open').addEventListener('click',async()=>{if(workspaceBusy||state.pending)return;const root=$('workspace-select').value;const tab=window.open('','_blank');if(!tab){notice('브라우저가 새 탭을 막았습니다. 이 주소의 팝업을 허용한 뒤 다시 눌러주세요.',true);return;}tab.opener=null;try{workspaceBusy=true;workspaceStatus();const data=await api('project-open',{root});const destination=new URL(data.url);if(destination.protocol!=='http:'||destination.hostname!=='127.0.0.1'||destination.pathname!=='/launch'||!['/setup','/agent'].includes(destination.searchParams.get('next')))throw new Error('작업 공간 주소를 확인하지 못했습니다.');if(destination.origin===location.origin)throw new Error('이 탭에서 이미 열린 프로젝트입니다.');if(tab.closed)throw new Error('새 탭이 닫혀 프로젝트를 열지 않았습니다. 다시 눌러주세요.');tab.location.replace(destination.href);done('새 탭에서 프로젝트를 열도록 요청했습니다. 이 탭의 저장하지 않은 변경은 그대로 있습니다.');}catch(e){if(!tab.closed)tab.close();notice(errText(e),true);}finally{workspaceBusy=false;workspaceStatus();}});
   function showWorkspaceDialog(mode,opener){if(state.pending||workspaceBusy)return;workspaceMode=mode;workspaceOpener=opener;$('workspace-dialog-title').textContent=mode==='new'?'새 프로젝트':'기존 폴더 등록';$('workspace-name').hidden=mode!=='new';document.querySelector('label[for=workspace-name]').hidden=mode!=='new';$('workspace-name').required=mode==='new';$('workspace-name').value='';$('workspace-path').value='';$('workspace-dialog-error').textContent='';$('workspace-dialog-submit').textContent=mode==='new'?'설정 준비':'폴더 등록';$('workspace-dialog-help').textContent=mode==='new'?'독립 최상위 폴더를 지정하세요. 설정을 저장할 때 폴더가 생성되고 프로젝트 목록에 등록됩니다.':'프로젝트의 기존 최상위 폴더를 등록하세요. 폴더나 데이터를 이동하지 않습니다.';$('workspace-dialog').showModal();}
   $('workspace-new').addEventListener('click',()=>showWorkspaceDialog('new',$('workspace-new')));$('workspace-register').addEventListener('click',()=>showWorkspaceDialog('register',$('workspace-register')));$('workspace-dialog-cancel').addEventListener('click',()=>$('workspace-dialog').close());$('workspace-dialog').addEventListener('close',()=>workspaceOpener?.focus());
   $('workspace-form').addEventListener('submit',async event=>{event.preventDefault();if(workspaceBusy||!(await discardWorkspaceDraft()))return;const path=$('workspace-path').value.trim();if(!path.startsWith('/')&&!/^[A-Za-z]:[\\/]/.test(path)){$('workspace-dialog-error').textContent='최상위 폴더의 절대 경로를 입력해주세요.';return;}try{workspaceBusy=true;$('workspace-dialog-submit').disabled=true;if(workspaceMode==='register'){await api('project-register',{root:path});await load(path);await refreshWorkspaces(state.settings.root);}else{await load(path);if(state.settings.revision>0)throw new Error('이미 설정된 프로젝트입니다. 기존 폴더 등록을 사용해주세요.');$('name').value=$('workspace-name').value.trim();$('create-directories').checked=true;activateStep('project');dirtySteps.add('project');syncStepBars();syncContext();done('새 프로젝트 설정을 준비했습니다.','설정을 저장하면 폴더와 프로젝트 목록이 생성됩니다.');}$('workspace-dialog').close();}catch(e){$('workspace-dialog-error').textContent=errText(e);}finally{workspaceBusy=false;$('workspace-dialog-submit').disabled=false;workspaceStatus();}});

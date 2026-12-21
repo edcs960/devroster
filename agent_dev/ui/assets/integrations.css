@@ -61,3 +61,5 @@ body.app-shell.page-integrations .connection-editor .fields>label{margin:6px 0;f
 #bind-dialog .fields{display:grid;gap:var(--sp-3)}
 #bind-dialog .error{color:var(--c-danger)}
 @media(max-width:700px){.page-integrations .shared-row{grid-template-columns:minmax(0,1fr) auto}.page-integrations .shared-row button{grid-column:1/-1}}
+/* T-125: the network checkbox of a local MCP connection and why it is off by default */
+.app-shell.page-integrations .connection-editor #network-help{margin:0 0 8px;font-size:11px;line-height:1.5;color:var(--muted)}

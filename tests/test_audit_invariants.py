@@ -9,7 +9,6 @@ which will add its own checks here).
 
 import json
 import tomllib
-from collections import Counter
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -22,7 +21,6 @@ from cli_fakes import route_runs
 # AI CLIs start only through `runners.process.run_cli` (T-39), which uses pipe_ownership.spawn.
 KNOWN_PROCESS_SPAWNERS = {
     "agent_dev/adapters/cli_login.py",
-    "agent_dev/adapters/external_tools.py",
     "agent_dev/adapters/guarded_verification.py",
     "agent_dev/adapters/pipe_ownership.py",
     "agent_dev/adapters/preview_host.py",
@@ -38,11 +36,11 @@ LARGE_MODULE_LIMIT = 800
 KNOWN_LARGE_MODULES = {
     "agent_dev/adapters/agent_console.py": 949,
     "agent_dev/adapters/backup.py": 1183,
-    "agent_dev/adapters/command_line.py": 1189,
+    "agent_dev/adapters/command_line.py": 1184,
     "agent_dev/adapters/deliverable_drafts.py": 871,
     "agent_dev/adapters/development_review.py": 886,
     "agent_dev/adapters/messenger.py": 863,
-    "agent_dev/adapters/project_setup.py": 1615,
+    "agent_dev/adapters/project_setup.py": 1612,
     "agent_dev/adapters/requirement_changes.py": 1195,
     "agent_dev/adapters/state/sqlite/store.py": 1059,
     "agent_dev/adapters/storage_migration.py": 1182,
@@ -50,7 +48,6 @@ KNOWN_LARGE_MODULES = {
     "agent_dev/adapters/studio_handoff.py": 852,
     "agent_dev/adapters/traceability.py": 1107,
     "agent_dev/adapters/wiki_knowledge.py": 958,
-    "agent_dev/adapters/workflow_runtime.py": 885,
     "agent_dev/application/studio.py": 1071,
     "agent_dev/application/workflow_dag.py": 968,
 }
@@ -66,7 +63,6 @@ KNOWN_DIRECT_REPLACES = {
     "agent_dev/core/io.py",  # replace_file itself
 }
 
-KNOWN_ENGLISH_FILE = Path(__file__).with_name("audit_known_english.json")
 # Imports inside functions per file (T-97): only shrink. New code imports at module level; a
 # platform-only module goes under a module-level `if sys.platform == ...:` guard instead.
 KNOWN_LAZY_IMPORTS_FILE = Path(__file__).with_name("audit_known_lazy_imports.json")
@@ -122,29 +118,62 @@ def test_large_modules_are_listed_and_do_not_grow(sources):
     assert not grown, f"상한을 넘었습니다(나누거나, 같은 PR에서 상한과 이유를 적으세요): {grown}"
 
 
-# Runner code that reaches the user directly (T-33): no English message at all, listed or not.
-RUNNER_MODULES = {
-    "agent_dev/adapters/api_runner.py", "agent_dev/adapters/cli_login.py", "agent_dev/adapters/cli_runner.py",
-    "agent_dev/adapters/external_tools.py", "agent_dev/adapters/gemini_login.py", "agent_dev/adapters/runner_registry.py",
-    "agent_dev/adapters/studio_generation.py", "agent_dev/domain/runner_failure.py",
-}  # fmt: skip
+# English user-facing error messages (T-35, T-33, T-107): none, anywhere. The scanner must still
+# see the error classes (BASES) and follow inheritance and imports, checked with a canary below.
+CANARY_MODULE = "agent_dev/adapters/zz_audit_canary.py"
+CANARY_SOURCE = (
+    "from agent_dev.domain.errors import DomainError, ErrorCode\n"
+    "from agent_dev.adapters.cli_sandbox import CliSandboxRefused\n"
+    "def first():\n"
+    "    raise DomainError(ErrorCode.INVALID_INPUT, 'Canary base message here.')\n"
+    "def second():\n"
+    "    raise CliSandboxRefused('Canary subclass message here.')\n"
+)
+CANARY_MESSAGES = {"Canary base message here.", "Canary subclass message here."}
 
 
-def test_runner_modules_have_no_english_messages(sources):
-    found = [item for item in A.english_messages(sources)
-             if item[0] in RUNNER_MODULES or item[0].startswith("agent_dev/runners/")]  # fmt: skip
-    assert not found, f"러너 오류 문구는 한국어로 쓰세요(T-33): {found}"
-
-
-def test_english_user_messages_only_shrink(sources):
-    known = Counter(tuple(item) for item in json.loads(KNOWN_ENGLISH_FILE.read_text(encoding="utf-8"))["messages"])
+def english_problems(sources):
+    """The failure text for English user-facing error messages, or "" when there are none."""
     missing = [key for key in A.BASES if key[0] not in sources or f"class {key[1]}(" not in sources[key[0]]]
-    assert not missing, f"오류 기준 클래스가 옮겨졌습니다. audit_scan.BASES를 고치세요: {missing}"
-    current = Counter(A.english_messages(sources))
-    new = sorted((current - known).elements())
-    assert not new, f"사용자에게 보이는 오류 문구는 한국어로 쓰세요(새 영어 문구): {new[:10]}"
-    fixed = sorted((known - current).elements())
-    assert not fixed, f"번역되었거나 사라진 문구입니다. {KNOWN_ENGLISH_FILE.name}에서 지우세요: {fixed[:10]}"
+    if missing:
+        return f"오류 기준 클래스가 옮겨졌습니다. audit_scan.BASES를 고치세요: {missing}"
+    seen = {message for path, _, message in A.english_messages({**sources, CANARY_MODULE: CANARY_SOURCE})
+            if path == CANARY_MODULE}  # fmt: skip
+    if seen != CANARY_MESSAGES:
+        return f"스캐너가 상속·import를 따라가지 못합니다(카나리아 문구 중 찾은 것: {sorted(seen)}). audit_scan을 고치세요."
+    found = A.english_messages(sources)
+    if found:
+        return f"사용자에게 보이는 오류 문구는 한국어로 쓰세요(영어 문구 {len(found)}개): {sorted(found)[:10]}"
+    return ""
+
+
+def test_no_english_user_messages(sources):
+    problems = english_problems(sources)
+    assert not problems, problems
+
+
+def test_english_problems_catch_a_moved_base_class(sources):
+    renamed = {**sources, "agent_dev/domain/errors.py": sources["agent_dev/domain/errors.py"].replace(
+        "class DomainError(", "class DomainFailure(")}  # fmt: skip
+    assert "audit_scan.BASES" in english_problems(renamed)
+    without = {path: source for path, source in sources.items() if path != "agent_dev/domain/errors.py"}
+    assert "audit_scan.BASES" in english_problems(without)
+    assert "audit_scan.BASES" in english_problems({})
+
+
+def test_english_problems_catch_a_broken_import_trail(sources, monkeypatch):
+    # The subclass is found through its import: with the trail cut, the canary shows it.
+    cut = {**sources, "agent_dev/adapters/cli_sandbox.py": sources["agent_dev/adapters/cli_sandbox.py"].replace(
+        "class CliSandboxRefused(DomainError)", "class CliSandboxRefused(Exception)")}  # fmt: skip
+    assert "카나리아" in english_problems(cut)
+    monkeypatch.setattr(A, "error_classes", lambda trees, bound: {})
+    assert "카나리아" in english_problems(sources)
+
+
+def test_english_problems_show_a_new_english_message(sources):
+    added = {**sources, "agent_dev/adapters/zz_new.py": CANARY_SOURCE}
+    text = english_problems(added)
+    assert "영어 문구 2개" in text and "Canary base message here." in text
 
 
 def lazy_import_problems(sources, baseline):
@@ -527,6 +556,39 @@ def test_message_scanner_checks_subclass_init_messages():
     assert found == sorted([
         "Inherited positions text.", "Transport timed out after {}s.", "Passed through text.",
         "Passed through keyword.", "Keyword only text.", "Grandchild text.",
+    ])
+
+
+def test_message_scanner_reads_helpers_by_where_the_message_goes():
+    """T-107: a helper is any module function that hands a parameter to an error class's message
+    and raises or returns it, read at that parameter's place; a conditional message is read on
+    both branches. A parameter that only shares a name with a message is no helper."""
+    found = _messages(
+        helpers=(
+            "from agent_dev.domain.errors import DomainError\n"
+            "def _require(fact, code, message):\n    if not fact:\n        raise DomainError(code, message)\n"
+            "def _error(code, message):\n    return DomainError(code, message)\n"
+            "def _keyed(*, text):\n    raise DomainError('X', message=text)\n"
+            "def _either(short, long, fit):\n    if fit:\n        raise DomainError('X', short)\n    raise DomainError('X', long)\n"
+            "_either('짧은 한국어입니다.', 'Second message place text.', True)\n"
+            "_require(False, 'X', 'Third place text.')\n"
+            "_require(False, 'X', message='Keyword place text.')\n"
+            "raise _error('X', 'Returned helper text.')\n"
+            "_keyed(text='Keyword only helper text.')\n"
+            "DomainError('X', 'Left branch text.' if ok else 'Right branch text.')\n"
+            "DomainError('X', '한국어 문구입니다.' if ok else 'Only one branch text.')\n"
+        ),
+        inputs=(
+            "from agent_dev.domain.errors import DomainError\n"
+            "def items_of(text):\n    if not text:\n        raise DomainError('X', '목록이 비었습니다.')\n    return text.split()\n"
+            "def publish_repository(target, *, message):\n    if not target:\n        raise DomainError('X', '대상이 없습니다.')\n    return message\n"
+            "items_of('Plain input text here.')\n"
+            "publish_repository('t', message='Commit message text.')\n"
+        ),
+    )
+    assert found == sorted([
+        "Third place text.", "Keyword place text.", "Returned helper text.", "Keyword only helper text.",
+        "Left branch text.", "Right branch text.", "Only one branch text.", "Second message place text.",
     ])
 
 

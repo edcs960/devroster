@@ -7,13 +7,18 @@ is limited to one module and the quick-fix workflow (developer → qa → review
 module's write scope and verification gates frozen like a Studio handoff.
 """
 
+import json
 import secrets
 import time
 
-from agent_dev.domain.content import digest
+from agent_dev.adapters import approval_isolation, workspace_trust
+from agent_dev.adapters.secrets import merged, require_readable
+from agent_dev.domain import design_criteria
+from agent_dev.domain.content import canonical, digest, redact
 from agent_dev.domain.errors import DomainError, ErrorCode
 
 TITLE_LIMIT = 120
+HIDDEN = "(비밀값 목록을 읽지 못해 표시하지 않음)"  # T-201: a scope value read now is shown only masked
 DESCRIPTION_LIMIT = 4000
 # Same names as the workflow editor (workflows.js).
 ROLE_NAMES = {"developer": "개발", "qa": "QA", "reviewer": "코드 검토"}
@@ -27,7 +32,7 @@ def invalid(message):
     raise DomainError(ErrorCode.INVALID_INPUT, message)
 
 
-def _project(store, project_id):
+def project_of(store, project_id):
     projects = [row["id"] for row in store.db.rows("SELECT id FROM projects ORDER BY id")]
     if project_id:
         if project_id not in projects:
@@ -39,8 +44,6 @@ def _project(store, project_id):
 
 
 def _profile(store, project_id):
-    import json
-
     rows = store.db.rows(
         "SELECT version,digest,content_json FROM project_profile_versions WHERE project_id=? ORDER BY version DESC LIMIT 1",
         (project_id,),
@@ -50,12 +53,15 @@ def _profile(store, project_id):
     return rows[0], json.loads(rows[0]["content_json"])
 
 
-def preview(store, module, title, description, project_id=""):
-    """What would be created: no storage is written."""
+def preview(store, module, title, description, project_id="", masks=()):
+    """What would be created: no storage is written. ``masks``: the values to mask in the
+    description; a preview the caller shows only to the one who typed it may pass none."""
     from agent_dev.adapters.workflow_definitions import preset
 
-    project_id = _project(store, project_id)
-    title, description = (title or "").strip(), (description or "").strip()
+    project_id = project_of(store, project_id)
+    written = description or ""  # masked as written: a value may start or end with whitespace
+    shown = design_criteria.masked(title or "", tuple(masks)).strip()  # what is stored, the same way
+    title, description = (title or "").strip(), written.strip()
     if not title or len(title) > TITLE_LIMIT or "\n" in title:
         invalid(f"제목은 한 줄, {TITLE_LIMIT}자 이내로 입력해주세요.")
     if not description or len(description) > DESCRIPTION_LIMIT:
@@ -69,9 +75,13 @@ def preview(store, module, title, description, project_id=""):
         invalid("이 모듈에는 수정 허용 경로가 없습니다. 프로젝트 설정에서 지정해주세요.")
     verification = profile.get("verification", {})
     gates = [c["name"] for c in verification.get("commands", []) if c.get("repository") == module]
+    # The description is quoted so its own headings or fences never end the scope (T-173).
+    # Masked before quoting: a "> " between the lines of a value would hide it from the store.
+    plain = design_criteria.masked(written, tuple(masks)).strip()
+    quoted = "\n".join(f"> {line}".rstrip() for line in plain.splitlines())
     design = (
-        f"# 빠른 수정: {title}\n\n"
-        f"## 범위\n{description}\n\n"
+        f"# 빠른 수정: {shown}\n\n"
+        f"## 범위\n{quoted}\n\n"
         f"- 모듈: {module}\n- 수정 허용 경로: {', '.join(allowed)}\n\n"
         f"## 수용 기준\n{DEFAULT_ACCEPTANCE}\n\n"
         "## 제약\n"
@@ -89,7 +99,7 @@ def preview(store, module, title, description, project_id=""):
     return {
         "project_id": project_id,
         "module": module,
-        "title": title,
+        "title": shown,
         "design": design,
         "workflow": "quick-fix",
         "roles": [n["role_id"] for n in graph["nodes"] if n.get("kind") == "role"],
@@ -102,32 +112,72 @@ def preview(store, module, title, description, project_id=""):
     }
 
 
-def create(runtime, module, title, description, actor, project_id=""):
-    """Design + approval, one-task plan + approval, snapshot. Returns the new task id."""
+def task_definition(plan, task_id):
+    """The one task of a quick fix, as ``create`` stores it."""
+    return {
+        "id": task_id,
+        "title": plan["title"],
+        "fast_track": True,
+        "handoff_scope": plan["scope"],
+        "config_override": {"workflow": {"document": plan["graph"]}},
+    }
+
+
+def confirm_basis(store, root, module, title, description, project_id="", masks=None, read_only=True):
+    """(plan, the task definition as stored, its ``approval_isolation.Basis``), from one ``preview``.
+
+    The definition is masked and normalized as ``create_plan`` stores it, so the confirmation
+    shows the scope the snapshot will freeze (T-201 D4). The task ID is not part of the basis.
+    One mask list for both: the views are in the form the snapshot stores them."""
+    masks = tuple(approval_isolation.complete_masks(root) if masks is None else masks)
+    plan, definition = stored_definition(store, root, module, title, description, project_id, masks)
+    quick = {"project_id": plan["project_id"], "definition": definition}
+    return plan, definition, approval_isolation.basis(store.db, root, quick=quick, read_only=read_only, masks=masks)
+
+
+def stored_definition(store, root, module, title, description, project_id="", masks=None):
+    """(plan, the task definition masked and normalized as ``create_plan`` stores it)."""
+    masks = tuple(approval_isolation.complete_masks(root) if masks is None else masks)
+    plan = preview(store, module, title, description, project_id, masks)
+    definition = json.loads(canonical(redact(task_definition(plan, ""), masks)))
+    scope = definition["handoff_scope"]  # what is shown is what is stored (a gate named like a value is masked)
+    return dict(plan, verification_gates=scope["verification_gates"], allowed_paths=scope["allowed_paths"]), definition
+
+
+def create(runtime, module, title, description, actor, project_id="", masks=None, confirmed=None):
+    """Design + approval, one-task plan + approval, snapshot. Returns the new task id.
+    ``masks``: the complete list, when the caller has read it; otherwise it is read here. Both
+    checks come before anything is stored (T-173, D-20). ``confirmed``: the web confirmation's
+    basis token; a different basis now asks to confirm again before anything is stored. The
+    snapshot freezes the profile version and hooks read here, with or without it (T-201 D4)."""
+    workspace_trust.require(runtime.root, "작업 승인")  # before the design and plan are stored
+    masks = tuple(require_readable(runtime.root) if masks is None else masks)
     store = runtime.store
-    plan = preview(store, module, title, description, project_id)
+    # One list for everything stored from here: the description, the title and the snapshot.
+    store.secrets = merged(store.secrets, masks)
+    plan, _, now = confirm_basis(
+        store, runtime.root, module, title, description, project_id, store.secrets, read_only=False
+    )
+    if confirmed is not None and now.token != confirmed:
+        raise DomainError(ErrorCode.STALE_VERSION, approval_isolation.RECONFIRM)
+    plan["design"] = design_criteria.masked(plan["design"], store.secrets)  # T-192: the template whole
     stamp = time.strftime("%Y%m%d", time.gmtime())
     suffix = secrets.token_hex(3).upper()
     design_id, plan_id, task_id = (f"QF-{stamp}-{suffix}{part}" for part in ("-D", "-P", ""))
-    version = store.design(plan["project_id"], design_id, plan["design"])
-    store.approve("design", design_id, version, actor)
-    store.create_plan(
-        plan["project_id"],
-        plan_id,
-        design_id,
-        version,
-        [
-            {
-                "id": task_id,
-                "title": plan["title"],
-                "fast_track": True,
-                "handoff_scope": plan["scope"],
-                "config_override": {"workflow": {"document": plan["graph"]}},
-            }
-        ],
-    )
-    store.approve("plan", plan_id, 1, actor)
-    snapshot = store.create_snapshot(task_id, runtime.resolve_snapshot(task_id))
+    # T-201: no other approval of the new plan before its own snapshot (``plan approve`` takes the same lease).
+    with runtime.safety.lease("plan-approval:" + plan_id):
+        version = store.design(plan["project_id"], design_id, plan["design"])
+        store.approve("design", design_id, version, actor)
+        store.create_plan(
+            plan["project_id"],
+            plan_id,
+            design_id,
+            version,
+            [task_definition(plan, task_id)],
+        )
+        store.approve("plan", plan_id, 1, actor)
+        pin = approval_isolation.pins(now)[None]
+        snapshot = store.create_snapshot(task_id, runtime.resolve_snapshot(task_id, secrets=masks, basis=pin), fresh=True)
     store.event(task_id, "QuickFixCreated", {"design_id": design_id, "plan_id": plan_id, "actor": actor})
     return {
         "task_id": task_id,

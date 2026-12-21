@@ -16,17 +16,20 @@ import hashlib
 import hmac
 import os
 import secrets
+import stat
 import subprocess
 import threading
 import time
 from pathlib import Path, PurePosixPath
 
+from agent_dev.adapters import git_guard, safe_write
 from agent_dev.domain import scan_compare
 from agent_dev.domain.content import content_digest, digest
+from agent_dev.domain.errors import DomainError
 
 LIST_LIMIT = 4 * 1024 * 1024
 DIFF_LIMIT = 16 * 1024 * 1024
-_OPTIONS = ("--no-pager", "--literal-pathspecs", "-c", "core.fsmonitor=false", "-c", "core.quotepath=false",
+_OPTIONS = ("--no-pager", "--literal-pathspecs", "-c", "core.quotepath=false",
             "-c", "color.ui=never", "-c", "diff.noprefix=false", "-c", "diff.mnemonicPrefix=false",
             "-c", "diff.relative=false", "-c", "diff.srcPrefix=a/", "-c", "diff.dstPrefix=b/",
             "-c", "diff.autoRefreshIndex=false")  # fmt: skip
@@ -42,12 +45,17 @@ def basis(binding) -> str:
     return str(binding.get("base_commit") or "")
 
 
-def _git(root, arguments, limit):
+def _git(root, arguments, limit, pin=None):
+    """``pin`` (git_store.Pin): the worktree's own Git folders, never its ``.git`` (T-160 PR-3c)."""
     from agent_dev.adapters.bounded_process import run_bounded
 
-    env = {k: v for k, v in os.environ.items() if k not in {"GIT_EXTERNAL_DIFF", "GIT_PAGER"}}
-    env["GIT_OPTIONAL_LOCKS"] = "0"  # with diff.autoRefreshIndex=false: the index is never rewritten
-    result = run_bounded(["git", *_OPTIONS, "-C", str(root), *arguments], cwd=root, env=env, timeout=60,
+    try:  # optional locks off: with diff.autoRefreshIndex=false the index is never rewritten
+        env = git_guard.filters_off(root, pin=pin) if arguments[0] == "diff" else git_guard.env(pin=pin)  # a diff reads the work tree
+    except DomainError:
+        raise OSError("git settings unreadable") from None
+    if arguments[0] == "diff":  # and no git in a submodule there (T-160 PR-3a)
+        arguments = [arguments[0], git_guard.NO_SUBMODULES, *arguments[1:]]
+    result = run_bounded(["git", *git_guard.INTERNAL, *_OPTIONS, "-C", str(root), *arguments], cwd=root, env=env, timeout=60,
                          limit=limit, stderr=subprocess.DEVNULL)  # fmt: skip
     if result.returncode and not result.truncated:
         raise OSError("git failed")
@@ -69,12 +77,12 @@ def _records(raw: bytes) -> list:
 BATCH = 200  # blobs per ``git show``
 
 
-def _stage_base(staged, root, base, allowed) -> bool:
+def _stage_base(staged, root, base, allowed, pin=None) -> bool:
     """The base commit's regular files in scope as raw blobs (no attributes or filters), sizes from
     the listing so nothing over a limit is read, read in batches. Complete?"""
     from agent_dev.adapters import scan_staging
 
-    listed, cut = _git(root, ["ls-tree", "-r", "-l", "-z", "--full-tree", base, "--", *allowed], LIST_LIMIT)
+    listed, cut = _git(root, ["ls-tree", "-r", "-l", "-z", "--full-tree", base, "--", *allowed], LIST_LIMIT, pin)
     wanted, total = [], 0
     for record in _records(listed):
         meta, _, path = record.partition("\t")
@@ -99,7 +107,7 @@ def _stage_base(staged, root, base, allowed) -> bool:
     for start in range(0, len(unique), BATCH):
         batch = unique[start : start + BATCH]
         expected = sum(size for _, size in batch)
-        data, too_big = _git(root, ["show", "--no-textconv", *(sha for sha, _ in batch)], expected + 1)
+        data, too_big = _git(root, ["show", "--no-textconv", *(sha for sha, _ in batch)], expected + 1, pin)
         if too_big or len(data) != expected:
             raise OSError("git show gave other bytes than listed")
         offset = 0
@@ -115,33 +123,50 @@ def _through_link(root, name) -> bool:
     return any((Path(root) / Path(*parts[:depth])).is_symlink() for depth in range(1, len(parts)))
 
 
-def _work_files(root, allowed) -> tuple[list, bool]:
-    listed, cut = _git(root, ["ls-files", "-co", "--exclude-standard", "-z", "--", *allowed], LIST_LIMIT)
+def _work_files(root, allowed, pin=None) -> tuple[list, bool]:
+    listed, cut = _git(root, ["ls-files", "-co", "--exclude-standard", "-z", "--", *allowed], LIST_LIMIT, pin)
     return sorted(dict.fromkeys(name for name in _records(listed) if _in_scope(name, allowed))), cut
 
 
 def _read_work(root, name):
-    """(bytes or None, reason) of one work file, never through a link, a FIFO or a device."""
+    """(bytes or None, reason) of one work file, never through a link, a FIFO or a device: the
+    folders on the way are walked without following a link (T-157), so one swapped for a link
+    after ``_through_link`` looked is not gone through either."""
     from agent_dev.adapters import scan_staging
-    from agent_dev.core.io import UnsafeFile, read_regular_file
 
     if _through_link(root, name):
         return None, "링크"
+    limit = scan_staging.FILE_LIMIT + 1
     try:
-        data = read_regular_file(Path(root) / name, scan_staging.FILE_LIMIT + 1)
-    except UnsafeFile as exc:
-        return None, {"link": "링크", "too_large": "큰 파일"}.get(exc.reason, "일반 파일 아님")
+        found = safe_write.open_regular(Path(root).resolve(), name)
+    except safe_write.LinkInPath:
+        return None, "링크"
     except FileNotFoundError:
         return None, ""  # deleted in the work tree: the base side has it
     except OSError:
         return None, "읽지 못한 파일"
+    if found is None:  # gone, a link or not a regular file: named as before
+        if safe_write.link_on_way(Path(root).resolve(), name):  # lstat below follows folder links
+            return None, "링크"
+        try:
+            kind = os.lstat(Path(root) / name).st_mode
+        except FileNotFoundError:
+            return None, ""
+        except OSError:
+            return None, "읽지 못한 파일"
+        return None, "링크" if stat.S_ISLNK(kind) else "일반 파일 아님"
+    stream, _ = found
+    with stream:
+        data = stream.read(limit + 1)
+    if len(data) > limit:
+        return None, "큰 파일"
     return data, ""
 
 
-def _stage_work(staged, root, allowed) -> bool:
+def _stage_work(staged, root, allowed, pin=None) -> bool:
     from agent_dev.adapters import scan_staging
 
-    names, cut = _work_files(root, allowed)
+    names, cut = _work_files(root, allowed, pin)
     for name in names:
         data, reason = _read_work(root, name)
         if data is not None:
@@ -192,15 +217,15 @@ def _stage_label(stages) -> str:
     return STAGE_LABELS.get(next(iter(stages)), "미커밋")
 
 
-def _changes(root, base, allowed):
+def _changes(root, base, allowed, pin=None):
     """The diff from ``base`` to the work tree: files from name-status, lines from a -U0 patch."""
     status, status_cut = _git(root, ["diff", "--no-ext-diff", "--name-status", "-z", "-M", base, "--", *allowed],
-                              LIST_LIMIT)  # fmt: skip
+                              LIST_LIMIT, pin)  # fmt: skip
     patch, diff_cut = _git(root, ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--text", "-M", "-U0",
-                                  base, "--", *allowed], DIFF_LIMIT)  # fmt: skip
+                                  base, "--", *allowed], DIFF_LIMIT, pin)  # fmt: skip
     changes = scan_compare.parse_diff(patch, scan_compare.parse_name_status(status))
     untracked, untracked_cut = _git(root, ["ls-files", "--others", "--exclude-standard", "-z", "--", *allowed],
-                                    LIST_LIMIT)  # fmt: skip
+                                    LIST_LIMIT, pin)  # fmt: skip
     changes.new_files.update(name for name in _records(untracked) if _in_scope(name, allowed))
     return changes, not (diff_cut or status_cut or untracked_cut)
 
@@ -209,8 +234,9 @@ def _fail(state, reason):
     return {"state": state, "reason": reason, "items": [], "counts": {}}
 
 
-def scan_module(root, binding, allowed, stages) -> dict:
-    """One module's classified findings (never raises; a failure is a result)."""
+def scan_module(root, binding, allowed, stages, pin=None) -> dict:
+    """One module's classified findings (never raises; a failure is a result). ``pin``: the
+    worktree's own Git folders (T-160 PR-3c), found when the review started."""
     from agent_dev.adapters import scan_staging, security_scan
 
     base = basis(binding)
@@ -221,15 +247,15 @@ def scan_module(root, binding, allowed, stages) -> dict:
         return _fail("비교 확인 필요", "이 모듈에 허용 경로가 없습니다.")
     try:
         with scan_staging.staging() as (base_staged, base_home), scan_staging.staging() as (work_staged, work_home):
-            base_whole = _stage_base(base_staged, root, base, allowed)
-            work_whole = _stage_work(work_staged, root, allowed)
+            base_whole = _stage_base(base_staged, root, base, allowed, pin)
+            work_whole = _stage_work(work_staged, root, allowed, pin)
             locations, forbidden = security_scan.boundary(root)
             before = security_scan.run(base_staged, base_home, locations=locations, forbidden=forbidden)
             after = security_scan.run(work_staged, work_home, locations=locations, forbidden=forbidden)
             for side in (before, after):
                 if side["state"] in ("실패", "미실행"):
                     return _fail(side["state"], side.get("reason", ""))
-            changes, diff_whole = _changes(root, base, allowed)
+            changes, diff_whole = _changes(root, base, allowed, pin)
             ignore_changed = any(PurePosixPath(p).name == ".gitignore" for p in changes.touched())
             why = [text for bad, text in (
                 (not (base_whole and work_whole), "파일 목록이 상한에 잘림"), (not diff_whole, "diff가 상한에 잘림"),
@@ -253,12 +279,12 @@ def scan_module(root, binding, allowed, stages) -> dict:
     }  # fmt: skip
 
 
-def _work_key(root, base, allowed, stages) -> str:
+def _work_key(root, base, allowed, stages, pin=None) -> str:
     """What the result depends on: base, work contents (bounded, no FIFO/link), stages, method, tool."""
     from agent_dev.adapters import security_scan
 
     scope = _scope(allowed)
-    names = _work_files(root, scope)[0] if scope else []
+    names = _work_files(root, scope, pin)[0] if scope else []
     files = []
     for name in names:
         data, reason = _read_work(root, name)
@@ -273,19 +299,19 @@ def _run(task_key, token, workspace, modules):
 
     result = {}
     try:
-        for module, (root, binding, allowed, stages) in modules.items():
+        for module, (root, binding, allowed, stages, pinned) in modules.items():
             target = f"{task_key}:{module}"
             try:
-                key = _work_key(root, basis(binding), allowed, stages)
+                key = _work_key(root, basis(binding), allowed, stages, pinned)
                 stored = security_scan.latest(workspace, "review", target, key)
             except Exception:  # noqa: BLE001
                 key, stored = "", None
             if stored is not None and not stored["stale"] and stored.get("state") in STORED:
                 result[module] = stored
                 continue
-            value = scan_module(root, binding, allowed, stages)
+            value = scan_module(root, binding, allowed, stages, pinned)
             try:
-                if key and _work_key(root, basis(binding), allowed, stages) != key:
+                if key and _work_key(root, basis(binding), allowed, stages, pinned) != key:
                     value = dict(value, state="비교 확인 필요", reason="검사 중 파일이 바뀌었습니다. 다시 검사해주세요.")
                 elif key and value["state"] in STORED:
                     security_scan.record(workspace, "review", target, key, value)
@@ -314,7 +340,7 @@ def start(context, workspace) -> dict:
         modules = {}
         for module in sorted(context.bindings):
             root, binding, allowed = context.binding(module)
-            modules[module] = (root, binding, allowed, _stages(collected, module))
+            modules[module] = (root, binding, allowed, _stages(collected, module), context.pins[module])
     except BaseException:
         with _lock:
             if _jobs.get(task_key, {}).get("token") == token:

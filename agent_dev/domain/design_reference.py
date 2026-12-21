@@ -147,7 +147,7 @@ def approval_ids(value):
         or len(set(map(str, value))) != len(value)
         or any(not isinstance(v, str) or not re.fullmatch(r"[0-9a-f]{64}", v) for v in value)
     ):
-        raise DomainError(ErrorCode.INVALID_INPUT, "approved_designs must list up to 50 approval ids.")
+        raise DomainError(ErrorCode.INVALID_INPUT, "approved_designs는 서로 다른 승인 ID(64자리 16진수) 50개 이하의 목록이어야 합니다.")
     return list(value)
 
 

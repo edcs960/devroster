@@ -47,7 +47,7 @@ UNREADABLE = (
 
 
 CHANGED = "미리 본 뒤 보낼 내용이나 모델이 바뀌었습니다. 다시 확인한 뒤 시작해주세요."
-MASKED = "등록된 비밀값이 들어 있습니다. 가려진 내용으로 저장해 새 버전을 만든 뒤 확정해주세요."
+MASKED = "등록된 비밀값이나 키로 보이는 내용이 들어 있습니다. 가려진 내용으로 저장해 새 버전을 만든 뒤 확정해주세요."
 PUBLIC_FIELDS = (
     "revision", "spec_revision", "spec_digest", "source", "provider", "model", "state",
     "confirmed_by", "confirmed_at", "digest", "created",

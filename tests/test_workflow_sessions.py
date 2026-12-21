@@ -9,7 +9,7 @@ import pytest
 
 from agent_dev.adapters.workflow_definitions import preset, roster_graph
 from agent_dev.domain import project_roles
-from agent_dev.domain.errors import DomainError
+from agent_dev.domain.errors import DomainError, ErrorCode
 from agent_dev.domain.workflow_graph import (
     WorkflowValidationError,
     execution_order,
@@ -95,13 +95,14 @@ def test_condition_and_merge_may_sit_inside_a_session():
     ],
 )
 def test_session_must_be_contiguous(middle):
-    with pytest.raises(DomainError, match="Session must be contiguous: analysis"):
+    with pytest.raises(DomainError, match="세션 단계는 이어져 있어야 합니다: analysis") as refused:
         normalize(chain(role("planner", "analysis"), middle, role("dba", "analysis")))
+    assert refused.value.code == ErrorCode.INVALID_INPUT
 
 
 @pytest.mark.parametrize("field", ["module", "provider", "model"])
 def test_session_nodes_share_runner_settings(field):
-    with pytest.raises(DomainError, match="Session nodes must share " + field):
+    with pytest.raises(DomainError, match="세션 단계는 같은 " + field + " 값을 써야 합니다"):
         normalize(
             chain(
                 role("planner", "analysis", **{field: "a"}), role("dba", "analysis", **{field: "b"})

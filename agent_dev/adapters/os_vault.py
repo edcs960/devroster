@@ -17,6 +17,8 @@ caller can fall back to its file.
 """
 
 import base64
+import contextlib
+import contextvars
 import os
 import re
 import secrets
@@ -41,6 +43,8 @@ RETRY_AFTER = 30.0
 
 _values: dict = {}
 _failed: dict = {}
+# Inside ``held_only()``: values come from this process's earlier reads only, never from the OS.
+_held_only = contextvars.ContextVar("held_only", default=False)
 
 
 class VaultError(Exception):
@@ -68,6 +72,17 @@ def _recall(kind, token):
 def _refused(kind, token):
     _failed[(kind, token)] = time.monotonic()
     return VaultError("unavailable")
+
+
+@contextlib.contextmanager
+def held_only():
+    """Within this block a value not read earlier in this process is unavailable at once: for
+    work that must not wait on a locked or slow keychain (writing an error to the log)."""
+    token = _held_only.set(True)
+    try:
+        yield
+    finally:
+        _held_only.reset(token)
 
 
 def forget_cache():
@@ -129,7 +144,10 @@ class Keychain:
             value = _recall(self.kind, token)
             if value is not None:
                 return value
-        result = self._run(["find-generic-password", "-s", SERVICE, "-a", token, "-w", *self.keychain])
+        try:
+            result = self._run(["find-generic-password", "-s", SERVICE, "-a", token, "-w", *self.keychain])
+        except VaultError:
+            raise _refused(self.kind, token) from None  # a timeout too: not asked again at once
         text = result.stdout.rstrip("\n")
         if result.returncode != 0 or not text.startswith(PREFIX):
             raise _refused(self.kind, token)
@@ -272,6 +290,10 @@ def reveal_value(entry):
     store = reader(entry["kind"]) if is_entry(entry) else None
     if store is None:
         raise VaultError("unavailable")
+    if _held_only.get():
+        if (store.kind, entry["token"]) not in _values:
+            raise VaultError("unavailable")
+        return _values[(store.kind, entry["token"])]
     return store.reveal(entry["token"])
 
 

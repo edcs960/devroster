@@ -229,7 +229,7 @@ def test_a_lost_heartbeat_after_the_result_adds_no_failure(tmp_path, monkeypatch
     def losing(self, resource, ttl=300, heartbeat_seconds=30, holder=None):
         with original(self, resource, ttl, heartbeat_seconds, holder) as grant:
             yield grant
-        raise DomainError(ErrorCode.LEASE_CONFLICT, "Heartbeat lost ownership.")
+        raise DomainError(ErrorCode.LEASE_CONFLICT, "작업 점유를 잃어 실행 신호를 갱신하지 못했습니다.")
 
     monkeypatch.setattr(ExecutionSafety, "lease", losing)
     state = drift_check.start(root, store.db, task, generator=fake(), wait=True)

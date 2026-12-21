@@ -11,6 +11,7 @@ from typing import NoReturn
 from agent_dev.adapters.state.sqlite.store import WorkflowRepository, identifier, validate_dag
 from agent_dev.adapters.studio_store import comment_rows
 from agent_dev.adapters.wording_changes import WORDING_RULE
+from agent_dev.domain import design_criteria
 from agent_dev.domain.content import canonical, digest, redact
 from agent_dev.domain.design_reference import DESIGNS_RULE
 from agent_dev.domain.errors import DomainError, ErrorCode
@@ -668,11 +669,17 @@ def _write_handoff(conn, db, bundle, prepared, key, wording=None):
         selection["plan_id"],
     )
     import_id = identifier()
+
+    def quoted(text):
+        # T-173: masked first, then quoted, so a heading, fence or comment in the user's text
+        # never ends or hides a handoff section, and a value over its lines is masked whole.
+        return "\n".join(f"> {line}".rstrip() for line in design_criteria.masked(text, tuple(repo.secrets)).split("\n"))
+
     content = (
         "## Scope\n"
-        + bundle["project"]["title"]
+        + quoted(bundle["project"]["title"])
         + "\n### Original brief\n"
-        + bundle["project"]["brief"]
+        + quoted(bundle["project"]["brief"])
         + "\n## Acceptance\n"
         + canonical(bundle["spec_payload"])
         + "\n## Constraints\nExplicit design and plan approval required. Registered module paths and verification gates only.\n"
@@ -704,7 +711,7 @@ def _write_handoff(conn, db, bundle, prepared, key, wording=None):
         )
         + canonical(bundle["mock_payload"])
     )
-    content = redact(content, repo.secrets)
+    content = design_criteria.masked(content, tuple(repo.secrets))  # T-192: joined values too
     conn.execute(
         "INSERT INTO design_documents VALUES(?,?,?,?,?,'user_review')",
         (design_id, project_id, 1, digest(content), content),

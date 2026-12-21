@@ -39,7 +39,7 @@ def gate(name, repo, marker):
     return {"name": name, "repository": repo, "command": [sys.executable, "-c", script]}
 
 
-def prepared(tmp_path, scope):
+def prepared(tmp_path, scope, ports=None):
     source, other = repository(tmp_path / "source"), repository(tmp_path / "other")
     marker = outside_repos(tmp_path) / "ran.txt"
     root = tmp_path / "app"
@@ -49,7 +49,8 @@ def prepared(tmp_path, scope):
     )
     runtime = WorkflowRuntime(root)
     verification = {
-        "commands": [gate("source_unit", "source", marker), gate("other_unit", "other", marker)],
+        "commands": [dict(gate("source_unit", "source", marker), **({"local_ports": ports} if ports else {})),
+                     gate("other_unit", "other", marker)],
         "required_gates": ["source_unit", "other_unit"],
     }
     if scope:
@@ -112,6 +113,27 @@ def test_default_scope_runs_every_gate(tmp_path):
     assert sorted(marker.read_text(encoding="utf-8").split()) == ["other_unit", "source_unit"]
 
 
+@pytest.mark.parametrize("node", [False, True])
+def test_a_gate_and_a_verification_node_get_the_commands_local_ports(tmp_path, monkeypatch, node):
+    """T-199: each gate's approved ports reach its own spec, and only its own."""
+    from agent_dev.adapters import gate_sandbox
+    from agent_dev.adapters.phase_catalog import SnapshotPhaseCatalog
+
+    real, specs = gate_sandbox.wrap, []
+    monkeypatch.setattr(gate_sandbox, "wrap", lambda command, spec, **k: specs.append(spec) or real(command, spec, **k))
+    runtime, _marker = prepared(tmp_path, None, ports=[5432])
+    assert runtime.store.snapshot("T")["resolved"]["local_ports_version"] == 1
+    assert runtime.execute("T", "run", runner=SourceOnly())["state"] == "verifying"
+    if node:
+        with runtime.safety.lease("task:T") as lease:
+            assert SnapshotPhaseCatalog(runtime.store, runtime.root).verify_node("T", [], lease)["passed"] is True
+    else:
+        assert runtime.execute("T", "verify", verify=True)["passed"]
+    gates = [s for s in specs if s.kind == "gate"]
+    assert sorted(s.local_ports for s in gates) == [(), (5432,)]
+    assert all(s.bind_refused == (5432,) for s in specs)
+
+
 def test_changed_repositories_counts_commits_edits_and_untracked_files(tmp_path):
     repo = repository(tmp_path / "repo")
     base = git(repo, "rev-parse", "HEAD")
@@ -155,9 +177,14 @@ def test_unknown_scope_is_rejected(tmp_path):
         ProjectSetup(root).save(value)
 
 
-def test_workflow_verification_node_uses_the_same_scope(tmp_path):
+def test_workflow_verification_node_uses_the_same_scope(tmp_path, monkeypatch):
+    from screen_port_checks import refuses_screens
+
+    from agent_dev.adapters import gate_sandbox
     from agent_dev.adapters.phase_catalog import SnapshotPhaseCatalog
 
+    real, specs = gate_sandbox.wrap, []
+    monkeypatch.setattr(gate_sandbox, "wrap", lambda command, spec, **k: specs.append(spec) or real(command, spec, **k))
     runtime, marker = prepared(tmp_path, "changed")
     assert runtime.execute("T", "run", runner=SourceOnly())["state"] == "verifying"
     with runtime.safety.lease("task:T") as lease:
@@ -168,3 +195,4 @@ def test_workflow_verification_node_uses_the_same_scope(tmp_path):
     assert gates["other_unit"]["exit_code"] is None
     assert gates["other_unit"]["evidence"].startswith("Skipped: repository 'other'")
     assert marker.read_text(encoding="utf-8").split() == ["source_unit"]
+    assert specs and all(refuses_screens(s) is None for s in specs)  # T-182 D24

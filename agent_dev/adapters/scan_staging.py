@@ -16,13 +16,12 @@ from __future__ import annotations
 
 import os
 import re
-import shutil
 import stat
-import tempfile
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from agent_dev.core.cli_home import run_folder
 from agent_dev.domain.sensitive_paths import secret_name
 
 FILE_LIMIT = 1024 * 1024
@@ -182,13 +181,12 @@ def _read(path: Path, staged: Staged) -> bytes | None:
 
 @contextmanager
 def staging():
-    """A private temporary folder with an empty home beside it, removed afterwards."""
+    """A private folder with an empty home beside the copy, removed afterwards. It is in
+    DevRoster's CLI folder (``cli/scan/<16 hex>``), not the temporary folder a role or another
+    task's Codex may write (T-159): the scan reads it again inside its isolation (``readable``)."""
     from agent_dev.core.io import private_directory
 
-    base = Path(tempfile.mkdtemp(prefix="devroster-scan-")).resolve()
-    try:
+    with run_folder("scan") as base:
         private_directory(base / "copy")
         private_directory(base / "home")
         yield Staged(base / "copy"), base / "home"
-    finally:
-        shutil.rmtree(base, ignore_errors=True)

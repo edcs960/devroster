@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 from test_budget_pause import runtime_with
 
-from agent_dev.adapters import execution_view
+from agent_dev.adapters import execution_view, safe_write
 from agent_dev.adapters.role_execution import capture, enforce
 from agent_dev.adapters.task_queries import TaskQueries
 from agent_dev.domain.contracts import PhaseResult
@@ -129,7 +129,7 @@ def test_structured_proposal_outside_scope_writes_nothing(tmp_path):
         {"path": "src/app.py", "content": "not a test"},
     ]
     with pytest.raises(DomainError) as error:
-        apply_structured(tmp_path, proposals, tests_policy)
+        apply_structured(tmp_path, proposals, tests_policy, write=safe_write.write)
     message = str(error.value)
     assert "수정 허용 경로 밖의 파일을 바꾸려 했습니다: src/app.py." in message
     assert "이 단계의 수정 허용 경로: tests." in message

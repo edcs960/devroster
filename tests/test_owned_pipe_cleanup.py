@@ -11,6 +11,8 @@ from process_helpers import alive, cleanup_record
 from agent_dev.adapters import pipe_ownership as ownership
 from agent_dev.adapters.bounded_process import run_bounded
 from agent_dev.adapters.process_group import _exited_pid
+from agent_dev.adapters.sandbox_evidence import with_evidence
+from agent_dev.domain.test_evidence import EVIDENCE_TEXT
 
 
 def child_source(record, closed):
@@ -99,6 +101,7 @@ def test_mac_does_not_signal_unproven_identity(monkeypatch, foreign, changed):
         def proc_signal_with_audittoken(self, *args):
             pytest.fail('unproven process signalled')
 
+    monkeypatch.setattr(ownership.sys, 'platform', 'darwin')  # the cleanup refuses other platforms
     monkeypatch.setattr(ownership, '_mac_library', lambda: Fake())
     versions=iter([(10,1),(10,2) if changed else (10,1)])
     monkeypatch.setattr(ownership,'_mac_identity',lambda *a: next(versions))
@@ -274,8 +277,10 @@ def test_verification_cleanup_failure_records_gate_and_continues(runtime, monkey
     rows = runtime.store.db.rows('SELECT gate,exit_code,evidence FROM verification_results')
     gates = {row['gate']: row for row in rows}
     assert gates['cleanup-error']['exit_code'] == expected_code
-    expected = 'Verification timeout.' if timeout else 'Verification process cleanup could not be proven.'
-    assert json.loads(gates['cleanup-error']['evidence'])['text'] == expected
+    expected = EVIDENCE_TEXT['timeout'] if timeout else EVIDENCE_TEXT['cleanup_unproven']
+    kept = json.loads(gates['cleanup-error']['evidence'])
+    # The fixed text keeps the gate's isolation line, when it ran isolated (T-200 D6), never a hint.
+    assert kept['text'] == with_evidence(expected, kept.get('isolation'), False)
     assert gates['next']['exit_code'] == 0
     assert 'next-gate-ran' in json.loads(gates['next']['evidence'])['text']
     assert runtime.store.db.rows('SELECT state FROM verification_runs') == [{'state': 'failed'}]

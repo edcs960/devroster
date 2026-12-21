@@ -9,6 +9,7 @@ from agent_dev.adapters.cli_sandbox import CliSandboxRefused
 from agent_dev.domain.api_retry import MIN_TRY
 from agent_dev.domain.contracts import PhaseRequest, PhaseResult, ToolConnection
 from agent_dev.domain.errors import DomainError, ErrorCode
+from agent_dev.domain.honeytoken import HoneytokenTripped, collected
 from agent_dev.ports.workflow import RunnerPort
 
 
@@ -63,6 +64,28 @@ class CapabilityRunnerRegistry:
                                  {"provider": candidate.connection.connection_id, "purpose": purpose, "node": request.phase_id})  # fmt: skip
             except (DomainError, sqlite3.Error, OSError):
                 pass  # the phase's live log carries the same line
+
+    def _note(self, candidate, request, purpose, error=None, seen=()):
+        """The call's events: its isolation, decoy detections (the masked fields only, never the
+        value; ``seen``: values masked in what was sent, the call went on) and a conversation the
+        decoy registry voided (T-143 ⑧⑩)."""
+        self._note_isolation(candidate, request, purpose)
+        repository = getattr(self.safety, "repository", None)
+        voided = getattr(candidate.runner, "resume_voided", False) is True
+        if voided:
+            candidate.runner.resume_voided = False
+        rows = [("HoneytokenTripped", fields) for fields in seen]
+        rows += [("HoneytokenTripped", error.fields())] if isinstance(error, HoneytokenTripped) else []
+        rows += [("ResumeSessionIgnored", {"reason": "honeytoken"})] if voided else []
+        if repository is None:
+            return
+        for kind, fields in rows:
+            try:  # ExecutionBlocked(kind) and the registry's voided list stay when this fails
+                repository.event(request.task.task_id, kind, {
+                    "provider": candidate.connection.connection_id, "node": request.phase_id, "purpose": purpose, **fields})  # fmt: skip
+            except (DomainError, sqlite3.Error, OSError):
+                pass
+
     def execute(self, request: PhaseRequest) -> PhaseResult:
         import json
 
@@ -132,10 +155,15 @@ class CapabilityRunnerRegistry:
                     call = replace(request, timeout_seconds=max(1, int(left)))
                 called = True
                 try:
-                    try:
-                        result = self._execute_node(candidate.runner, call, node)
-                    finally:  # failed runs too (a login refused inside the isolation, a timeout)
-                        self._note_isolation(candidate, request, "phase")
+                    error = None
+                    with collected() as seen:
+                        try:
+                            result = self._execute_node(candidate.runner, call, node)
+                        except DomainError as exc:
+                            error = exc
+                            raise
+                        finally:  # failed runs too (a login refused inside the isolation, a timeout)
+                            self._note(candidate, request, "phase", error, seen)
                     return result
                 except DomainError as exc:
                     last = exc
@@ -206,12 +234,17 @@ class CapabilityRunnerRegistry:
                 context=json.dumps(reviewed),
             )
             try:
-                try:
-                    response = candidate.runner.execute(review)
-                finally:
-                    self._note_isolation(candidate, request, "cross_check")
+                error = None
+                with collected() as seen:
+                    try:
+                        response = candidate.runner.execute(review)
+                    except DomainError as exc:
+                        error = exc
+                        raise
+                    finally:
+                        self._note(candidate, request, "cross_check", error, seen)
             except DomainError as exc:
-                if required or str(exc) in {"SKILLS_CHANGED", "SKILL_UNAVAILABLE"} or isinstance(exc, CliSandboxRefused):
+                if required or str(exc) in {"SKILLS_CHANGED", "SKILL_UNAVAILABLE", "READY_RUN_LIMIT"} or isinstance(exc, (CliSandboxRefused, HoneytokenTripped)):
                     raise  # a skill lock stop is never an optional review's error (T-113)
                 return {
                     "state": "error",

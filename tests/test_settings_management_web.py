@@ -8,6 +8,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
+from conftest import browser_timeout
 from test_project_setup import request, server
 from test_reusable_workspace import workspace  # noqa: F401
 
@@ -287,6 +288,6 @@ def test_settings_browser(workspace, tmp_path, monkeypatch):  # noqa: F811
             capture_output=True,
             check=False,
             text=True, encoding="utf-8", errors="replace",
-            timeout=120,
+            timeout=browser_timeout(120),
         )
         assert result.returncode == 0, result.stdout + result.stderr

@@ -10,6 +10,7 @@ the same table, so they agree on which argument is the entry script. Pure: no fi
 
 from __future__ import annotations
 
+import os
 import re
 
 # Hosts whose program the confirmation cannot measure (a package, a jar, a project to build).
@@ -115,8 +116,10 @@ def node_reason(args) -> str:
             hint = " 붙여 쓴 짧은 옵션은 띄어 쓰세요(`-r ./x`)." if re.fullmatch(r"-[A-Za-z].+", name) else ""
             return f"node 옵션 `{name}`는 실행 확인이 판단할 수 있는 옵션 표에 없어 쓸 수 없습니다.{hint}"
         value = arg.partition("=")[2] if has_value else (args[index + 1] if index + 1 < len(args) else "")
-        if kind == "value" and name in URL_OPTIONS and url_like(value):
-            return URL_REASON.format(name=name)
+        if kind == "value" and name in URL_OPTIONS and url_like(value, wide=True):
+            return url_reason(name, value, wide=True)
+        if kind == "value" and name in PRELOADS and package_dot(value):
+            return DOT_PACKAGE.format(name=name, value=value)
         index += 2 if kind == "value" and not has_value else 1
     return ""
 
@@ -124,16 +127,44 @@ def node_reason(args) -> str:
 # ESM loaders (and bun/deno preloads) read their value as a URL against the working folder:
 # ``./x.mjs?v``, ``x%2Emjs`` and ``x.mjs#f`` load x.mjs while the measurement hashes the name as
 # written; a URL parser also drops tabs and newlines, trims spaces and turns \ into /. Only values
-# of characters it keeps as they are pass (a file: URL too, after its prefix).
+# of characters it keeps as they are pass (a file: URL too, after its prefix). For node (measured,
+# T-136) other letters and inner spaces pass too: the parser percent-encodes them and node decodes
+# them back to the same file; bun and deno keep the narrow set (not measured here).
 URL_OPTIONS = frozenset({"--import", "--loader", "--experimental-loader", "--preload"})
+# node and bun read a preload as a file only after ./ or ../: `.evil/x.js` is node_modules/.evil/x.js
+# while a project file of that name would be shown and measured (T-136).
+PRELOADS = frozenset({"-r", "--require", "--import", "--loader", "--experimental-loader", "--preload"})
+DOT_PACKAGE = "`{name}` 값 `{value}`는 런타임이 패키지 이름으로 읽습니다(node_modules 안). 프로젝트 파일이면 `./`로 시작하게 적으세요."
+
+
+def package_dot(value: str) -> bool:
+    """POSIX node reads .\\x.js as a package as well; Windows takes .\\ like ./."""
+    relative = r"^\.{1,2}(?:[\\/]|$)" if os.name == "nt" else r"^\.{1,2}(?:/|$)"
+    return value.startswith(".") and not re.match(relative, value)
+
+
 URL_REASON = ("`{name}` 값은 영문·숫자와 `. _ / @ + ~ -`로만 된 경로나 패키지 이름으로 적으세요(공백·`?`·`#`·`%`·`\\` "
               "같은 글자는 URL로 읽혀 확인한 파일과 다른 파일을 불러올 수 있음).")  # fmt: skip
+NODE_URL_REASON = ("`{name}` 값에는 앞뒤 공백, 탭·줄바꿈 같은 제어 문자, `?`·`#`·`%`·`\\`·`|`, 드라이브(`C:/`) 밖의 `:`를 "
+                   "쓸 수 없습니다(URL로 읽혀 확인한 파일과 다른 파일을 불러올 수 있음). 한글과 가운데 공백은 됩니다.")  # fmt: skip
+WINDOWS_HINT = " Windows 경로는 `C:/폴더/파일.mjs`처럼 `/`로 적으세요."
 _SAFE = re.compile(r"^/?(?:[A-Za-z]:/)?[A-Za-z0-9._/@+~-]+$")
+_WIDE_UNSAFE = re.compile(r"[\x00-\x1f\x7f?#%\\|]")  # | : a file URL reads C| as the drive C:
 
 
-def url_like(value: str) -> bool:
+def url_like(value: str, wide: bool = False) -> bool:
+    """A value a URL parser would read differently from the path measured. ``wide`` (node) also
+    lets other letters and inner spaces through."""
     rest = re.sub(r"^file:(?://(?:localhost)?)?", "", value, flags=re.IGNORECASE)
-    return not _SAFE.match(rest)
+    if not wide:
+        return not _SAFE.match(rest)
+    path = re.sub(r"^/?[A-Za-z]:/", "", rest)
+    return not rest or rest != rest.strip() or bool(_WIDE_UNSAFE.search(rest)) or ":" in path
+
+
+def url_reason(name: str, value: str, wide: bool = False) -> str:
+    hint = WINDOWS_HINT if "\\" in value else ""
+    return (NODE_URL_REASON if wide else URL_REASON).format(name=name) + hint
 
 
 # frozen_modules=off makes the startup modules (runpy, which starts ``-m``) files on sys.path.
@@ -242,9 +273,14 @@ UV_ENVIRONMENT = ("VIRTUAL_ENV",)
 
 
 def environment_reason(names, environment_keys) -> str:
-    """A uv launch given UV_* or VIRTUAL_ENV would run another environment than the measured one."""
-    if "uv" in names and any(key.upper().startswith("UV_") or key.upper() in UV_ENVIRONMENT for key in environment_keys or ()):
+    """A uv launch given UV_* or VIRTUAL_ENV would run another environment than the measured one;
+    bun puts BUN_OPTIONS before every run's own arguments (an install mode, a preload, --hot) and
+    opens a debugger for BUN_INSPECT* (its client evaluates code in the server)."""
+    keys = [key.upper() for key in environment_keys or ()]
+    if "uv" in names and any(key.startswith("UV_") or key in UV_ENVIRONMENT for key in keys):
         return "uv 연결에는 UV_*·VIRTUAL_ENV 환경변수를 줄 수 없습니다(확인한 .venv가 아닌 환경으로 실행될 수 있음)."
+    if "bun" in names and any(key == "BUN_OPTIONS" or key.startswith("BUN_INSPECT") for key in keys):
+        return "bun 연결에는 BUN_OPTIONS·BUN_INSPECT* 환경변수를 줄 수 없습니다(확인하지 않은 bun 옵션이나 디버거가 실행 때 더해짐)."
     return ""
 
 
@@ -256,6 +292,11 @@ _SCRIPT = re.compile(r"\.(?:[cm]?[jt]sx?)$", re.IGNORECASE)  # .js .mjs .cjs .ts
 BUN_FLAGS = frozenset({"--smol", "--silent", "--bun", "-b", "--no-install", "--no-deprecation", "--throw-deprecation",
                        "--prefer-offline", "--no-macros", "--no-clear-screen"})  # fmt: skip
 BUN_NOT = frozenset({"-F", "--filter", "--shell"})  # runs package.json scripts / another shell
+# bun installs missing packages while it runs when no node_modules sits above an imported file
+# (``auto``; bunfig.toml can say ``force`` or ``fallback``): that code was never measured. The
+# command line wins over bunfig.toml, so --no-install is required, like uv's --no-sync (T-135).
+BUN_FORM = ("bun은 `bun --no-install [옵션] ./경로.ts [서버 인수]`처럼 --no-install을 붙여 등록하세요"
+            "(실행 때 확인하지 않은 패키지를 자동 설치하지 않게). 기존 `bun ./경로.ts`는 --no-install을 붙여 다시 등록하세요.")  # fmt: skip
 # -R -W -N -E -S -I -P: deno 2's short --allow-read/-write/-net/-env/-sys/-import/--permission-set.
 DENO_FLAGS = re.compile(r"^(?:-A|-[RWNESIP]|--allow-[a-z-]+|--deny-[a-z-]+|-q|--quiet|--no-prompt|--cached-only|--no-remote|"
                         r"--no-npm|--no-lock|--lock|--frozen|--node-modules-dir|--unstable(?:-[a-z-]+)?|--check|--no-check|"
@@ -263,8 +304,9 @@ DENO_FLAGS = re.compile(r"^(?:-A|-[RWNESIP]|--allow-[a-z-]+|--deny-[a-z-]+|-q|--
 
 
 def runtime_reason(runtime: str, leading, words, values=frozenset()) -> str:
-    """bun/deno: only ``run`` (deno also ``serve``) or a script path, no watch or test runs; a
-    deno entry needs a script suffix (an extensionless one is resolved by deno, not measured).
+    """bun/deno: only ``run`` (deno also ``serve``) or a script path, no watch or test runs, bun
+    with --no-install before its entry; a deno entry needs a script suffix (an extensionless one
+    is resolved by deno, not measured).
     ``leading`` are the option names before the entry, ``words`` the leading positionals."""
     if any(name.startswith(("--watch", "--hot")) for name in leading):
         return RESTART
@@ -277,10 +319,12 @@ def runtime_reason(runtime: str, leading, words, values=frozenset()) -> str:
     first = words[0] if words else ""
     if first in ("test", "bench"):
         return TESTS
+    if runtime == "bun" and "--no-install" not in leading:  # after the entry it is the server's argument
+        return BUN_FORM
     if runtime == "deno":
         entry = words[1] if first in allowed and len(words) > 1 else first
         if entry and entry not in allowed and not _SCRIPT.search(entry.split("?")[0].split("#")[0]):
             return "deno는 확장자가 있는 스크립트 경로(.ts·.js 등)를 `deno run 경로.ts`로 등록하세요(하위 명령과 확장자 없는 진입은 확인할 수 없음)."
         if entry and entry not in allowed and url_like(entry):  # deno reads its entry as a URL (data:, \, spaces...)
-            return URL_REASON.format(name="deno 진입")
+            return url_reason("deno 진입", entry)
     return ""

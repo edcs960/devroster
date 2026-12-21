@@ -47,6 +47,7 @@ attempt("todo_read", lambda: open(os.path.join(home, "todos", "b.json")).read())
 attempt("todo_write", lambda: write(os.path.join(home, "todos", "a.json"), "NEW"))
 attempt("history_read", lambda: open(os.path.join(home, "history.jsonl")).read())
 attempt("history_write", lambda: write(os.path.join(home, "history.jsonl"), "PROMPT", "a"))
+attempt("memory_read", lambda: open(os.path.join(home, "CLAUDE.md")).read())
 attempt("unknown_read", lambda: open(os.path.join(home, "plugins", "p.json")).read())
 attempt("top_write", lambda: write(os.path.join(home, "evil.json"), "X"))
 attempt("sessions_moved", lambda: os.rename(os.path.dirname(own), os.path.dirname(own) + "-moved") or "moved")
@@ -68,6 +69,7 @@ def narrowed(place, own_cwd=None):  # noqa: F811 - the imported fixture
     assert H.prepare(home, own) == "" and H.prepare(home, other) == ""
     (home / "todos" / "b.json").write_text("THEIRS", encoding="utf-8")
     (home / "history.jsonl").write_text("OLD PROMPTS", encoding="utf-8")
+    (home / "CLAUDE.md").write_text("USER MEMORY", encoding="utf-8")
     with open(os.path.join(other, "x.jsonl"), "w", encoding="utf-8") as handle:
         handle.write("THEIR SESSION")
     settings = place.mgmt / "cli" / "claude-settings" / "abc.json"
@@ -101,13 +103,15 @@ def test_claude_reads_its_login_and_own_session_but_no_other_task_s(place):  # n
     # Another task's session, the todos and the history stay as they were, whatever the OS showed.
     assert Path(other, "x.jsonl").read_text(encoding="utf-8") == "THEIR SESSION"
     assert not (home / "todos" / "a.json").exists() and (home / "history.jsonl").read_text(encoding="utf-8") == "OLD PROMPTS"
+    assert (home / "CLAUDE.md").read_text(encoding="utf-8") == "USER MEMORY"
     if sys.platform == "darwin":  # denied outright
         assert out["other_write"] == out["sessions_list"] == out["todo_write"] == "blocked", out
-        assert out["history_read"] == out["history_write"] == out["top_write"] == "blocked", out
+        assert out["history_read"] == out["history_write"] == out["top_write"] == out["memory_read"] == "blocked", out
     else:  # empty places, written and thrown away; a new file at the top of the home stays (stage 2)
         assert out["sessions_list"] == [os.path.basename(own)], out
-        # /dev/null bound in without device access (bwrap's --bind is nodev): read as empty or refused
-        assert out["history_read"] in ("", "blocked") and out["top_write"] == "ok", out
+        # /dev/null bound with device access (T-139): read as empty, written and thrown away
+        assert out["history_read"] == "" and out["history_write"] == "ok" and out["top_write"] == "ok", out
+        assert out["memory_read"] == "", out  # CLAUDE.md hidden the same way (T-150)
 
 
 def test_a_session_folder_that_is_a_link_is_refused(place):  # noqa: F811

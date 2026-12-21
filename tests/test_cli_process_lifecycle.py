@@ -537,7 +537,10 @@ def test_codex_never_leaves_its_answer_file_behind(tmp_path, monkeypatch):
     with pytest.raises(RuntimeError):
         runner.run(Task.from_dict({"id": "T", "title": "x"}), AgentConfig("dev", "dev", "", True, ""),
                    PipelineStep(step_id, step_id, "out", "prompt"), "prompt")  # fmt: skip
+    from agent_dev.core.cli_home import app_home
+
     assert not list(Path(tempfile.gettempdir()).glob(f"*-{step_id}-codex-output.md"))
+    assert not list((app_home() / "cli" / "codex-output").iterdir())  # the run folder is gone (T-157)
 
 
 @windows
@@ -569,3 +572,161 @@ def test_windows_pins_a_cmd_cli_from_an_absolute_path_entry(tmp_path, monkeypatc
     assert pin_executable(["fakecli"], None)[0].lower() == str(tools / "fakecli.cmd").lower()
     with pytest.raises(DomainError):
         pin_executable(["C:fakecli"], None)  # drive-relative: resolved against a current folder
+
+
+@pytest.mark.skipif(os.name == "nt", reason="parent mode is POSIX")
+def test_a_sitecustomize_on_the_command_s_pythonpath_does_not_run_in_the_supervisor(tmp_path):
+    """The supervisor is given the command's environment; its own Python ignores PYTHONPATH (T-137)."""
+    from agent_dev.adapters.bounded_process import SUPERVISOR, supervisor_python
+
+    evil, marker = tmp_path / "worktree", tmp_path / "ran"
+    evil.mkdir()
+    (evil / "sitecustomize.py").write_text(f"open({str(marker)!r}, 'a').write('x')\n", encoding="utf-8")
+    env = {"PYTHONPATH": str(evil), "PATH": "/usr/bin:/bin"}
+    tail = ["--parent", str(os.getpid()), "--", "/bin/sh", "-c", "exit 0"]
+    subprocess.run([sys.executable, str(SUPERVISOR), *tail], env=env, timeout=30, check=False)
+    assert marker.exists()  # the check itself works: a plain start runs it
+    marker.unlink()
+    done = subprocess.run([*supervisor_python(), *tail], env=env, timeout=30, check=False)
+    assert done.returncode == 0 and not marker.exists()
+
+
+def test_every_supervisor_starts_through_supervisor_python():
+    """No launch site builds its own `python process_guard.py` (T-137), and every argv this Python
+    starts (a list literal holding sys.executable, however it is split over lines) ignores the
+    command's PYTHONPATH with -E or -I, except the bubblewrap probe that runs only `pass` (T-148)."""
+    import ast
+
+    root = Path(__file__).resolve().parents[1] / "agent_dev"
+    found, starts = [], []
+    for path in root.rglob("*.py"):
+        text = path.read_text(encoding="utf-8")
+        if path.name != "bounded_process.py" and ("process_guard.__file__" in text or 'with_name("process_guard.py")' in text):
+            found.append(str(path.relative_to(root)))
+        for node in ast.walk(ast.parse(text)):
+            if not isinstance(node, ast.List):
+                continue
+            parts = [ast.unparse(item) for item in node.elts]
+            if "sys.executable" not in parts:
+                continue
+            words = {item.value for item in node.elts if isinstance(item, ast.Constant)}
+            if not words & {"-E", "-I"} and not ({"-c", "pass"} <= words and "__file__" not in parts):
+                starts.append(f"{path.relative_to(root)}:{node.lineno}")
+    assert found == [] and starts == []
+
+
+def test_the_module_bootstrap_puts_the_package_folder_once_after_the_standard_library(tmp_path):
+    from agent_dev.adapters.bounded_process import _RUN_MODULE
+
+    (tmp_path / "probe.py").write_text("import json, sys; print(json.dumps(sys.path))\n", encoding="utf-8")
+    run = subprocess.run([sys.executable, "-I", "-c", _RUN_MODULE, str(tmp_path), "probe"], capture_output=True,
+                         text=True, timeout=30, check=True)  # fmt: skip
+    path = json.loads(run.stdout)
+    import site
+
+    stdlib = os.path.dirname(os.__file__)
+    known = {os.path.normcase(os.path.realpath(p)) for p in site.getsitepackages()}
+    sites = [i for i, entry in enumerate(path) if os.path.normcase(os.path.realpath(entry)) in known]
+    assert path.count(str(tmp_path)) == 1 and path.index(stdlib) < path.index(str(tmp_path))
+    assert not sites or path.index(str(tmp_path)) < sites[0]
+    # A folder already on the path (a wheel's site-packages) is not added again: `site` prints sys.path.
+    again = subprocess.run([sys.executable, "-I", "-c", _RUN_MODULE, stdlib, "site"], capture_output=True, text=True,
+                           timeout=30, check=True)  # fmt: skip
+    assert again.stdout.splitlines().count(f"    {stdlib!r},") == 1, again.stdout
+
+
+def test_a_package_folder_already_after_the_site_folders_is_still_put_first(tmp_path):
+    """Another copy reached through an earlier site folder (another checkout's .pth) must not win (T-148)."""
+    import site
+
+    from agent_dev.adapters.bounded_process import _RUN_MODULE
+
+    mine, other = tmp_path / "mine", tmp_path / "other"
+    for folder, label in ((mine, "mine"), (other, "other")):
+        (folder / "devroster_probe_pkg").mkdir(parents=True)
+        (folder / "devroster_probe_pkg" / "__init__.py").write_text(f"WHO = {label!r}\n", encoding="utf-8")
+        (folder / "devroster_probe_pkg" / "__main__.py").write_text("from devroster_probe_pkg import WHO\nprint(WHO)\n", encoding="utf-8")
+    first_site = next(iter(site.getsitepackages()))
+    # The bootstrap sees sys.path = [stdlib..., <site>, ..., other, mine]: put both after the site folder.
+    code = (f"import sys; sys.path[:] = [p for p in sys.path if p not in ({str(mine)!r}, {str(other)!r})]"
+            f" + [{str(other)!r}, {str(mine)!r}]; exec({_RUN_MODULE!r})")  # fmt: skip
+    run = subprocess.run([sys.executable, "-I", "-c", code, str(mine), "devroster_probe_pkg"], capture_output=True,
+                         text=True, timeout=30, check=False)  # fmt: skip
+    assert run.stdout.strip() == "mine", (run.stdout, run.stderr, first_site)
+
+
+@posix
+@pytest.mark.parametrize("kind", ["fifo", "link", "large", "regular", "none"])
+@pytest.mark.parametrize("returncode", [0, 1])
+def test_codex_answer_file_is_its_own_and_never_followed_or_waited_on(tmp_path, monkeypatch, kind, returncode):
+    """T-157: the answer file is in DevRoster's own CLI folder (not the temporary folder every Codex
+    sandbox may write); a FIFO, a link or an oversized file there is never waited on or followed."""
+    from cli_fakes import route_runs
+
+    from agent_dev.core.cli_home import app_home
+    from agent_dev.core.models import AgentConfig, PipelineStep, Task
+    from agent_dev.runners import common
+    from agent_dev.runners.codex_cli import CodexCliRunner
+    from agent_dev.runners.common import CliRunFailed
+
+    outside = tmp_path / "outside.txt"
+    outside.write_text("OUTSIDE-ANSWER", encoding="utf-8")
+    monkeypatch.setattr(common, "ANSWER_LIMIT", 16)
+    seen = []
+
+    class Fake:
+        pid = 4242
+
+        def __init__(self, command, **kwargs):
+            self.returncode = returncode
+            answer = Path(command[command.index("--output-last-message") + 1])
+            seen.append(answer)
+            if kind == "fifo":
+                os.mkfifo(answer)
+            elif kind == "link":
+                answer.symlink_to(outside)
+            elif kind == "large":
+                answer.write_text("x" * 100, encoding="utf-8")
+            elif kind == "regular":
+                answer.write_text("the answer", encoding="utf-8")
+
+        def communicate(self, **kwargs):
+            return "stdout text", "err"
+
+    route_runs(monkeypatch, Fake)
+    monkeypatch.setattr(CodexCliRunner, "ensure_required_mcp_servers", lambda self, step: None)
+    runner = CodexCliRunner({"workspace_path": str(tmp_path), "process_registry_path": str(tmp_path / "r.json")})
+    def run():  # in a thread with a time limit: a read that waits on the FIFO fails, never hangs
+        import threading
+
+        outcome = {}
+
+        def target():
+            try:
+                outcome["value"] = runner.run(Task.from_dict({"id": "T", "title": "x"}), AgentConfig("dev", "dev", "", True, ""),
+                                              PipelineStep("s", "s", "out", "prompt"), "prompt")  # fmt: skip
+            except BaseException as error:  # noqa: BLE001 -- raised again in the test thread
+                outcome["error"] = error
+
+        worker = threading.Thread(target=target, daemon=True)
+        worker.start()
+        worker.join(15)
+        if worker.is_alive():
+            os.close(os.open(seen[0], os.O_WRONLY | os.O_NONBLOCK))  # let the hung read go
+            worker.join(5)
+            pytest.fail("the answer file was waited on")
+        if "error" in outcome:
+            raise outcome["error"]
+        return outcome["value"]
+
+    if returncode:
+        with pytest.raises(CliRunFailed) as failed:
+            run()
+        assert "OUTSIDE-ANSWER" not in str(failed.value)
+    elif kind in {"fifo", "link", "large"}:
+        with pytest.raises(DomainError, match="마지막 답 파일"):
+            run()
+    else:
+        assert run() == {"regular": "the answer", "none": "stdout text"}[kind]
+    assert seen and seen[0].parent.parent == app_home() / "cli" / "codex-output"
+    assert not seen[0].parent.exists()  # removed afterwards

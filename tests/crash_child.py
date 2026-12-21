@@ -164,6 +164,65 @@ elif entry == "clock":
         reach(scenario["point"])
 elif entry == "snapshot":
     runtime.store.create_snapshot(task, runtime.resolve_snapshot(task))
+elif entry == "ready-run":  # T-172: the point is the loop's injected memory check or the n-th runner call
+    from agent_dev.adapters import ready_run_loop
+    from agent_dev.domain.contracts import PhaseResult
+
+    seen = {"ready_memory": 0, "ready_runner": 0, "ready_drift_before": 0, "ready_drift_after": 0, "ready_drift_usage": 0}
+
+    def counted(point):
+        seen[point] += 1
+        if scenario.get("point") == point and seen[point] == scenario.get("at", 2):
+            reach(point)
+
+    if scenario.get("drift"):  # the test process patches the same way (test_ready_runs.drifted)
+        import agent_dev.adapters.studio_generation as generation
+        from agent_dev.adapters import drift_check, ready_run_spend
+        from agent_dev.adapters.state.sqlite.store import WorkflowRepository
+
+        def reviewer(kind, data, provider, model, workdir, grant):
+            with (crash / "drift-calls.log").open("a", encoding="utf-8") as log:
+                log.write(provider + "\n")
+            grant["usage_sink"](provider, model or "reviewer-model", {"input_tokens": 5, "output_tokens": 5})
+            if scenario.get("drift_fails"):
+                raise OSError("reviewer")
+            return {"findings": []}
+
+        drift_check.requirements = lambda db, task_id: [scenario["drift"]]
+        drift_check.reviewer = lambda config_root, developer, trust=None: ("claude_cli", "", {})
+        generation.cli_generate = reviewer
+        ready_run_spend.drift_candidates = lambda root: [{"provider": "claude_cli", "model": ""}]
+        after_verification, event = drift_check.after_verification, WorkflowRepository.event
+
+        def checked(*args, **kwargs):
+            counted("ready_drift_before")
+            result = after_verification(*args, **kwargs)
+            counted("ready_drift_after")
+            return result
+
+        def recorded(self, aggregate_id, kind, payload):
+            if kind == "AICallUsage" and isinstance(payload, dict) and payload.get("purpose") == "drift":
+                counted("ready_drift_usage")
+            return event(self, aggregate_id, kind, payload)
+
+        drift_check.after_verification = checked
+        WorkflowRepository.event = recorded
+
+    def memory():
+        counted("ready_memory")
+        return {"state": "ok", "free_percent": 50, "pressure": "normal"}
+
+    class Priced(harness.Runner):
+        def execute(self, request):
+            super().execute(request)
+            return PhaseResult(harness.PASS, provider="codex_cli", usage={"input_tokens": 600_000, "output_tokens": 400_000},
+                               selection={"model": "gpt-x", "effort": "medium", "reason": "test"})  # fmt: skip
+
+        def wrote(self, phase_id):
+            counted("ready_runner")
+
+    ready_run_loop.run(runtime, scenario["plan"], scenario["digest"], scenario["limit"], actor="t", request_id=request,
+                       runner=Priced(crash, scenario.get("writes")), memory=memory, clock=runtime.store.clock)  # fmt: skip
 else:
     raise SystemExit(f"unknown entry {entry}")
 sys.exit(0)

@@ -7,11 +7,13 @@ from importlib.resources import files
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
+from agent_dev.adapters import resume_notes
 from agent_dev.adapters.workflow_definitions import WorkflowDefinitions
 from agent_dev.domain.errors import DomainError, ErrorCode
 from agent_dev.domain.role_policy import ROLES
 from agent_dev.domain.workflow_graph import WorkflowValidationError
-from agent_dev.ui.shared_assets import NAVIGATION_ASSETS, shared_asset_name
+from agent_dev.ui.responses import CSP
+from agent_dev.ui.shared_assets import NAVIGATION_ASSETS, shared_asset_name, with_integrity
 
 ASSETS = {
     "/workflows": ("workflows.html", "text/html"),
@@ -66,6 +68,8 @@ class WorkflowWeb:
     def send(handler, data, kind="application/json", status=200):
         if kind == "application/json":
             data = json.dumps(data, ensure_ascii=False).encode()
+        elif kind == "text/html":
+            data = with_integrity(data)
         handler.send_response(status)
         for key, value in {
             "Content-Type": kind + "; charset=utf-8",
@@ -73,7 +77,8 @@ class WorkflowWeb:
             "Cache-Control": "no-store",
             "X-Content-Type-Options": "nosniff",
             "Referrer-Policy": "no-referrer",
-            "Content-Security-Policy": "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+            "Content-Security-Policy": CSP,
+            "Cross-Origin-Opener-Policy": "same-origin",  # T-182 D20 ②
         }.items():
             handler.send_header(key, value)
         handler.end_headers()
@@ -89,7 +94,7 @@ class WorkflowWeb:
                 or handler.headers.get("Origin", "http://" + host) != "http://" + host
                 or handler.headers.get("Sec-Fetch-Site", "") not in {"", "none", "same-origin"}
             ):
-                raise DomainError(ErrorCode.AUTH_REQUIRED, "Loopback same-origin access required.")
+                raise DomainError(ErrorCode.AUTH_REQUIRED, "같은 로컬 주소에서 접근해주세요.")
             if handler.command == "GET":
                 shared = shared_asset_name(parsed.path)
                 if shared is not None:
@@ -151,12 +156,12 @@ class WorkflowWeb:
                 self.send(handler, {"error": "METHOD_NOT_ALLOWED"}, status=405)
                 return
             if not hmac.compare_digest(handler.headers.get("X-Workflow-Token", ""), self.token):
-                raise DomainError(ErrorCode.AUTH_REQUIRED, "Workflow CSRF token required.")
+                raise DomainError(ErrorCode.AUTH_REQUIRED, "화면을 새로고침한 뒤 다시 시도해주세요.")
             if handler.headers.get("Content-Type", "").split(";")[0] != "application/json":
-                raise DomainError(ErrorCode.INVALID_INPUT, "JSON content type required.")
+                raise DomainError(ErrorCode.INVALID_INPUT, "JSON 요청이 필요합니다.")
             size = int(handler.headers.get("Content-Length", "0"))
             if not 0 < size <= 1_000_000:
-                raise DomainError(ErrorCode.INVALID_INPUT, "Workflow JSON exceeds 1MB or is empty.")
+                raise DomainError(ErrorCode.INVALID_INPUT, "Workflow JSON이 비었거나 1MB를 넘습니다.")
 
             def unique(pairs):
                 result = {}
@@ -168,7 +173,7 @@ class WorkflowWeb:
 
             body = json.loads(handler.rfile.read(size), object_pairs_hook=unique)
             if not isinstance(body, dict):
-                raise DomainError(ErrorCode.INVALID_INPUT, "JSON object required.")
+                raise DomainError(ErrorCode.INVALID_INPUT, "JSON 객체가 필요합니다.")
             operation = parsed.path.removeprefix("/api/workflows/")
             project = body.get("project_id")
             if operation == "validate":
@@ -199,6 +204,17 @@ class WorkflowWeb:
                     body.get("expected_version"),
                     body.get("note", ""),
                 )
+            elif operation == "resume-note":  # a person's note for the retry (T-176)
+                # The versions the person saw are required: a note never binds to a stop they did not see.
+                if not isinstance(body.get("task_id"), str) or any(
+                    type(body.get(key)) is not int for key in ("block_version", "task_version")
+                ):
+                    raise DomainError(ErrorCode.INVALID_INPUT, "작업 ID·막힘 버전·작업 버전이 필요합니다.")
+                result = resume_notes.apply(
+                    self.service.runtime, body["task_id"], body.get("note"), actor="local-web-user",
+                    request_id=body.get("request_id"), block_version=body["block_version"],
+                    task_version=body["task_version"],
+                )  # fmt: skip
             else:
                 self.send(handler, {"error": "NOT_FOUND"}, status=404)
                 return
@@ -221,6 +237,6 @@ class WorkflowWeb:
         except (ValueError, TypeError, KeyError, RecursionError, json.JSONDecodeError):
             self.send(
                 handler,
-                {"error": "INVALID_INPUT", "message": "Invalid Workflow request fields."},
+                {"error": "INVALID_INPUT", "message": "Workflow 요청 항목이 올바르지 않습니다."},
                 status=400,
             )

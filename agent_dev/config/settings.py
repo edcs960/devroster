@@ -12,20 +12,17 @@ them so the two front-ends stay consistent:
 
 from __future__ import annotations
 
-import re
-
 from agent_dev.config.managed_settings import ManagedSetting, managed_settings
 from agent_dev.core.io import read_json, write_json
 from agent_dev.core.paths import AGENT_DEV_ROOT, CONFIG_DIR, PROJECT_ROOT
+from agent_dev.domain import env_secret_names
 
 ENV_PATH = AGENT_DEV_ROOT / ".env"
 MCP_CONFIG_PATH = PROJECT_ROOT / ".mcp.json"
 RUNTIME_PATH = CONFIG_DIR / "runtime.json"
 
 # Secrets are masked at query boundaries; masks preserve existing credentials on save.
-SECRET_ENV_PATTERN = re.compile(
-    r"(^|_)(TOKEN|KEY|SECRET|PASSWORD|PAT|CREDENTIAL)(_|$)", re.IGNORECASE
-)
+SECRET_ENV_PATTERN = env_secret_names.OLD  # the shell and .env go further (env_secret_names, T-186)
 DISCORD_ENV_KEYS = {
     "bot_token": "DISCORD_BOT_TOKEN",
     "channel_id": "DISCORD_CHANNEL_ID",
@@ -325,4 +322,27 @@ def preserve_masked(value, original):
     if isinstance(value, list):
         old = original if isinstance(original, list) else []
         return [preserve_masked(item, old[index] if index < len(old) else None) for index, item in enumerate(value)]
-    return original if value in ("****", "[REDACTED]", "<redacted>") else value
+    if value in ("****", "[REDACTED]", "<redacted>"):
+        return original
+    if _partly_masked(value, original):
+        return original
+    return value
+
+
+def _partly_masked(value, original) -> bool:
+    """``value`` is ``original`` shown with parts masked ("https://****" for a webhook URL,
+    T-153): every text between the masks matches in order and each mask stands for something."""
+    if not (isinstance(value, str) and isinstance(original, str)) or "****" not in value or value == original:
+        return False
+    parts = value.split("****")
+    head, tail = parts[0], parts[-1]
+    end = len(original) - len(tail)
+    if not (original.startswith(head) and original.endswith(tail)) or end - len(head) < len(parts) - 1:
+        return False
+    position = len(head)  # the earliest place for each text in turn (linear, no backtracking)
+    for part in parts[1:-1]:
+        found = original.find(part, position + 1, end - 1)
+        if found < 0:
+            return False
+        position = found + len(part)
+    return end - position >= 1

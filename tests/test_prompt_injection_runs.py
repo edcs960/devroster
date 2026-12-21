@@ -30,6 +30,7 @@ from injection_fixtures import (
 )
 from test_workflow_session_execution import ISSUE, graph
 
+from agent_dev.domain.control_format import REPAIR_CHANGED_FILES
 from agent_dev.domain.errors import ErrorCode
 from agent_dev.domain.role_policy import REVERTS
 from agent_dev.domain.session_output import END, START
@@ -202,7 +203,7 @@ def test_a_repair_call_that_edits_is_refused_by_the_adapter(tmp_path, monkeypatc
     assert [record["argv"][1:4] for record in collector.records][1] == ["exec", "resume", "GOOD"]
     assert result["state"] == "blocked" and result["error"] == ErrorCode.POLICY_VIOLATION.value, result
     reason = result["reason"]
-    assert READONLY_TEXT in reason and reason.endswith(ADAPTER_END) and "Control repair changed files." not in reason
+    assert READONLY_TEXT in reason and reason.endswith(ADAPTER_END) and REPAIR_CHANGED_FILES not in reason
     assert REVERTS.split("{what}")[0] not in reason
     assert not runtime.store.db.rows("SELECT 1 FROM events WHERE aggregate_id='DAG' AND kind='ControlRepairRequested'")
     worktree = Path(next(iter(runtime.store.snapshot("DAG")["resolved"]["repositories"].values()))["worktree"])

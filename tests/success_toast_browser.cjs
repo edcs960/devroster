@@ -241,7 +241,8 @@ const FOCUS_GAPS = new Set();
 
     // /ai: saving is a toast; nothing stays on the status line.
     await page.goto(base + '/ai');
-    await page.locator('#save').waitFor();
+    // #save is in the page itself; the tool cards (each with a status line) come with the first answer.
+    await page.locator('#tool-cards [data-login-status]').first().waitFor();
     before = await paths();
     await page.locator('#save').click();
     await toast('저장했습니다 (r');
@@ -385,6 +386,10 @@ const FOCUS_GAPS = new Set();
     await page.keyboard.press('Enter');
     const elementButton = page.locator('#preview-elements button').first();
     await elementButton.waitFor();
+    // This fixture serves no capture picture: the picture and its boxes are hidden with a notice
+    // (never an earlier picture under these boxes, T-182 D19); the element list stays usable.
+    await page.waitForFunction(() => document.getElementById('preview-image').hidden && document.getElementById('preview-overlay').hidden);
+    assert.match(await page.locator('#preview-status').textContent(), /캡처 이미지를 불러오지 못했습니다/);
     await elementButton.focus();
     await page.keyboard.press('Enter');
     await page.waitForFunction(() => document.activeElement?.id === 'preview-body');

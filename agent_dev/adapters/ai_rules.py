@@ -14,8 +14,8 @@ import os
 import re
 from pathlib import Path
 
-from agent_dev.adapters import skill_references
-from agent_dev.core.io import replace_file
+from agent_dev.adapters import safe_write, skill_references
+from agent_dev.adapters.dependency_links import EXCLUDE_REFUSED, git_common, rewrite_exclude
 from agent_dev.domain.content import content_digest, digest, redact
 from agent_dev.domain.errors import DomainError, ErrorCode
 from agent_dev.domain.role_policy import ROLES
@@ -90,7 +90,7 @@ def read_rules(root) -> dict:
             if not text.strip():
                 continue
             if redact(text) != text:
-                raise _fail(f"규칙 파일에 비밀값으로 보이는 내용이 있습니다: {relative}")
+                raise _fail(f"규칙 파일에 비밀값으로 보이는 내용이 있습니다(예시 키라면 xoxb-…처럼 앞부분만 남겨 주세요): {relative}")
             total += len(raw)
             items.append(
                 {"path": relative, "bytes": len(raw), "digest": content_digest(raw), "text": text}
@@ -161,7 +161,7 @@ def read_skills(root, secrets=()) -> dict:
             except UnicodeDecodeError:
                 raise _fail(f"SKILL.md는 UTF-8이어야 합니다: {relative}") from None
             if redact(text) != text:
-                raise _fail(f"스킬에 비밀값으로 보이는 내용이 있습니다: {relative}")
+                raise _fail(f"스킬에 비밀값으로 보이는 내용이 있습니다(예시 키라면 xoxb-…처럼 앞부분만 남겨 주세요): {relative}")
             meta = frontmatter(text)
             description = meta.get("description", "").strip()
             if not description:
@@ -275,16 +275,31 @@ def _link_skills(root: Path, skills: dict, check: bool) -> list[dict]:
     import json
     import shutil
 
+    old = {
+        entry.name
+        for directory in SKILL_LINK_DIRS
+        if not safe_write.link_on_way(root, directory) and (root / directory).is_dir()
+        for entry in (root / directory).iterdir()
+        if _ours(entry) and entry.name not in skills and _SKILL_NAME.fullmatch(entry.name)
+    }  # a name sync never makes (a line break in it) never becomes an exclude line
+    if not check:
+        # Hidden first: an info/exclude refused (a link, a FIFO) stops before any link is made,
+        # never leaving links git shows (and a person could commit) (T-157). The links about to
+        # be removed stay in the block until they are gone: one that cannot be removed (a file
+        # in it open on Windows) is never left shown.
+        _exclude_links(root, set(skills) | old)
     rows = []
     for directory in SKILL_LINK_DIRS:
         base = root / directory
         wanted = set(skills)
+        linked = safe_write.link_on_way(root, directory)
+        if linked:  # e.g. .claude pointing at the user's own ~/.claude: never written through (T-157)
+            if skills:  # nothing to link: nothing to report either (nothing beyond is removed)
+                rows.append({"file": directory, "state": "conflict", "reason": f"{linked}이(가) 심볼릭 링크라 건드리지 않았습니다."})
+            continue
         if base.is_dir():
             for entry in base.iterdir():
-                ours = (entry.is_symlink() and os.readlink(entry).replace("\\", "/").endswith(f".ai/skills/{entry.name}")) or (
-                    entry.is_dir() and not entry.is_symlink() and (entry / SKILL_COPY_MARKER).is_file()
-                )
-                if ours and entry.name not in wanted:
+                if _ours(entry) and entry.name not in wanted:
                     rows.append({"file": f"{directory}/{entry.name}", "state": "remove"})
                     if not check:
                         entry.unlink() if entry.is_symlink() else shutil.rmtree(entry)
@@ -322,9 +337,16 @@ def _link_skills(root: Path, skills: dict, check: bool) -> list[dict]:
                     json.dumps({"source": item["path"], "digest": item["digest"]}), encoding="utf-8"
                 )
             rows[-1]["state"] = "created" if rows[-1]["state"] == "create" else "updated"
-    if not check:
-        _exclude_links(root, skills)
+    if old and not check:
+        _exclude_links(root, skills)  # the removed links' lines go now that they are gone
     return rows
+
+
+def _ours(entry: Path) -> bool:
+    """A skill link or a marked copy sync made (never a folder of the person's own)."""
+    if entry.is_symlink():
+        return os.readlink(entry).replace("\\", "/").endswith(f".ai/skills/{entry.name}")
+    return entry.is_dir() and (entry / SKILL_COPY_MARKER).is_file()
 
 
 EXCLUDE_START = "# >>> DevRoster project skills (managed, .ai/skills)"
@@ -333,33 +355,15 @@ EXCLUDE_END = "# <<< DevRoster project skills"
 
 def _exclude_links(root: Path, names) -> None:
     """Keep the generated skill links out of git; each person recreates them with sync."""
-    import subprocess
-
-    def git(*args):
-        return subprocess.run(
-            ["git", "-C", str(root), *args],
-            capture_output=True,
-            text=True, encoding="utf-8", errors="replace",
-            timeout=30,
-            check=False,
-        )
-
-    found = git("rev-parse", "--git-path", "info/exclude", "--show-prefix")
-    if found.returncode:
+    found = git_common(root)
+    if found is None:
         return  # Not a git repository: nothing to exclude.
-    lines = found.stdout.splitlines()
-    path = (root / lines[0].strip()).resolve()
-    prefix = lines[1].strip() if len(lines) > 1 else ""
-    text = path.read_text(encoding="utf-8") if path.is_file() else ""
-    text = re.sub(re.escape(EXCLUDE_START) + r".*?" + re.escape(EXCLUDE_END) + r"\n?", "", text, flags=re.DOTALL)
-    if names:
-        block = [EXCLUDE_START]
-        for name in sorted(names):
-            block += [f"/{prefix}{directory}/{name}" for directory in SKILL_LINK_DIRS]
-        block.append(EXCLUDE_END)
-        text = (text.rstrip("\n") + "\n" if text.strip() else "") + "\n".join(block) + "\n"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text, encoding="utf-8")
+    common, prefix = found
+    block = [f"/{prefix}{directory}/{name}" for name in sorted(names) for directory in SKILL_LINK_DIRS]
+    try:  # never written through a link or a hard link left at info/exclude (T-157)
+        rewrite_exclude(common, EXCLUDE_START, EXCLUDE_END, block)
+    except OSError:
+        raise DomainError(ErrorCode.POLICY_VIOLATION, EXCLUDE_REFUSED) from None  # as skills sync says it
 
 
 def _block(kind: str, bundle: dict) -> str:
@@ -423,16 +427,15 @@ def plan_sync(root) -> list[dict]:
 
 def sync(root, check: bool = False) -> dict:
     """Write (or with check, only compare) the entry files. Conflicts are never written."""
-    root = Path(root)
+    root = Path(root).resolve()  # safe_write starts from a real folder
     rows = plan_sync(root)
     skills = read_skills(root)["items"]
     for row in rows:
         if check or row["state"] not in {"create", "update"}:
             continue
-        target = root / row["file"]
-        temporary = target.with_name(f".{row['file']}.devroster-tmp")
-        temporary.write_text(row["content"], encoding="utf-8", newline="\n")
-        replace_file(temporary, target)
+        # A new temporary name next to it, renamed over it (T-157): a fixed temporary name could be
+        # a link a repository commits, and writing it would write wherever that link points.
+        safe_write.write(root, row["file"], row["content"].encode("utf-8"))
         row["state"] = "created" if row["state"] == "create" else "updated"
     public = [{k: v for k, v in row.items() if k != "content"} for row in rows]
     public += _link_skills(root, skills, check)
@@ -441,17 +444,24 @@ def sync(root, check: bool = False) -> dict:
 
 
 def init(root) -> dict:
-    root = Path(root)
-    ai = root / AI_DIR
-    if ai.is_symlink():
-        raise _fail(".ai 폴더는 심볼릭 링크일 수 없습니다.")
-    (ai / "rules").mkdir(parents=True, exist_ok=True)
+    root = Path(root).resolve()
+    linked = safe_write.link_on_way(root, RULES_DIR)
+    if linked:
+        raise _fail(f"{linked} 폴더는 심볼릭 링크일 수 없습니다.")
+    (root / RULES_DIR).mkdir(parents=True, exist_ok=True)
     created = []
-    readme = ai / "README.md"
-    if not readme.exists():
-        readme.write_text(README, encoding="utf-8", newline="\n")
-        created.append(readme.relative_to(root).as_posix())
+    readme = root / AI_DIR / "README.md"
+    if not os.path.lexists(readme):  # a dangling link is there too: never written through
+        _write_rule_file(root, f"{AI_DIR}/README.md", README)
+        created.append(f"{AI_DIR}/README.md")
     return {"created": created, "rules": RULES_DIR}
+
+
+def _write_rule_file(root: Path, relative: str, text: str) -> None:
+    try:
+        safe_write.write(root, relative, text.encode("utf-8"))
+    except safe_write.LinkInPath:
+        raise _fail(".ai 폴더 안에 심볼릭 링크가 있어 쓰지 않았습니다.") from None
 
 
 def attach(root, name: str, content: str, replace: bool = False) -> dict:
@@ -466,23 +476,27 @@ def attach(root, name: str, content: str, replace: bool = False) -> dict:
     if len(data) > MAX_FILE_BYTES:
         raise _fail("규칙 파일이 64KiB를 넘습니다.")
     if redact(content) != content:
-        raise _fail("비밀값으로 보이는 내용이 있어 저장하지 않았습니다.")
+        raise _fail("비밀값으로 보이는 내용이 있어 저장하지 않았습니다(예시 키라면 xoxb-…처럼 앞부분만 남겨 주세요).")
+    root = Path(root).resolve()
     init(root)
     target = root / RULES_DIR / name
-    if target.exists() and not replace:
+    if os.path.lexists(target) and not replace:
         raise DomainError(ErrorCode.STALE_VERSION, f"같은 이름의 규칙이 있습니다: {name}")
-    target.write_text(content, encoding="utf-8", newline="\n")
+    _write_rule_file(root, f"{RULES_DIR}/{name}", content)  # a link there is replaced, not followed
     read_rules(root)  # Total size and safety still hold with the new file.
     return {"path": target.relative_to(root).as_posix()}
 
 
 def remove(root, name: str) -> dict:
-    root = Path(root)
+    root = Path(root).resolve()
     name = Path(str(name)).name
     target = root / RULES_DIR / name
-    if not _NAME.match(name) or not target.is_file() or target.is_symlink():
+    if not _NAME.match(name) or safe_write.link_on_way(root, f"{RULES_DIR}/{name}") or not target.is_file():
         raise _fail("규칙 파일을 찾을 수 없습니다.")
-    target.unlink()
+    try:
+        safe_write.unlink(root, f"{RULES_DIR}/{name}")
+    except safe_write.LinkInPath:
+        raise _fail("규칙 파일을 찾을 수 없습니다.") from None
     return {"removed": f"{RULES_DIR}/{name}"}
 
 

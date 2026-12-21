@@ -15,6 +15,15 @@ from agent_dev.domain.status import TaskStatus
 from agent_dev.domain.transitions import TransitionContext
 
 
+def trust_git_settings(source):
+    """The user trusts a repository's Git settings changed after its first use (a remote added
+    later), as `devroster worktree git-trust` does (T-160 D2)."""
+    from agent_dev.adapters import git_trust
+
+    common = Path(source) / ".git"
+    git_trust.trust(git_trust.fingerprint(source, git_trust.state(common)[0]))
+
+
 def git(root, *args):
     return subprocess.run(
         ["git", "-C", str(root), *args], check=True, text=True, encoding="utf-8", errors="replace", capture_output=True
@@ -268,6 +277,7 @@ def test_publish_pr_idempotency_and_named_ci_gate(runtime, tmp_path, ci):
         ]
     )
     profile["repositories"]["source"]["required_ci_checks"] = ["unit"]
+    profile["repositories"]["source"]["github_repository"] = "github.com/o/r"  # T-161: a local remote
     runtime.store.revise_profile("P", profile, 0)
     runtime.store.create_plan("P", "PUBLISH", "D", 1, [{"id": "PUB", "title": "Publish"}])
     runtime.store.approve("plan", "PUBLISH", 1, "user")
@@ -278,6 +288,7 @@ def test_publish_pr_idempotency_and_named_ci_gate(runtime, tmp_path, ci):
     bare = tmp_path / "remote.git"
     subprocess.run(["git", "init", "--bare", "-q", str(bare)], check=True)
     git(Path(binding["path"]), "remote", "add", "origin", str(bare))
+    trust_git_settings(binding["path"])
     config = runtime.root / "config/runtime.json"
     config.write_text(json.dumps({"orchestrator_v2": {"execute": True, "publish": True}}), encoding="utf-8")
     created = []

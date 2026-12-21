@@ -338,3 +338,39 @@ def test_structured_edits_applied_after_the_check_survive_a_later_failure(runtim
     assert (worktree(runtime) / "docs/guide.md").read_text(encoding="utf-8") == "proposed"
     again_until_called(runtime, runner, 2)
     assert runner.seen[2]["docs/guide.md"] == "proposed" and runner.seen[2]["package.json"] is None
+
+
+@pytest.mark.skipif(__import__("os").name == "nt", reason="symbolic links need extra rights on Windows")
+def test_a_structured_edit_never_writes_through_a_folder_swapped_after_the_check(runtime, tmp_path, monkeypatch):
+    """T-154: between the path check and the write, something else writing in the worktree swaps
+    the edit's folder for a link to a folder outside; the write refuses to go through it."""
+    import shutil
+
+    from agent_dev.domain import role_policy
+
+    docs_profile(runtime, {"schema_version": 1, "id": "w", "name": "W",
+                           "nodes": [{"id": "tech-writer", "kind": "role", "role_id": "tech-writer"}], "edges": []})  # fmt: skip
+    writer_allowed_only_as_structured(runtime, tmp_path)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "guide.md").write_text("outside", encoding="utf-8")
+    checked = role_policy.validate_changes
+    swapped = []
+
+    def check_then_swap(root, paths, *arguments, **keywords):
+        result = checked(root, paths, *arguments, **keywords)
+        if keywords.get("proposed") and not swapped:
+            docs = Path(root) / "docs"
+            if docs.is_dir() and not docs.is_symlink():
+                shutil.rmtree(docs)
+            docs.symlink_to(outside, target_is_directory=True)
+            swapped.append(docs)
+        return result
+
+    monkeypatch.setattr(role_policy, "validate_changes", check_then_swap)
+    runner = Scripted(runtime, [(None, {"edits": [{"path": "docs/guide.md", "content": "proposed"}]})])
+    result = runtime.execute("DAG", "run-1", runner=runner)
+    assert result["state"] == "blocked" and "폴더가 링크로 바뀌어" in result["reason"]
+    assert swapped and (outside / "guide.md").read_text(encoding="utf-8") == "outside"
+    assert not kinds(runtime, "StructuredRoleEditsApplied")
+

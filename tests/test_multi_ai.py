@@ -18,6 +18,7 @@ from agent_dev.adapters.project_setup import ProjectSetup
 from agent_dev.domain.errors import DomainError, ErrorCode
 from agent_dev.runners.gemini_cli import GeminiCliRunner
 from tests.test_project_setup import config
+from tests.test_studio import WAIT_LIMIT
 
 
 def response(provider, text="안녕하세요"):
@@ -70,7 +71,7 @@ def api_server():
             )
             state.started.set()
             if state.hold:
-                assert state.release.wait(10)
+                assert state.release.wait(WAIT_LIMIT)
             self.send_response(state.status)
             if state.status == 302:
                 self.send_header("Location", "/credential-leak")
@@ -631,11 +632,11 @@ def test_cancelled_api_response_cannot_save_spec(tmp_path, api_server):
     api_server.hold = True
     try:
         jobs.start(pid, item["project"]["version"], "specs")
-        assert api_server.started.wait(3)
+        assert api_server.started.wait(WAIT_LIMIT)
         item = studio.store.detail(pid)
         studio.cancel_job(pid, item["project"]["version"], item["jobs"][0]["id"])
         api_server.release.set()
-        deadline = time.monotonic() + 3
+        deadline = time.monotonic() + WAIT_LIMIT
         while jobs.owned and time.monotonic() < deadline:
             time.sleep(0.01)
         assert not jobs.owned

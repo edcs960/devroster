@@ -1,8 +1,10 @@
 """Loopback project setup screen served on its own (the screen itself is in setup_web)."""
 
 from http.server import BaseHTTPRequestHandler
+from urllib.parse import urlsplit
 
 from agent_dev.ui.local_server import LocalHTTPServer
+from agent_dev.ui.session import OPEN_GETS
 from agent_dev.ui.setup_web import (  # noqa: F401 - names kept importable from here
     AI_WRITES,
     ASSETS,
@@ -18,10 +20,12 @@ from agent_dev.ui.setup_web import (  # noqa: F401 - names kept importable from 
     worktree_cleanup,
 )
 from agent_dev.ui.studio_server import StudioWeb
+from agent_dev.ui.terminal_reopen import Reopener
 
 
 class SetupHTTPServer(LocalHTTPServer):
     studio: StudioWeb
+    public_routes = OPEN_GETS  # T-182 D17·D18: as the app's server.
 
 
 def make_server(root, port=8768):
@@ -29,7 +33,7 @@ def make_server(root, port=8768):
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
-            if self.path == "/":
+            if urlsplit(self.path).path == "/":  # the gate's reading of the address (D22)
                 self.send_response(302)
                 self.send_header("Location", "/setup")
                 self.end_headers()
@@ -53,15 +57,16 @@ def make_server(root, port=8768):
 
 def serve(root, port=8768):
     server = make_server(root, port)
-    from agent_dev.ui.session import launch_url
 
-    # The page only answers a browser that came through this one-time address.
-    print(f"프로젝트·AI·환경 설정: {launch_url(f'http://127.0.0.1:{server.server_port}', '/setup')}")
-    print("종료: Ctrl+C")
+    # The page only answers a browser that came through a one-time address (printed to a terminal only).
+    reopen = Reopener("프로젝트·AI·환경 설정", f"http://127.0.0.1:{server.server_port}", "/setup")
     try:
+        reopen.start()
+        print("종료: Ctrl+C")
         server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
+        reopen.close()
         server.studio.close()
         server.server_close()

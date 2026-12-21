@@ -658,7 +658,8 @@ def test_a_save_that_stays_refused_answers_503_and_logs_the_cause(monkeypatch, w
     folder = credential_store.shared_directory()
     assert sorted(path.name for path in folder.iterdir()) == [messenger.CONNECTION + ".json"]
     logged = [record for record in caplog.records if record.name == "agent_dev.ui.local_web"]
-    assert logged and logged[0].exc_info and logged[0].exc_info[0] is PermissionError
+    # The cause is written by failure_log (masked), never as exc_info, which prints it raw (T-107).
+    assert logged and logged[0].exc_info is None and "PermissionError" in logged[0].getMessage()
     assert "/api/messengers/app-token" in logged[0].getMessage()
     text = caplog.text
     assert "xapp-page-secret" not in text and "xoxb-page-secret" not in text

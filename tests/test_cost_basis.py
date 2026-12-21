@@ -3,6 +3,7 @@
 import json
 
 import pytest
+from conftest import browser_timeout
 from test_budget_pause import GRAPH, PRICE, Runner, runtime_with
 
 from agent_dev.domain import usage_record as record
@@ -197,7 +198,7 @@ def test_the_usage_page_shows_the_kinds_apart(tmp_path):
         result = subprocess.run(
             ["node", str(Path(__file__).with_name("usage_kinds_browser.cjs")), module, executable,
              f"http://127.0.0.1:{server.server_address[1]}"],
-            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120, check=False,
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=browser_timeout(120), check=False,
         )  # fmt: skip
         assert result.returncode == 0, result.stdout + result.stderr
     finally:

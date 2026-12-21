@@ -323,10 +323,10 @@ def test_claude_refuses_isolation_options_in_extra_args(tmp_path, fake_cli, extr
     ],
 )
 def test_codex_refuses_approval_and_sandbox_overrides_before_anything_runs(tmp_path, monkeypatch, fake_cli, extra):
-    import tempfile
+    from agent_dev.runners import codex_cli
 
     created = []
-    monkeypatch.setattr(tempfile, "NamedTemporaryFile", lambda *a, **k: created.append(1))
+    monkeypatch.setattr(codex_cli, "run_folder", lambda *a, **k: created.append(1))
     with pytest.raises(DomainError) as raised:
         _run(_codex(tmp_path, extra))
     assert raised.value.code == ErrorCode.POLICY_VIOLATION

@@ -15,7 +15,9 @@ import time
 import uuid
 from pathlib import Path
 
+from agent_dev.adapters import honeytoken_checks, ready_run_notice
 from agent_dev.adapters.credential_store import CredentialStore
+from agent_dev.adapters.messenger_parse import MENTION, parse  # noqa: F401 - kept importable from here
 from agent_dev.domain.errors import DomainError, ErrorCode
 from agent_dev.domain.studio import StudioError
 
@@ -46,8 +48,6 @@ NOTIFY_LIMIT = 20
 CHANNEL = re.compile(r"[CG][A-Z0-9]{6,20}")
 USER = re.compile(r"[UW][A-Z0-9]{6,20}")
 BOT = re.compile(r"B[A-Z0-9]{6,20}")
-IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,99}")
-MENTION = re.compile(r"^(<@[A-Z0-9]+>\s*)+")
 RECENT = 20
 PROCESSED = 500
 HELP = """*DevRoster 명령* (메시지 첫 줄로 판단합니다)
@@ -95,7 +95,7 @@ class StudioService:
         from agent_dev.application.studio import Studio
 
         # Package data (export templates), not a code import of the ui layer.
-        self.studio = Studio(StudioStore(root), files("agent_dev.ui").joinpath("assets"))
+        self.studio = Studio(StudioStore(root), files("agent_dev.ui").joinpath("assets"), screen=honeytoken_checks.studio_input)
         self.jobs = StudioJobs(self.studio, config_root=root)
 
 
@@ -278,65 +278,6 @@ def check(root, slack=None):
             "is_member": bool(channel.get("is_member")),
         }
     return result
-
-
-# -- command parsing --------------------------------------------------------------------
-
-WORDS = {
-    "도움말": "help", "help": "help", "?": "help",
-    "요청": "request", "request": "request",
-    "상태": "status", "status": "status",
-    "실행": "run", "run": "run", "재개": "resume", "resume": "resume",
-    "검증": "verify", "verify": "verify",
-    "승인": "approve", "approve": "approve",
-}
-TARGETS = {"설계": "design", "design": "design", "계획": "plan", "plan": "plan", "단계": "step", "step": "step"}
-
-
-def parse(text, prefix=""):
-    """``{"kind": ..., ...}`` for one message, or None when it is not addressed to DevRoster."""
-    text = MENTION.sub("", (text or "").strip())
-    if prefix:
-        if not text.lower().startswith(prefix.lower()):
-            return None
-        text = text[len(prefix):].strip()
-    if not text:
-        return None
-    first, _, rest = text.partition("\n")
-    words = first.split()
-    kind = WORDS.get(words[0].lower())
-    if kind is None:
-        return {"kind": "unknown"}
-    args = words[1:]
-    ids_ok = all(IDENTIFIER.fullmatch(a) for a in args)
-    if kind == "help":
-        return {"kind": "help"}
-    if kind == "request":
-        title = first.split(None, 1)[1].strip() if len(words) > 1 else ""
-        if not title:
-            return {"kind": "invalid", "reason": "요청 제목이 필요합니다. 예: 요청 회원 탈퇴 기능"}
-        return {"kind": "request", "title": title[:120], "brief": (rest.strip() or title)[:20000]}
-    if kind == "status":
-        if len(args) > 1 or not ids_ok:
-            return {"kind": "invalid", "reason": "예: 상태 또는 상태 TASK-001"}
-        return {"kind": "status", "task_id": args[0] if args else ""}
-    if kind in {"run", "resume", "verify"}:
-        if len(args) != 1 or not ids_ok:
-            return {"kind": "invalid", "reason": f"예: {words[0]} TASK-001"}
-        return {"kind": "run", "action": kind, "task_id": args[0]}
-    target = TARGETS.get(args[0].lower()) if args else None
-    if not ids_ok and target is None:
-        return {"kind": "invalid", "reason": "승인 대상 ID를 확인해주세요."}
-    if target == "design" and len(args) == 3 and args[2].isdigit() and IDENTIFIER.fullmatch(args[1]):
-        return {"kind": "approve", "target": "design", "id": args[1], "version": int(args[2])}
-    if target == "plan" and len(args) == 2 and IDENTIFIER.fullmatch(args[1]):
-        return {"kind": "approve", "target": "plan", "id": args[1]}
-    if target == "step" and len(args) == 3 and all(IDENTIFIER.fullmatch(a) for a in args[1:]):
-        return {"kind": "approve", "target": "step", "task_id": args[1], "node_id": args[2]}
-    return {
-        "kind": "invalid",
-        "reason": "예: 승인 설계 DESIGN-1 1 / 승인 계획 PLAN-1 / 승인 단계 TASK-001 approve-analysis",
-    }
 
 
 # -- listener ---------------------------------------------------------------------------
@@ -551,6 +492,7 @@ class MessengerListener:
                 self._post(slack, settings, reply, ts)
             self._follow(slack, settings, state)
             self._notify(slack, settings, state)
+            ready_run_notice.post(self, slack, settings, state)
             state.update(last_poll=self.clock(), last_error="", heartbeat=self.clock())
             self._save(state)
             return {"handled": handled}

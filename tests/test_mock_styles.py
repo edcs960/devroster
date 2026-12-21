@@ -295,6 +295,7 @@ def test_handoff_texts_explain_the_style(studio):  # noqa: F811
 
 # HTTP and browser ----------------------------------------------------------------------
 
+from conftest import browser_timeout
 from test_studio import http_studio, request  # noqa: F401
 
 
@@ -339,7 +340,7 @@ def test_mock_style_in_a_real_browser(http_studio):  # noqa: F811
     result = subprocess.run(
         ["node", script, module, executable,
          f"http://127.0.0.1:{http_studio.server_port}", pid, str(ASSETS)],
-        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180, check=False,
+        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=browser_timeout(180), check=False,
     )  # fmt: skip
     assert result.returncode == 0, result.stdout + result.stderr
     # The handoff ZIP preview draws the applied theme on its own (file://, no server).
@@ -352,7 +353,7 @@ def test_mock_style_in_a_real_browser(http_studio):  # noqa: F811
         archive.extractall(folder)
     result = subprocess.run(
         ["node", script, module, executable, "zip", str(folder)],
-        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180, check=False,
+        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=browser_timeout(180), check=False,
     )  # fmt: skip
     assert result.returncode == 0, result.stdout + result.stderr
 
@@ -374,7 +375,7 @@ def test_studio_address_layout_and_handoff_panel_in_a_real_browser(http_studio):
     script = str(Path(__file__).with_name("studio_address_browser.cjs"))
     run = lambda *mode: subprocess.run(
         ["node", script, module, executable, f"http://127.0.0.1:{http_studio.server_port}", first, second, *mode],
-        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=240, check=False,
+        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=browser_timeout(240), check=False,
     )  # fmt: skip
     result = run()
     assert result.returncode == 0, result.stdout + result.stderr
@@ -404,7 +405,7 @@ def test_reversible_studio_checks_confirm_with_ctrl_enter_in_a_real_browser(http
     result = subprocess.run(
         ["node", str(Path(__file__).with_name("studio_confirm_browser.cjs")), module, executable,
          f"http://127.0.0.1:{http_studio.server_port}", project],
-        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180, check=False,
+        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=browser_timeout(180), check=False,
     )  # fmt: skip
     assert result.returncode == 0, result.stdout + result.stderr
 

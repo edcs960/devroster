@@ -14,6 +14,7 @@ from pathlib import Path
 
 import pytest
 import trust_helper
+from conftest import browser_timeout
 
 
 def test_success_feedback_is_a_toast_in_a_real_browser(tmp_path, monkeypatch):
@@ -35,7 +36,7 @@ def test_success_feedback_is_a_toast_in_a_real_browser(tmp_path, monkeypatch):
         result = subprocess.run(
             ["node", str(Path(__file__).with_name("success_toast_browser.cjs")), module, executable,
              f"http://127.0.0.1:{server.server_port}"],
-            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=240, check=False,
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=browser_timeout(240), check=False,
         )  # fmt: skip
         assert result.returncode == 0, result.stdout + result.stderr
         assert result.stdout.strip().endswith("ok")

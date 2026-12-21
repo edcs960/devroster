@@ -66,6 +66,19 @@ const STYLE = 'dark-glass-clean-layout', OTHER = 'tech-green-dark-mode-modern';
     const status = await page.locator('#skill-status').textContent();
     assert.match(status, /no-ai-design-slop: 네트워크 필요/, 'a pinned skill without cache or network is named as such');
     if (shots) { await page.evaluate(() => document.getElementById('skill-status').scrollIntoView({ block: 'center' })); await page.screenshot({ path: path.join(shots, 'setup-sync-result.png') }); }
+    // T-107: a missing pinned commit is told by the result's kind, never by the message's words: the
+    // same Korean message without the kind reads as an integrity failure.
+    const pinMessage = '고정한 커밋이 원본 저장소에 없습니다: 1111. 카탈로그를 다시 검토해야 합니다(설치하지 않음).';
+    await page.route('**/api/setup/skills/sync', route => route.fulfill({ json: { repositories: { web: {
+      path: 'project/web', installed: [], unchanged: [], removed: [], conflicts: [], kept: [], origin: {},
+      failed: { 'pin-gone': pinMessage, 'no-kind': pinMessage },
+      codes: { 'pin-gone': 'POLICY_VIOLATION', 'no-kind': 'POLICY_VIOLATION' }, kinds: { 'pin-gone': 'pin_missing' } } } } }));
+    await page.click('#skills-sync');
+    await page.waitForFunction(() => /pin-gone:/.test(document.getElementById('skill-status').textContent));
+    const pinned = await page.locator('#skill-status').textContent();
+    assert.match(pinned, /pin-gone: 고정 버전이 원본에 없음/, 'the pin_missing kind names the missing pinned commit');
+    assert.match(pinned, /no-kind: 무결성 실패/, 'without the kind the same message is an integrity failure');
+    await page.unroute('**/api/setup/skills/sync');
     // T-29: skills left out by the per-node limit are named with the current limit (12 entries).
     await page.route('**/api/setup/skills/status', route => route.fulfill({ json: { suggestions: {}, status: { repositories: {
       web: { path: 'project/web', skills: { 'modern-web-guidance': 'installed' }, limits: { 'developer-frontend': ['modern-web-guidance'] } } } } } }));

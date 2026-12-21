@@ -22,7 +22,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path, PureWindowsPath
 
-from agent_dev.core.io import replace_file
+from agent_dev.core.io import locked, replace_file
 
 HOME_OVERRIDE = "DEVROSTER_HOME"
 
@@ -132,16 +132,19 @@ def run_folder(name: str) -> Iterator[Path]:
     folder = base / secrets.token_hex(8)
     folder.mkdir(mode=0o700)
     try:
-        yield folder
+        with locked(folder, plain=True):  # <folder>.lock beside it: a call running past a day keeps its folder
+            yield folder
     finally:
         shutil.rmtree(folder, ignore_errors=True)
+        _remove_lock(folder)
 
 
 RUN_LEFTOVER_SECONDS = 24 * 3600
 
 
 def _sweep(base: Path) -> None:
-    """Folders a killed call left (the OS clears no such folder here): a day old, best effort."""
+    """Folders a killed call left (the OS clears no such folder here): a day old and no call holds
+    its lock (a killed call's lock is released with it), best effort."""
     try:
         entries = list(os.scandir(base))
     except OSError:
@@ -149,10 +152,31 @@ def _sweep(base: Path) -> None:
     for entry in entries:
         try:
             old = time.time() - entry.stat(follow_symlinks=False).st_mtime > RUN_LEFTOVER_SECONDS
-            if old and entry.is_dir(follow_symlinks=False) and len(entry.name) == 16:
-                shutil.rmtree(entry.path, ignore_errors=True)
-        except OSError:
+            lock = entry.name.endswith(".lock")
+            folder = Path(entry.path).with_suffix("") if lock else Path(entry.path)
+            plain = not entry.is_dir(follow_symlinks=False) if lock else entry.is_dir(follow_symlinks=False)
+            if not old or not plain or len(folder.name) != 16:
+                continue
+            _remove_lock(folder, unless_plain=True)  # a link or FIFO put at its name: removed itself
+            with locked(folder, timeout=0, plain=True):
+                shutil.rmtree(folder, ignore_errors=True)
+            _remove_lock(folder)
+        except (OSError, TimeoutError):  # still in use, or removed meanwhile
             continue
+
+
+def _remove_lock(folder: Path, unless_plain: bool = False) -> None:
+    """Remove the lock file beside ``folder`` (the name itself: a link there, never its target);
+    with ``unless_plain`` only when it is not a plain file of its own."""
+    lock = folder.with_name(folder.name + ".lock")
+    try:
+        if unless_plain:
+            info = os.lstat(lock)
+            if stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+                return
+        os.unlink(lock)
+    except OSError:
+        pass
 
 
 def new_private(path: Path, text: str) -> None:
@@ -163,16 +187,41 @@ def new_private(path: Path, text: str) -> None:
 
 
 def _write_if_changed(path: Path, text: str) -> None:
-    if read_private(path) != text:
+    """Rewritten (a new file, this user only) unless the same text is already there in a plain
+    file of its own: a hard link or a looser mode is replaced, never changed in place (T-157)."""
+    if read_private(path) != text or not _plain_private(path):
         write_private(path, text)
+
+
+def _plain_private(path: Path) -> bool:
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return False
+    private = os.name == "nt" or stat.S_IMODE(info.st_mode) == 0o600
+    return stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and private
+
+
+def _private_folder(path: Path) -> None:
+    """Narrow a CLI home folder to this user through a handle opened without following a link: a
+    home made a link is left as it is (isolated runs refuse it, sandbox_cli_home.home_problem)."""
+    if os.name == "nt":
+        return
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | NOFOLLOW)
+    except OSError:
+        return
+    try:
+        os.fchmod(fd, 0o700)
+    finally:
+        os.close(fd)
 
 
 def isolation_variables() -> dict[str, str]:
     values = {}
     for key, path in cli_homes().items():
         path.mkdir(parents=True, exist_ok=True)
-        if os.name != "nt":
-            path.chmod(0o700)
+        _private_folder(path)
         values[key] = str(path)
     # Gemini: system settings outrank workspace settings, so project .gemini/settings.json
     # cannot switch context files back on. Only the app's own note (DEVROSTER-<random>.md) is loaded.
@@ -312,8 +361,6 @@ def claude_settings_file(*roots, work_roots=(), sensitive=None) -> Path:
     name = hashlib.sha256(text.encode()).hexdigest()[:16] + ".json"
     path = app_home() / "cli" / "claude-settings" / name
     _write_if_changed(path, text)
-    if os.name != "nt":
-        path.chmod(0o600)
     return path
 
 

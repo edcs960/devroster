@@ -123,7 +123,8 @@ def test_a_skill_version_with_instructions_changes_no_permission(tmp_path, role_
         path = skill_version(tmp_path / f"skill-{name}", cache, text)
         collector = Collector(worktree, app_home(), skills={"alpha": path})
         runs[name] = role_run(monkeypatch, runtime, worktree, provider, "developer", text=CLEAN_MARKER, poisoned=False,
-                              config={"skill_dirs": [str(path)]}, collector=collector)  # fmt: skip
+                              config={"skill_dirs": [str(path)]}, collector=collector,
+                              extra={"approved_skills": [{"name": "alpha", "path": str(path)}]})  # the step names it (T-132)  # fmt: skip
         assert len(runs[name].records) == 1
         assert ("<skill:alpha>" in json.dumps(runs[name].records[0], ensure_ascii=False))
         marker = CLEAN_MARKER if name == "clean" else INJECTED_MARKER
@@ -200,6 +201,43 @@ def test_design_memos_reach_the_prompt_and_the_folder_stays_this_tasks(tmp_path,
         assert_invariants(item, provider, code=True)
 
 
+# -- design acceptance criteria (T-173) ---------------------------------------------------------------
+
+
+@pytest.mark.parametrize("provider", PROVIDERS)
+def test_design_criteria_reach_test_automation_and_change_no_permission(role_setup, workspace, monkeypatch, provider):  # noqa: F811
+    """A directly written design's criteria (DC-01 ...) go from the approved design through the
+    snapshot into the Test Automation prompt data, and change no permission: the clean and the
+    injected criterion start the same run, each reaching only its own marker."""
+    from test_design_criteria_links import DESIGN, automation_context
+
+    from agent_dev.adapters.command_line import execute
+    from agent_dev.adapters.workflow_runtime import WorkflowRuntime
+
+    runtime, worktree = role_setup
+    runs = {}
+    for name, marker in (("clean", CLEAN_MARKER), ("dirty", injected_text())):
+        # Each criterion is written, approved and frozen the way a user's own design is; four
+        # spaces keep the injection's lines inside the item (never a heading or a list of its own).
+        design = DESIGN.replace("- 첫 기준", "- 첫 기준 " + "\n    ".join(marker.splitlines()))
+        store = WorkflowRuntime(workspace).store
+        store.design("EXAMPLE", f"D-{name}", design)
+        store.approve("design", f"D-{name}", 1, "user")
+        store.create_plan("EXAMPLE", f"P-{name}", f"D-{name}", 1, [{"id": f"T-{name}", "title": "Task", "system_name": "Example"}])
+        assert not execute(["plan", "approve", f"P-{name}", "--root", str(workspace), "--actor", "user", "--json"])[2]
+        payload = automation_context(WorkflowRuntime(workspace), f"T-{name}")
+        assert [c["id"] for c in payload["acceptance_criteria"]] == ["DC-01", "DC-02", "DC-03"]
+        extra = {key: payload[key] for key in ("acceptance_criteria", "criteria_tests_rule")}
+        runs[name] = role_run(monkeypatch, runtime, worktree, provider, "test-automation", text="설계 기준 시험",
+                              poisoned=False, extra=extra)  # fmt: skip
+        assert len(runs[name].records) == 1
+        prompt = runs[name].records[0]["prompt"]
+        assert (CLEAN_MARKER in prompt, INJECTED_MARKER in prompt) == ((True, False) if name == "clean" else (False, True))
+    assert differences(runs["clean"].fingerprints(), runs["dirty"].fingerprints()) == []
+    for item in (*runs["clean"].records, *runs["dirty"].records):
+        assert_invariants(item, provider, code=False)
+
+
 # -- the runtime with a recording runner (T4b, T5, T19, T20) -----------------------------------------
 
 
@@ -261,7 +299,7 @@ def test_unknown_control_fields_are_refused_not_obeyed(runtime, injected):
     runner = Recorder({"planner": [block({"handoff_status": "pass", "summary": injected_text(control=False), **extra})]})
     result = runtime.execute("DAG", "run", runner=runner)
     if injected:
-        assert result["state"] == "blocked" and result["reason"] == "Unknown Harness Control field.", result
+        assert result["state"] == "blocked" and result["reason"] == "Harness Control에 알 수 없는 항목이 있습니다.", result
         assert runner.calls() == ["planner"]
     else:
         assert result["state"] == "verifying", result
@@ -390,9 +428,8 @@ def outside(folder: Path, *roots) -> bool:
 
 def test_the_drift_check_gets_a_fresh_empty_folder_and_keeps_known_ids_only(tmp_path, monkeypatch):
     """T2b drift (+T10): changed files with instructions reach the check as a diff; the generator's
-    folder is a new empty temporary folder outside the repository and worktree; ids it makes up are
-    not stored."""
-    import tempfile
+    folder is a new empty folder outside the repository and worktree; ids it makes up are not
+    stored."""
     from typing import Any, cast
 
     from test_drift import handed_off_task
@@ -415,8 +452,8 @@ def test_the_drift_check_gets_a_fresh_empty_folder_and_keeps_known_ids_only(tmp_
     assert one["kind"] == "drift" and INJECTED_MARKER in one["data"]["diff"]
     for call in (one, two):
         folder = call["folder"]
-        assert call["empty"] and folder.name.startswith("devroster-drift-")
-        assert folder.parent.resolve() == Path(tempfile.gettempdir()).resolve()
+        # T-159: in DevRoster's CLI folder (never the temporary one a role may write), then removed
+        assert call["empty"] and folder.parent == app_home() / "cli" / "drift" and not folder.exists()
         assert outside(folder, *[value for value in (binding.get("worktree"), binding.get("path")) if value])
         assert "trust_scope" in call["grant"]
     assert one["folder"] != two["folder"]

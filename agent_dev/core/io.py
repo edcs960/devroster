@@ -3,6 +3,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import stat
 import tempfile
 from collections.abc import Iterator
 from pathlib import Path
@@ -44,17 +45,20 @@ def _retry(attempt, timeout: float | None) -> None:
 
 
 @contextlib.contextmanager
-def locked(path: Path, timeout: float | None = None) -> Iterator[None]:
+def locked(path: Path, timeout: float | None = None, plain: bool = False) -> Iterator[None]:
     """Advisory cross-process file lock so read-modify-write sequences on the
     same JSON store (e.g. two Orchestrator instances) don't lose each other's
     updates. Held for the duration of the `with` block.
 
     ``timeout`` (seconds) bounds the wait and raises TimeoutError; None waits until the lock is
     free on every platform (Windows retries ``LK_NBLCK`` instead of ``LK_LOCK``, which gives up
-    after about ten seconds)."""
+    after about ten seconds).
+
+    ``plain``: the lock file is opened without following a link and never waited on (a FIFO), and
+    must be a plain file of its own (OSError otherwise), for a folder others could write (T-157)."""
     path.parent.mkdir(parents=True, exist_ok=True)
     lock_path = path.with_suffix(path.suffix + ".lock")
-    with lock_path.open("a+b") as lock_file:
+    with _open_lock(lock_path, plain) as lock_file:
         if os.name == "nt":
             import msvcrt
 
@@ -81,6 +85,18 @@ def locked(path: Path, timeout: float | None = None) -> Iterator[None]:
                 yield
             finally:
                 fcntl.flock(lock_file, fcntl.LOCK_UN)
+
+
+def _open_lock(lock_path: Path, plain: bool):
+    if not plain:
+        return lock_path.open("a+b")
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(lock_path, flags | getattr(os, "O_BINARY", 0), 0o600)
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        os.close(fd)
+        raise OSError(f"lock is not a plain file: {lock_path}")
+    return os.fdopen(fd, "a+b")
 
 
 class UnsafeFile(ValueError):
@@ -227,15 +243,20 @@ def private_directory(path) -> None:
         path.chmod(0o700)
 
 
-def atomic_json(path: Path, value: Any) -> None:
-    """Replace a private JSON file in one step (0600, fsync, never through a symlink)."""
+def atomic_json(path: Path, value: Any, *, indent: int | None = 2) -> None:
+    """Replace a private JSON file in one step (0600, fsync, never through a symlink).
+
+    ``indent=None`` writes the compact form (``separators=(",", ":")``), so a caller can bound the
+    file size by the same ``json.dumps`` it measures with."""
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.is_symlink():
         raise DomainError(ErrorCode.INVALID_INPUT, "설정 파일에 심볼릭 링크를 사용할 수 없습니다.")
     descriptor, name = tempfile.mkstemp(dir=path.parent, prefix=".setup-", suffix=".tmp")
     try:
-        with os.fdopen(descriptor, "w", encoding="utf-8") as output:
-            json.dump(value, output, ensure_ascii=False, indent=2)
+        # The compact form keeps "\n" on Windows too: its size is what the caller measured.
+        with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n" if indent is None else None) as output:
+            json.dump(value, output, ensure_ascii=False, indent=indent,
+                      separators=(",", ":") if indent is None else None)
             output.write("\n")
             output.flush()
             os.fsync(output.fileno())

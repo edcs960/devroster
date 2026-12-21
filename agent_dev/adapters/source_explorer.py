@@ -253,7 +253,7 @@ class SourceExplorer:
         if not self.permitted(module, path, directory):
             invalid("등록된 읽기 범위 밖입니다.")
         relative, _ = self._module(module)
-        if not descriptor_reads():
+        if os.name == "nt" or not descriptor_reads():
             with self._open_verified_path(relative, path, directory) as opened:
                 yield opened
             return

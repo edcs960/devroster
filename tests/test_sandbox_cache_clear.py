@@ -38,7 +38,8 @@ def test_a_command_s_hold_stops_a_clear_and_a_clear_stops_a_new_command(tmp_path
 def _isolated(monkeypatch, tmp_path, during=None):
     monkeypatch.setattr(gate_sandbox, "available", lambda: ("sandbox-exec", ""))
     root = tmp_path / "root"
-    spec = gate_sandbox.Spec(mode="prefer", cache=str(root / "k"), cache_root=str(root), writable=(str(tmp_path),))
+    # the worktree beside the cache root: one holding it is refused (T-198 PR③a, row C)
+    spec = gate_sandbox.Spec(mode="prefer", cache=str(root / "k"), cache_root=str(root), writable=(str(tmp_path / "wt"),))
 
     def prepared(s, env):  # the cache and the temporary folder are prepared here
         if during:
@@ -78,7 +79,7 @@ def test_a_wrap_that_fails_lets_the_cache_go(tmp_path, monkeypatch):
 def test_a_command_starting_during_a_clear_waits_and_is_said_busy(tmp_path, monkeypatch):
     spec, lock = _isolated(monkeypatch, tmp_path)
     monkeypatch.setattr(sandbox_cache_use, "WAIT", 0.2)
-    monkeypatch.setattr(sandbox_cache_use.hold_shared, "__defaults__", (0.2,))
+    monkeypatch.setattr(sandbox_cache_use.hold_shared, "__defaults__", (0.2, None))
     clearing = sandbox_cache_use.hold_exclusive(lock)
     try:
         with pytest.raises(gate_sandbox.SandboxUnavailable, match="비우는 중"):
@@ -334,8 +335,177 @@ def test_every_isolated_run_path_gives_the_supervisor_the_hold_and_lets_it_go():
     root = Path(gate_sandbox.__file__).parent
     for name in ("verification.py", "check_server.py", "ai_hooks.py", "phase_catalog.py"):
         text = (root / name).read_text(encoding="utf-8")
-        assert "keep=wrapped.held" in text and "wrapped.release()" in text, name
+        assert "keep=wrapped.held" in text and "launchd_watch.watched(wrapped," in text, name
+    watch = (root / "launchd_watch.py").read_text(encoding="utf-8")
+    assert "finally:\n        try:\n            wrapped.release()\n        finally:\n            watch_run.end()" in watch
     preview = (root / "preview_host.py").read_text(encoding="utf-8")
-    assert "guard_args(held)" in preview and "pass_fds=held.fds" in preview and "release_when_gone" in preview
+    assert "guard_args(held)" in preview and "pass_fds=held.fds" in preview and "launchd_watch.end_when_gone" in preview
+    assert "release_when_gone(process, release, every)" in watch
     launch = (root.parent / "runners" / "process.py").read_text(encoding="utf-8")
     assert 'guard_args(getattr(runner, "cli_held", None))' in launch and "cache.release()" in launch
+
+
+# ---- MCP servers' caches (T-125 1b) ----------------------------------------------------------
+
+
+def _key(name):
+    return E.cache_key(f"/anchor/{name}")
+
+
+@posix
+def test_an_mcp_server_s_cache_key_is_recorded_once_it_holds_its_cache(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(gate_sandbox, "available", lambda: ("sandbox-exec", ""))
+    monkeypatch.setattr(gate_sandbox, "_with_cache", lambda s, env: (s, {}, ""))
+    config = tmp_path / "src" / ".agent-dev"
+    config.mkdir(parents=True)
+    locations = SimpleNamespace(environment_file=config / "environment.json", oauth_dir=config / "oauth",
+                                config_root=config, worktree_root=config / "runtime" / "worktrees",
+                                state_db=config / "state.db")  # fmt: skip
+    environ = {E.CACHE_OVERRIDE: str(tmp_path / "root")}
+    common = {"bindings": {}, "home": tmp_path / "home", "management": tmp_path / "mgmt",
+              "default_home": tmp_path / "defhome", "environ": environ}  # fmt: skip
+    server = gate_sandbox.spec_for({"verification": {"sandbox": "prefer"}}, locations=locations, kind="mcp",
+                                   cache_anchor=E.mcp_anchor(config, "conn-1"), cache_only=True,
+                                   **common)  # fmt: skip
+    workspace = gate_sandbox.spec_for({"verification": {"sandbox": "prefer"}}, locations=locations, **common)
+    record = E.mcp_record(workspace.cache_root, os.path.basename(workspace.cache))
+    assert server.cache_record == record and workspace.cache_record == ""  # a verification command records nothing
+    assert not os.path.exists(record)  # making the spec writes nothing (a confirmation screen)
+    wrapped = gate_sandbox.wrap([sys.executable, "-c", "pass"], server, env={}, cwd=tmp_path)
+    try:
+        assert E.mcp_keys(record) == [os.path.basename(server.cache)]
+    finally:
+        wrapped.release()
+    unknown = gate_sandbox.spec_for({"verification": {"sandbox": "prefer"}}, kind="mcp", cache_only=True,
+                                    cache_anchor=tmp_path / "x", **common)  # fmt: skip
+    assert unknown.cache_record == ""  # no workspace: nothing a clear could find it under
+
+
+@posix
+def test_the_record_reads_back_only_well_formed_keys(tmp_path):
+    record = E.mcp_record(tmp_path, _key("workspace"))
+    assert E.mcp_record(tmp_path, "../x") == "" and E.mcp_record("", _key("w")) == ""
+    os.makedirs(os.path.dirname(record))
+    with open(record, "w", encoding="utf-8") as handle:
+        handle.write(f'["../../home", "k", 7, "{_key("a")}"]')
+    assert E.mcp_keys(record) == [_key("a")]
+    for damaged in ("{not json", '{"a": 1}'):  # never taken as empty: a write would drop the others' keys
+        with open(record, "w", encoding="utf-8") as handle:
+            handle.write(damaged)
+        with pytest.raises(OSError, match="읽지 못했습니다"):
+            E.mcp_keys(record)
+        with pytest.raises(OSError, match="읽지 못했습니다"):
+            E.note_mcp(record, _key("c"))
+        with open(record, encoding="utf-8") as handle:
+            assert handle.read() == damaged  # left as it was
+    os.remove(record)
+    with pytest.raises(OSError, match="형식"):
+        E.note_mcp(record, "../x")
+    E.note_mcp(record, _key("b"))
+    E.note_mcp(record, _key("b"))
+    assert E.mcp_keys(record) == [_key("b")]
+    assert not [p for p in os.listdir(os.path.dirname(record)) if p.endswith(".draft")]
+
+
+@posix
+def test_a_record_that_cannot_be_written_lets_the_hold_go(tmp_path):
+    lock = sandbox_cache_use.lock_path(tmp_path / "root", _key("a"))
+
+    def fail():
+        raise OSError("기록 실패")
+
+    with pytest.raises(OSError, match="기록 실패"):
+        sandbox_cache_use.hold_shared(lock, then=fail)
+    sandbox_cache_use.hold_exclusive(lock).close()  # nothing left holding it
+
+
+@posix
+def test_a_clear_removes_every_mcp_cache_of_the_workspace_or_none(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from agent_dev.adapters import worktrees
+    from agent_dev.domain.errors import DomainError
+
+    root = tmp_path / "root"
+    main, one, two = (root / _key(n) for n in ("workspace", "one", "two"))
+    for folder in (main, one, two):
+        E.prepare(str(folder), tmp_path / "home", platform="linux", environ={})
+    record = E.mcp_record(root, main.name)
+    for folder in (one, two):
+        E.note_mcp(record, folder.name)
+    made = gate_sandbox.Spec(cache=str(main), cache_root=str(root))
+    monkeypatch.setattr(gate_sandbox, "spec_maker", lambda *a, **k: lambda n, t: made)
+    idle = SimpleNamespace(db=SimpleNamespace(rows=lambda *a: []))
+    shown = worktrees.clear_sandbox_cache(idle, tmp_path)
+    assert shown["mcp_caches"] == 2 and shown["exists"] and not shown["applied"]
+    held = sandbox_cache_use.hold_shared(sandbox_cache_use.lock_path(root, two.name))  # a server runs
+    try:
+        with pytest.raises(DomainError, match="MCP 서버"):
+            worktrees.clear_sandbox_cache(idle, tmp_path, apply=True)
+        assert main.is_dir() and one.is_dir() and two.is_dir()  # none removed
+        sandbox_cache_use.hold_exclusive(sandbox_cache_use.lock_path(root, one.name)).close()  # all let go
+    finally:
+        held.close()
+    assert worktrees.clear_sandbox_cache(idle, tmp_path, apply=True)["applied"] is True
+    assert not main.exists() and not one.exists() and not two.exists()
+    assert E.mcp_keys(record) == []
+    E.prepare(str(one), tmp_path / "home", platform="linux", environ={})  # only a server's cache left
+    E.note_mcp(record, one.name)
+    assert worktrees.clear_sandbox_cache(idle, tmp_path, apply=True)["applied"] is True and not one.exists()
+
+
+@posix
+def test_a_server_that_waited_for_a_clear_records_its_cache_again(tmp_path):
+    root, key = tmp_path / "root", _key("one")
+    record = E.mcp_record(root, _key("workspace"))
+    E.note_mcp(record, key)
+    lock = sandbox_cache_use.lock_path(root, key)
+    clearing = sandbox_cache_use.hold_exclusive(lock)
+    E.forget_mcp(record, [key])  # the clear forgets it while it still holds it
+    clearing.close()
+    held = sandbox_cache_use.hold_shared(lock, wait=1, then=lambda: E.note_mcp(record, key))
+    held.close()
+    assert E.mcp_keys(record) == [key]
+
+
+@posix
+def test_a_clear_reads_the_keys_and_takes_their_caches_under_the_record_s_lock(tmp_path, monkeypatch):
+    """A server records its key under the record's lock once it holds its cache (Codex review of
+    51734a0): while a clear reads the keys and takes the caches, none records itself unseen."""
+    from types import SimpleNamespace
+
+    from agent_dev.adapters import worktrees
+    from agent_dev.domain.errors import DomainError
+
+    root = tmp_path / "root"
+    main, one = root / _key("workspace"), root / _key("one")
+    for folder in (main, one):
+        E.prepare(str(folder), tmp_path / "home", platform="linux", environ={})
+    record = E.mcp_record(root, main.name)
+    E.note_mcp(record, one.name)
+    made = gate_sandbox.Spec(cache=str(main), cache_root=str(root))
+    monkeypatch.setattr(gate_sandbox, "spec_maker", lambda *a, **k: lambda n, t: made)
+    idle = SimpleNamespace(db=SimpleNamespace(rows=lambda *a: []))
+    monkeypatch.setattr(E, "RECORD_WAIT", 0.2)
+    seen = []
+    real = sandbox_cache_use.hold_exclusive
+
+    def taking(lock):  # while the clear takes the caches, a server cannot record its key
+        try:
+            E.note_mcp(record, _key("late"))
+        except TimeoutError:
+            seen.append("waited")
+        return real(lock)
+
+    monkeypatch.setattr(sandbox_cache_use, "hold_exclusive", taking)
+    assert worktrees.clear_sandbox_cache(idle, tmp_path, apply=True)["applied"] is True
+    assert seen and set(seen) == {"waited"} and not one.exists() and E.mcp_keys(record) == []
+    monkeypatch.setattr(sandbox_cache_use, "hold_exclusive", real)
+    E.prepare(str(main), tmp_path / "home", platform="linux", environ={})
+    with open(record, "w", encoding="utf-8") as handle:
+        handle.write("{not json")
+    with pytest.raises(DomainError, match="읽지 못했습니다"):  # an unreadable record: nothing removed
+        worktrees.clear_sandbox_cache(idle, tmp_path, apply=True)
+    assert main.is_dir()

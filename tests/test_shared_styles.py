@@ -9,6 +9,7 @@ from importlib.resources import files
 from zipfile import ZipFile
 
 import pytest
+from conftest import browser_timeout
 
 ASSETS = files("agent_dev.ui").joinpath("assets")
 SHARED = ("ui-tokens.css", "ui-base.css", "ui-components.css")
@@ -119,7 +120,7 @@ def test_studio_lazy_resources_initialize_once_and_unused_close_does_not_create(
     def store(root):
         return root
 
-    def studio(store, assets):
+    def studio(store, assets, screen=None):
         instance = object()
         created["studio"].append(instance)
         return instance
@@ -188,6 +189,7 @@ def test_navigation_identifies_canonical_and_supported_trailing_slash_routes():
         check=True,
         capture_output=True,
         text=True, encoding="utf-8", errors="replace",
+        timeout=browser_timeout(60),
     )
 
 
@@ -222,7 +224,7 @@ def test_installed_browser_drawer_styles_match_studio_on_every_product_page(tmp_
                 check=False,
                 capture_output=True,
                 text=True, encoding="utf-8", errors="replace",
-                timeout=90,
+                timeout=browser_timeout(90),
             )
             assert result.returncode == 0, result.stderr
     finally:

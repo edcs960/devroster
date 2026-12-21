@@ -7,6 +7,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from conftest import browser_timeout
 from test_reusable_workspace import workspace  # noqa: F401
 from test_settings_management_web import call, setup_server
 
@@ -242,7 +243,7 @@ def test_settings_tabs_browser(workspace, tmp_path):  # noqa: F811
             capture_output=True,
             check=False,
             text=True, encoding="utf-8", errors="replace",
-            timeout=180,
+            timeout=browser_timeout(180),
         )
         assert result.returncode == 0, result.stdout + result.stderr
         assert result.stdout.strip().endswith("ok")

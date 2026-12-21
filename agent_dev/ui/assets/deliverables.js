@@ -10,7 +10,7 @@
   // A draft carried with a wording change (T-22 2/2) is stored as a user revision marked 'wording'.
   const sourceLabel = row => row.provider === 'wording' ? '문구 수정 이어받기' : (sources[row.source] || row.source);
   const jobStates = { queued: '생성 대기', running: '생성 중', done: '생성 완료', failed: '생성 실패' };
-  let token = '', importId = '', drafts = [], previewing = null, editing = null, pollTimer = 0, generation = 0, carry = null;
+  let token = '', importId = '', packageUrl = '', drafts = [], previewing = null, editing = null, pollTimer = 0, generation = 0, carry = null;
 
   async function api(path, payload) {
     const response = await fetch(path, payload ? { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Local-Token': token }, body: JSON.stringify(payload) } : undefined);
@@ -294,13 +294,10 @@
     const items = chosenItems();
     const link = $('dlv-download');
     const html = $('dlv-html').checked;
-    if (items.length && importId) {
-      link.href = '/api/deliverables/package.zip?' + new URLSearchParams({ import_id: importId, items: items.join(','), html: html ? '1' : '0' });
-      link.removeAttribute('aria-disabled');
-    } else {
-      link.href = '#';
-      link.setAttribute('aria-disabled', 'true');
-    }
+    // D19: the link stays a focusable "#"; a click fetches the ZIP (an element never asks /api/).
+    packageUrl = items.length && importId ? '/api/deliverables/package.zip?' + new URLSearchParams({ import_id: importId, items: items.join(','), html: html ? '1' : '0' }) : '';
+    if (packageUrl) link.removeAttribute('aria-disabled');
+    else link.setAttribute('aria-disabled', 'true');
     const drafted = items.filter(item => item.startsWith('draft:') && drafts.find(row => 'draft:' + row.name === item)?.current?.state !== 'confirmed').length;
     $('dlv-download-count').textContent = items.length + '개 문서' + (html ? ' · Markdown과 HTML' : ' · Markdown') + (drafted ? ' · 확정 전 초안 ' + drafted + '개' : '');
   }
@@ -403,7 +400,15 @@
   document.querySelector('main').addEventListener('change', event => { if (event.target.matches('input[type=checkbox]')) updateDownload(); });
   $('dlv-pick-all').addEventListener('click', () => { for (const input of $('dlv-pick-specs').querySelectorAll('input')) input.checked = input.dataset.written === '1'; updateDownload(); });
   $('dlv-pick-none').addEventListener('click', () => { for (const input of document.querySelectorAll('input[data-pick], #dlv-pick-report')) input.checked = false; updateDownload(); });
-  $('dlv-download').addEventListener('click', event => { if ($('dlv-download').getAttribute('aria-disabled') === 'true') event.preventDefault(); });
+  $('dlv-download').addEventListener('click', async event => {
+    event.preventDefault();
+    const link = $('dlv-download');
+    if (!packageUrl || link.getAttribute('aria-disabled') === 'true' || link.getAttribute('aria-busy') === 'true') return;
+    const now = new Date(), two = n => String(n).padStart(2, '0');
+    const fallback = `deliverables-${now.getFullYear()}${two(now.getMonth() + 1)}${two(now.getDate())}-${two(now.getHours())}${two(now.getMinutes())}.zip`;
+    link.setAttribute('aria-busy', 'true');
+    try { await ui().download(packageUrl, fallback); } catch (error) { showError(error); } finally { link.removeAttribute('aria-busy'); }
+  });
   document.addEventListener('visibilitychange', schedulePoll);
   load(new URLSearchParams(location.search).get('import_id') || '');
 })();

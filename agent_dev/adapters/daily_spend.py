@@ -37,6 +37,7 @@ UNREADABLE = (
     "하루 상한 설정이나 오늘 사용량을 읽지 못해 안전하게 멈췄습니다. 프로젝트 설정 → 예상 비용에서 하루 상한을 "
     "다시 저장한 뒤 이어서 실행하세요."
 )
+READY_RUN = "준비된 작업 차례 실행의 관문(실행 한도·멈춤 요청·비용 설정 변경 등)이 이 AI 호출을 막았습니다."
 DB_UNREADABLE = (
     "작업 공간 DB를 읽지 못해 오늘 사용량을 하루 상한과 비교할 수 없어 멈췄습니다. 앱을 다시 시작하고, 계속되면 "
     "백업에서 작업 공간을 복구한 뒤 다시 시도하세요."
@@ -228,9 +229,10 @@ class DailySpend:
             raise DailyCapUnreadable(str(exc)) from exc
         return dict(setting, **figures)
 
-    def spent(self, setting, task_id=None, pending=()):
+    def spent(self, setting, task_id=None, pending=(), since=None):
+        """The figures from ``since`` (default: local midnight; a ready run passes its start, T-172)."""
         now = self.clock()
-        since = local_midnight(now)
+        since = local_midnight(now) if since is None else since
         ids = [row["aggregate_id"] for row in self.db.rows(
             "SELECT DISTINCT aggregate_id FROM events WHERE kind IN ('RunnerUsage','AICallUsage') AND created_at>=?",
             (since,),
@@ -296,11 +298,31 @@ def today_view(root, now=None):
     return dict(day, state="set", unreadable_tasks=len(day["unreadable_tasks"]))
 
 
-def studio_gate(config_root, clock=time.time):
+def studio_gate(config_root, clock=time.time, extra=None):
     """A check to run right before each Studio, deliverable or drift AI call: raises
-    DailyCapReached when today's spend reached the cap or cannot be read with a cap set."""
+    DailyCapReached when today's spend reached the cap or cannot be read with a cap set.
+    ``extra`` (no arguments) runs after it: a ready run's guard, its refusal raised as
+    DailyCapReached so a drift check records it as stopped before its call (T-172 D46). When
+    the cap itself refuses, ``extra`` still runs so the guard keeps why the run stops; the call
+    stays refused with the cap's own reason."""
 
     def gate():
+        try:
+            cap()
+        except DailyCapReached:
+            if extra is not None:
+                try:
+                    extra()
+                except DomainError:
+                    pass  # the guard noted its stop; the cap's refusal is the one raised
+            raise
+        if extra is not None:
+            try:
+                extra()
+            except DomainError as exc:
+                raise DailyCapReached(READY_RUN) from exc
+
+    def cap():
         try:
             spend = for_workspace(config_root, clock)
         except (DomainError, DailyCapUnreadable, sqlite3.Error, OSError) as exc:

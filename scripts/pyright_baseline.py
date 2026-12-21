@@ -24,21 +24,43 @@ Usage:
     python scripts/pyright_baseline.py --show          # print the measured counts as baseline JSON
     python scripts/pyright_baseline.py --platform Windows
 
-Exit codes: 0 matches the baseline, 1 differs from it, 2 pyright or the baseline is unusable.
+Before pyright runs, the settings that decide what it checks are checked here too (T-41 stage 2),
+so the script run on its own cannot pass with errors hidden: ``[tool.pyright]`` may only hold
+``pythonVersion = "3.11"``, ``include = ["agent_dev"]`` and ``strict``; no ``pyrightconfig.json``;
+no file-level ``# pyright:`` comment, no ``# type: ignore`` on a line of its own, no comment holding
+U+FEFF and no ``no_type_check`` anywhere in the package. Line-end ignores are allowed here; their
+reviewed list is a test (``KNOWN_TYPE_SUPPRESSIONS``). Stubs elsewhere in the repository (outside
+the package and the root folders ``layout_problems`` checks) are left to the tests.
+
+Strict files (T-41 stage 2): every ``.py`` under ``agent_dev/domain`` and ``agent_dev/ports``
+(sub-folders included) is either in pyproject ``strict`` or in the baseline's ``not_strict``, never
+both, each entry spelled exactly as the file's own name. A new file must go to ``strict``; a file
+cannot leave ``strict`` and errors of a strict file cannot be carried by the baseline.
+``not_strict`` only shrinks: ``--show`` keeps the old list (narrowed to files that still exist) and
+never adds a name; a file is promoted by moving it to ``strict`` by hand.
+
+Exit codes: 0 matches the baseline, 1 differs from it, 2 pyright, the settings or the baseline is
+unusable.
 Known limits: a new error under a key whose old error was fixed in the same change passes;
 code pyright finds unreachable is not checked, including branches for another Python version
-(``pythonVersion`` is fixed at 3.11, so a ``sys.version_info >= (3, 12)`` branch is never checked).
+(``pythonVersion`` is fixed at 3.11, so a ``sys.version_info >= (3, 12)`` branch is never checked);
+strict does not stop an explicit ``Any`` or ``cast``, nor code moved out of domain and ports.
 """
 
 from __future__ import annotations
 
 import argparse
+import ast
+import io
 import json
 import ntpath
 import os
 import posixpath
+import re
 import subprocess
 import sys
+import tokenize
+import tomllib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -49,14 +71,160 @@ PLATFORMS = ("Linux", "Darwin", "Windows")
 SEVERITIES = ("error", "warning")
 TIMEOUT = 600  # seconds per pyright run; a hung run must not hold CI
 NO_RULE = "-"
+STRICT_SCOPE = ("agent_dev/domain", "agent_dev/ports")
+SETTINGS = {"pythonVersion": "3.11", "include": ["agent_dev"]}
 COMMENT = (
     "pyright 오류 기준선(T-41): (플랫폼, 파일, 규칙)별 개수. 줄어들기만 한다. scripts/pyright_baseline.py가 "
-    "비교하고, --update로 낮추고, pyright를 올리거나 파일을 옮길 때는 --show 출력으로 바꾼 뒤 PR에서 검토한다."
+    "비교하고, --update로 낮추고, pyright를 올리거나 파일을 옮길 때는 --show 출력으로 바꾼 뒤 PR에서 검토한다. "
+    "not_strict는 아직 strict가 아닌 domain·ports 파일로 줄어들기만 한다(새 파일은 pyproject strict에 넣는다)."
 )
 
 
 class BaselineError(Exception):
-    """pyright's result or the baseline file cannot be used."""
+    """pyright's result, its settings or the baseline file cannot be used."""
+
+
+# ---- settings and comments that change what pyright reports (T-41 stage 2) ----------------
+
+# pyright trims the comment with JavaScript's trimStart, which also removes U+FEFF; Python's \s
+# does not match it, so it is listed here and any comment holding it is refused outright.
+_PYRIGHT_COMMENT = re.compile(r"#[\s﻿]*pyright[\s﻿]*:[\s﻿]*([A-Za-z]*)")
+_TYPE_IGNORE = re.compile(r"#\s*type\s*:\s*ignore\b")
+
+
+def type_suppressions(source: str) -> list[tuple[str, int, str, str]]:
+    """Type-check suppression comments (T-41) as (kind, line, code before the comment, comment).
+
+    Kinds: ``ignore`` = a ``# type: ignore`` or ``# pyright: ignore`` at the end of a code line;
+    ``config`` = any other ``# pyright:`` comment (basic, strict, standard, report...=), which
+    changes the checking of the whole file wherever it stands; ``file`` = a ``# type: ignore``
+    on a line of its own (before the first statement it turns checking off for the whole file;
+    it is refused anywhere, which is stricter than pyright); ``hidden`` = a comment holding
+    U+FEFF, an invisible character pyright skips. Only comment tokens are read, so the same
+    words inside strings are not counted. The code is read from the token's own physical line
+    (``str.splitlines`` also breaks at form feeds and the like and would shift the lines).
+    """
+    found = []
+    for token in tokenize.generate_tokens(io.StringIO(source).readline):
+        if token.type != tokenize.COMMENT:
+            continue
+        row, column = token.start
+        physical = token.line.rstrip("\r\n").split("\n")[-1]
+        code = physical[:column].strip()
+        if "﻿" in token.string:
+            found.append(("hidden", row, code, token.string.strip()))
+        for match in _PYRIGHT_COMMENT.finditer(token.string):
+            kind = "ignore" if match.group(1) == "ignore" and code else "config"
+            found.append((kind, row, code, token.string.strip()))
+        for _ in _TYPE_IGNORE.finditer(token.string):
+            found.append(("ignore" if code else "file", row, code, token.string.strip()))
+    return found
+
+
+def no_type_check_uses(source: str) -> list[int]:
+    """Lines naming ``no_type_check`` (``@typing.no_type_check``, an import of it, an alias):
+    pyright reports nothing inside such a function, with no comment to count (T-41)."""
+    found = []
+    for node in ast.walk(ast.parse(source)):
+        if (
+            (isinstance(node, ast.Name) and node.id == "no_type_check")
+            or (isinstance(node, ast.Attribute) and node.attr == "no_type_check")
+            or (isinstance(node, ast.alias) and node.name.split(".")[-1] == "no_type_check")
+        ):
+            found.append(node.lineno)
+    return sorted(set(found))
+
+
+def comment_problems(root: Path = ROOT) -> list[str]:
+    """``file:line kind`` for every comment or decorator in the package that hides errors."""
+    problems = []
+    for path in sorted((root / PACKAGE).rglob("*.py")):
+        name = path.relative_to(root).as_posix()
+        try:
+            source = path.read_text(encoding="utf-8-sig")  # a leading BOM is valid Python; one in a comment is not
+            found = [(row, kind) for kind, row, _, _ in type_suppressions(source) if kind != "ignore"]
+            found += [(row, "no_type_check") for row in no_type_check_uses(source)]
+        except (OSError, UnicodeDecodeError, SyntaxError, tokenize.TokenError, ValueError) as exc:
+            raise BaselineError(f"{name}을 읽거나 해석하지 못해 주석을 검사할 수 없습니다: {exc}") from None
+        problems += [f"{name}:{row} {kind}" for row, kind in sorted(found)]
+    return problems
+
+
+def strict_entries(root: Path = ROOT) -> list[str]:
+    """pyproject ``[tool.pyright]`` checked against ``SETTINGS``; its ``strict`` list (may be empty)."""
+    config = root / "pyrightconfig.json"
+    if config.exists() or config.is_symlink():
+        raise BaselineError("pyrightconfig.json이 있으면 pyright가 pyproject.toml 대신 읽습니다. 지우세요.")
+    try:
+        data = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+        raise BaselineError(f"pyproject.toml을 읽지 못했습니다: {exc}") from None
+    settings = data.get("tool", {}).get("pyright") if isinstance(data.get("tool"), dict) else None
+    if not isinstance(settings, dict):
+        raise BaselineError("pyproject.toml에 [tool.pyright]가 없습니다.")
+    extra = sorted(set(settings) - {*SETTINGS, "strict"})
+    if extra:
+        raise BaselineError(f"[tool.pyright]에 허용하지 않는 설정이 있습니다: {', '.join(extra)}")
+    for key, value in SETTINGS.items():
+        if settings.get(key) != value:
+            raise BaselineError(f"[tool.pyright] {key}는 {json.dumps(value)}여야 합니다.")
+    strict = settings.get("strict", [])
+    if not isinstance(strict, list) or not all(isinstance(item, str) for item in strict):
+        raise BaselineError("[tool.pyright] strict는 파일 경로 문자열 목록이어야 합니다.")
+    return strict
+
+
+def check_settings(root: Path = ROOT) -> list[str]:
+    """Refuse settings or comments that hide errors (exit 2); the ``strict`` entries otherwise."""
+    strict = strict_entries(root)
+    problems = comment_problems(root)
+    if problems:
+        raise BaselineError(
+            "오류를 숨기는 주석이 있습니다(파일 단위 # pyright: 설정, 한 줄짜리 # type: ignore, "
+            "U+FEFF가 든 주석, no_type_check): " + ", ".join(problems[:10])
+        )
+    return strict
+
+
+def strict_scope(root: Path = ROOT) -> list[str]:
+    """Every ``.py`` under domain and ports (sub-folders included), by its own name."""
+    names = []
+    for folder in STRICT_SCOPE:
+        base = root / folder
+        if base.is_dir():
+            names += [p.relative_to(root).as_posix() for p in base.rglob("*.py") if p.is_file()]
+    return sorted(names)
+
+
+def strict_problems(root: Path, strict: list[str], not_strict: list[str], platforms: dict) -> list[str]:
+    """The strict ratchet. Entries that are not a file of the scope by its exact name, or a strict
+    file carried by the baseline, are unusable (exit 2); the returned list differs (exit 1)."""
+    scope = set(strict_scope(root))
+    for entry in strict:
+        if entry not in scope:
+            raise BaselineError(
+                f"pyproject strict 항목 {entry!r}이 {', '.join(STRICT_SCOPE)} 안 .py 파일의 실제 이름이 아닙니다"
+                "(폴더·glob·./·대소문자 다른 이름은 쓸 수 없음)."
+            )
+    if len(set(strict)) != len(strict):
+        raise BaselineError("pyproject strict에 같은 파일이 두 번 있습니다.")
+    carried = sorted({name for files in platforms.values() for name in files} & set(strict))
+    if carried:
+        raise BaselineError("strict 파일의 오류는 기준선에 둘 수 없습니다: " + ", ".join(carried))
+    problems = []
+    both = sorted(set(strict) & set(not_strict))
+    if both:
+        problems.append("strict 파일이 not_strict에도 있습니다. not_strict에서 지우세요: " + ", ".join(both))
+    gone = sorted(set(not_strict) - scope)
+    if gone:
+        problems.append("없어진 파일이 not_strict에 남아 있습니다. 지우세요: " + ", ".join(gone))
+    missing = sorted(scope - set(strict) - set(not_strict))
+    if missing:
+        problems.append(
+            "strict에도 not_strict에도 없는 파일이 있습니다. 새 파일은 pyproject strict에 넣으세요"
+            "(strict에서 뺀 것이라면 되돌리세요): " + ", ".join(missing)
+        )
+    return problems
 
 
 def relative_name(filename: str, root: str, pathmod=os.path) -> str | None:
@@ -168,10 +336,13 @@ def counts(report: dict, root: Path = ROOT) -> tuple[dict, dict]:
         name = relative_name(filename, str(root)) if isinstance(filename, str) else None
         if name is None:
             raise BaselineError(f"저장소 밖 파일의 진단입니다: {filename}")
-        rule = item.get("rule") if isinstance(item.get("rule"), str) and item.get("rule") else NO_RULE
+        named = item.get("rule")
+        rule = named if isinstance(named, str) and named else NO_RULE
         found.setdefault(name, {})
         found[name][rule] = found[name].get(rule, 0) + 1
-        line = (item.get("range") or {}).get("start", {}).get("line")
+        where_range = item.get("range")
+        start = where_range.get("start") if isinstance(where_range, dict) else None
+        line = start.get("line") if isinstance(start, dict) else None
         message = str(item.get("message", "")).strip().splitlines()[:1] or [""]
         where = f"{name}:{line + 1}" if isinstance(line, int) else name
         shown.setdefault((name, rule), []).append(f"{where}: {message[0]}")
@@ -196,13 +367,18 @@ def prepare(python: str, root: Path = ROOT, runner=subprocess.run) -> None:
         raise BaselineError(f"pyright를 준비하지 못했습니다(종료 코드 {result.returncode}). `pip install -e '.[dev,ci]'`로 설치하세요.")
 
 
-def measure(python: str, platforms, root: Path = ROOT, runner=subprocess.run):
-    """({platform: counts}, {(platform, file, rule): lines}, pyright version), platforms run at once."""
+def measure(python: str, platforms, root: Path = ROOT, runner=subprocess.run, *, settings_checked=False):
+    """({platform: counts}, {(platform, file, rule): lines}, pyright version), platforms run at once.
+
+    The layout, the settings and the comments are checked first, before pyright runs
+    (``settings_checked`` when the caller already ran ``check_settings``)."""
     problems = layout_problems(root)
     if problems:
         raise BaselineError(
             "pyright 결과를 바꾸는 스텁이나 검사에서 빠지는 파일이 있습니다: " + ", ".join(problems[:10])
         )
+    if not settings_checked:
+        check_settings(root)
     expected = source_count(root)
     prepare(python, root, runner)
     with ThreadPoolExecutor(max_workers=len(platforms)) as pool:
@@ -255,8 +431,16 @@ def updated(measured: dict, baseline: dict) -> dict:
 def validate(data) -> dict:
     """The baseline's shape. Files are not required to exist: a file that was renamed or removed
     keeps its entries until ``--update`` drops them (measured 0), so the change shows as lowered."""
-    if not isinstance(data, dict) or set(data) != {"_comment", "pyright", "platforms"}:
-        raise BaselineError("기준선 파일의 키는 _comment, pyright, platforms 세 개여야 합니다.")
+    if not isinstance(data, dict) or set(data) != {"_comment", "pyright", "platforms", "not_strict"}:
+        raise BaselineError("기준선 파일의 키는 _comment, pyright, platforms, not_strict 네 개여야 합니다.")
+    not_strict = data["not_strict"]
+    if (
+        not isinstance(not_strict, list) or not all(isinstance(n, str) for n in not_strict)
+        or not_strict != sorted(set(not_strict))
+        or not all(n.startswith(PACKAGE + "/") and n.endswith(".py") and "\\" not in n
+                   and ".." not in n.split("/") for n in not_strict)
+    ):
+        raise BaselineError("기준선 not_strict는 정렬되고 겹치지 않는 agent_dev 안 .py 경로 목록이어야 합니다.")
     if not isinstance(data["pyright"], str) or not data["pyright"]:
         raise BaselineError("기준선 파일의 pyright 버전이 올바르지 않습니다.")
     platforms = data["platforms"]
@@ -338,11 +522,22 @@ def main(argv=None, runner=subprocess.run, root: Path = ROOT, path: Path | None 
         except BaselineError as exc:
             print(f"pyright 기준선 검사를 할 수 없습니다: {exc}", file=sys.stderr)
             return 2
-        sys.stdout.write(render({"_comment": COMMENT, "pyright": version, "platforms": measured}))
+        try:  # the old list, narrowed to files that still exist; never a new name
+            kept = sorted(set(read_baseline(path)["not_strict"]) & set(strict_scope(root)))
+        except BaselineError:
+            kept = []  # the next run fails the ratchet and the list is filled by hand
+        sys.stdout.write(render({"_comment": COMMENT, "pyright": version, "platforms": measured, "not_strict": kept}))
         return 0
     try:
         baseline = read_baseline(path)
-        measured, details, version = measure(sys.executable, platforms, root, runner)
+        strict = check_settings(root)
+        problems = strict_problems(root, strict, baseline["not_strict"], baseline["platforms"])
+        if problems:
+            print("strict 파일 목록이 맞지 않습니다:", file=sys.stderr)
+            for problem in problems:
+                print("  - " + problem, file=sys.stderr)
+            return 1
+        measured, details, version = measure(sys.executable, platforms, root, runner, settings_checked=True)
     except BaselineError as exc:
         print(f"pyright 기준선 검사를 할 수 없습니다: {exc}", file=sys.stderr)
         return 2

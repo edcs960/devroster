@@ -59,6 +59,7 @@ PROTECTED = (
     "agent_dev/domain/scan_report.py",
     "agent_dev/ui/local_web.py",
     "agent_dev/ui/session.py",
+    "agent_dev/ui/terminal_reopen.py",
 )
 # Points kept below the measured value when a floor is set or raised.
 MARGIN_TOTAL = 1

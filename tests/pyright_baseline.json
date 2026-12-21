@@ -1,47 +1,60 @@
 {
-  "_comment": "pyright 오류 기준선(T-41): (플랫폼, 파일, 규칙)별 개수. 줄어들기만 한다. scripts/pyright_baseline.py가 비교하고, --update로 낮추고, pyright를 올리거나 파일을 옮길 때는 --show 출력으로 바꾼 뒤 PR에서 검토한다.",
+  "_comment": "pyright 오류 기준선(T-41): (플랫폼, 파일, 규칙)별 개수. 줄어들기만 한다. scripts/pyright_baseline.py가 비교하고, --update로 낮추고, pyright를 올리거나 파일을 옮길 때는 --show 출력으로 바꾼 뒤 PR에서 검토한다. not_strict는 아직 strict가 아닌 domain·ports 파일로 줄어들기만 한다(새 파일은 pyproject strict에 넣는다).",
+  "not_strict": [
+    "agent_dev/domain/api_retry.py",
+    "agent_dev/domain/console_text.py",
+    "agent_dev/domain/content.py",
+    "agent_dev/domain/context_policy.py",
+    "agent_dev/domain/contracts.py",
+    "agent_dev/domain/criteria_tests.py",
+    "agent_dev/domain/daily_cap.py",
+    "agent_dev/domain/deliverables.py",
+    "agent_dev/domain/design_reference.py",
+    "agent_dev/domain/drift.py",
+    "agent_dev/domain/exec_policy.py",
+    "agent_dev/domain/execution_limits.py",
+    "agent_dev/domain/failure_repeat.py",
+    "agent_dev/domain/findings.py",
+    "agent_dev/domain/handoff_readiness.py",
+    "agent_dev/domain/integration_binding.py",
+    "agent_dev/domain/json_schema.py",
+    "agent_dev/domain/launch_grammar.py",
+    "agent_dev/domain/launch_policy.py",
+    "agent_dev/domain/legacy.py",
+    "agent_dev/domain/live_log.py",
+    "agent_dev/domain/markdown_print.py",
+    "agent_dev/domain/mcp_protocol.py",
+    "agent_dev/domain/model_routing.py",
+    "agent_dev/domain/output_language.py",
+    "agent_dev/domain/price_catalog.py",
+    "agent_dev/domain/project_roles.py",
+    "agent_dev/domain/prompt_cache.py",
+    "agent_dev/domain/review_scorecard.py",
+    "agent_dev/domain/role_policy.py",
+    "agent_dev/domain/runner_failure.py",
+    "agent_dev/domain/scan_compare.py",
+    "agent_dev/domain/scan_report.py",
+    "agent_dev/domain/session_ids.py",
+    "agent_dev/domain/session_output.py",
+    "agent_dev/domain/settings_resolution.py",
+    "agent_dev/domain/skill_frontmatter.py",
+    "agent_dev/domain/skill_selection.py",
+    "agent_dev/domain/spec_review.py",
+    "agent_dev/domain/studio.py",
+    "agent_dev/domain/test_evidence.py",
+    "agent_dev/domain/transitions.py",
+    "agent_dev/domain/usage_policy.py",
+    "agent_dev/domain/usage_record.py",
+    "agent_dev/domain/usage_report.py",
+    "agent_dev/domain/weakening_signals.py",
+    "agent_dev/domain/wording.py",
+    "agent_dev/domain/workflow_graph.py",
+    "agent_dev/ports/workflow.py"
+  ],
   "platforms": {
-    "Darwin": {
-      "agent_dev/adapters/pipe_ownership.py": {
-        "reportAttributeAccessIssue": 2
-      },
-      "agent_dev/adapters/process_group.py": {
-        "reportAttributeAccessIssue": 1
-      }
-    },
+    "Darwin": {},
     "Linux": {},
-    "Windows": {
-      "agent_dev/adapters/bounded_process.py": {
-        "reportAttributeAccessIssue": 1
-      },
-      "agent_dev/adapters/external_tools.py": {
-        "reportAttributeAccessIssue": 2
-      },
-      "agent_dev/adapters/gate_sandbox.py": {
-        "reportAttributeAccessIssue": 1
-      },
-      "agent_dev/adapters/pipe_ownership.py": {
-        "reportArgumentType": 14,
-        "reportAttributeAccessIssue": 10,
-        "reportCallIssue": 1,
-        "reportOptionalMemberAccess": 3
-      },
-      "agent_dev/adapters/process_group.py": {
-        "reportAttributeAccessIssue": 6
-      },
-      "agent_dev/adapters/process_guard.py": {
-        "reportAttributeAccessIssue": 5
-      },
-      "agent_dev/adapters/source_explorer.py": {
-        "reportAttributeAccessIssue": 5
-      },
-      "agent_dev/adapters/source_jobs.py": {
-        "reportAttributeAccessIssue": 4
-      },
-      "agent_dev/adapters/source_search.py": {
-        "reportAttributeAccessIssue": 5
-      }
-    }
+    "Windows": {}
   },
   "pyright": "1.1.414"
 }

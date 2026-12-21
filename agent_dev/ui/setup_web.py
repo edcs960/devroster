@@ -9,6 +9,7 @@ from importlib.resources import files
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
+from agent_dev.adapters import failure_log, gate_sandbox, sandbox_approval, sandbox_settings
 from agent_dev.adapters.ai_providers import metadata
 from agent_dev.adapters.model_catalog import codex_models
 from agent_dev.adapters.presets import PRESETS
@@ -64,6 +65,7 @@ class SetupWeb:
         from urllib.parse import urlsplit
         if self.features.matches(urlsplit(handler.path).path):
             return self.features.handle(handler)
+        payload = None
         try:
             parsed = urlparse(handler.path)
             host = handler.headers.get("Host", "")
@@ -97,6 +99,7 @@ class SetupWeb:
                             "providers": metadata(),
                             "role_catalog": role_catalog(),
                             "skill_catalog": skill_listing(),
+                            "local_ports": sandbox_settings.screen_rules(),
                         },
                     )
                 elif parsed.path == "/api/settings/ai":
@@ -249,9 +252,14 @@ class SetupWeb:
                 # Approval is kept with this user's engine settings, never in the repository.
                 if parsed.path.endswith("approve"):
                     ai_hooks.approve(service.config, service.root, str(payload.get("digest", "")))
+                profile = service.current_profile()[2] or {}
+                verification = profile.get("verification")
+                mode = verification.get("sandbox") if isinstance(verification, dict) else None
                 result = dict(
                     ai_hooks.overview(service.root, service.config),
                     recent=ai_hooks.recent(service.config),
+                    # T-199 S7: what an approved hook port means here (the project's mode on this computer)
+                    isolation=sandbox_approval.hook_isolation(mode or gate_sandbox.DEFAULT_MODE),
                 )
             elif parsed.path == "/api/setup/preset-gates":
                 result = service.preset_gates(payload.get("modules"))
@@ -280,8 +288,11 @@ class SetupWeb:
             )
         except (ValueError, TypeError, KeyError, AttributeError, RecursionError):
             self.send(handler, {"error": "입력 형식과 폴더 경로를 확인해주세요."}, status=400)
-        except (OSError, sqlite3.Error):
-            logging.getLogger(__name__).exception("Storage error while handling %s", urlparse(handler.path).path)
+        except (OSError, sqlite3.Error) as exc:
+            failure_log.log(
+                logging.getLogger(__name__), logging.ERROR, f"Storage error while handling {urlparse(handler.path).path}",
+                exc, failure_log.registered(self.root), root=chosen_root(handler.path, payload),
+            )
             self.send(
                 handler,
                 {"error": "설정을 읽거나 저장하지 못했습니다. 폴더 접근 권한을 확인해주세요."},
@@ -315,6 +326,14 @@ AI_WRITES = {
     "/api/settings/ai/key",
     "/api/settings/ai/import",
 }
+
+
+def chosen_root(path, payload):
+    """The project a request names (``?root=`` or the JSON ``root``), for masking its values in
+    the log; None when it names none."""
+    if isinstance(payload, dict) and isinstance(payload.get("root"), str):
+        return payload["root"] or None
+    return parse_qs(urlparse(path).query).get("root", [""])[0] or None
 
 
 def first_shared_ai(root, result):
@@ -407,7 +426,9 @@ def settings_projects(web):
                     profile_version=effective["profile_version"],
                 )
             except (OSError, ValueError, KeyError, RuntimeError, DomainError, sqlite3.Error) as exc:
-                row.update(available=False, error=str(exc))
+                row.update(available=False, error=failure_log.public_text(
+                    exc, subject="프로젝트 설정을 읽지 못했습니다", what="settings project row",
+                    root=str(row.get("configuration_root") or row["root"])))
         rows.append(row)
     return {"active_root": listing["active_root"], "projects": rows}
 

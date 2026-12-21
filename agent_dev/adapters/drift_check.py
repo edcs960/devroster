@@ -15,15 +15,15 @@ from __future__ import annotations
 
 import json
 import logging
-import tempfile
 import threading
 import time
-from pathlib import Path
 
+from agent_dev.adapters import traceability
 from agent_dev.adapters.daily_spend import DailyCapReached, studio_gate
 from agent_dev.adapters.development_review import ReviewContext, collect
 from agent_dev.adapters.state.sqlite.store import identifier
 from agent_dev.adapters.worktrees import evidence_digest
+from agent_dev.core.cli_home import run_folder
 from agent_dev.domain import criteria_tests, drift, review_scorecard
 from agent_dev.domain.content import digest, holds_value, outbound_strings, redact
 from agent_dev.domain.errors import DomainError, ErrorCode
@@ -230,7 +230,8 @@ def status(db, task_id):
     }
     reqs = requirements(db, task_id)
     # Deterministic, no AI: which criteria have a test named for them at all.
-    result["criteria"] = criteria_tests.coverage(reqs)
+    # A directly written design has no requirements: its DC criteria are shown, the gate stays off.
+    result["criteria"] = criteria_tests.coverage(reqs) if reqs else traceability.design_criteria(db, task_id)["coverage"]
     mode = drift.gate_mode(_resolved(db, task_id))
     result["gate"] = drift.gate(
         mode,
@@ -251,7 +252,7 @@ def require_clear(db, task_id):
     return gate
 
 
-def after_verification(config_root, db, task_id, generator=None):
+def after_verification(config_root, db, task_id, generator=None, guard=None):
     """Run the check once verification passed, when the project joined it to verification.
 
     Waits for the reviewer: verification runs in a command that ends right after. Never
@@ -266,21 +267,22 @@ def after_verification(config_root, db, task_id, generator=None):
         from agent_dev.domain.output_language import DEFAULT
 
         language = project_guidance(config_root, "specs").get("language") or DEFAULT
-        return start(config_root, db, task_id, registered_secrets(config_root), language, generator, wait=True)["gate"]
+        return start(config_root, db, task_id, registered_secrets(config_root), language, generator, wait=True, guard=guard)["gate"]
     except Exception as exc:  # noqa: BLE001 -- verification already passed; report, never fail it.
         message = str(exc) if isinstance(exc, DomainError) else "드리프트 검사를 시작하지 못했습니다."
         return {"mode": "", "state": "skipped", "blocks": False, "message": message}
 
 
-def start(config_root, db, task_id, secrets=(), language="Korean", generator=None, wait=False):
-    """Queue one drift check in the background; ``generator`` replaces the AI call in tests."""
+def start(config_root, db, task_id, secrets=(), language="Korean", generator=None, wait=False, guard=None):
+    """Queue one drift check in the background; ``generator`` replaces the AI call in tests.
+    ``guard``: a ready run's RunGuard (T-172), asked for the reviewer and before the send."""
     from agent_dev.adapters import workspace_trust
 
     workspace_trust.require(config_root, "드리프트 검사")
-    from agent_dev.adapters.secrets import require_readable
+    from agent_dev.adapters.secrets import merged, require_readable
 
     # D-20: the diff goes to an AI masked with the full list only (the one that passed the check).
-    secrets = tuple(set(secrets) | set(require_readable(config_root)))
+    secrets = merged(secrets, require_readable(config_root))
     context = ReviewContext(db, task_id, secrets)
     if status(db, task_id)["running"]:
         raise DomainError(ErrorCode.POLICY_VIOLATION, "드리프트 검사가 이미 진행 중입니다.")
@@ -301,6 +303,8 @@ def start(config_root, db, task_id, secrets=(), language="Korean", generator=Non
     project = db.rows("SELECT project_id FROM tasks WHERE id=?", (task_id,))[0]["project_id"]
     trust = TrustScope(str(db.path), project, marked(context.resolved))
     provider, model, config = reviewer(config_root, developer, trust)
+    if guard is not None:
+        guard.drift(task_id, provider, model)  # a reviewer or billing other than confirmed: no check (D44)
     # T-27 2/2: requirement texts were stored before a value may have been registered, so they
     # are masked right before sending (ids stay: findings are matched by them). Module ids and
     # file paths head each diff block unmasked (findings name them), so a secret in one stops
@@ -345,10 +349,13 @@ def start(config_root, db, task_id, secrets=(), language="Korean", generator=Non
     # once more as a whole; ids were checked above and stay as they are.
     data = _outbound_requirements(data, outbound)
     criteria = {c["id"] for r in reqs for c in r["acceptance"]}
+    spend_gate = studio_gate(config_root) if guard is None else studio_gate(config_root, extra=lambda: guard.require_send(task_id))
+    if guard is not None:
+        config = dict(config, skill_gate=spend_gate)  # again right before the send itself (D50)
     worker = threading.Thread(
         target=_run,
         args=(context, task_id, check_id, data, provider, model, config, {r["id"] for r in reqs}, criteria, files, truncated, generator, checked, trust,
-              studio_gate(config_root)),
+              spend_gate),
         name="devroster-drift",
         daemon=True,
     )
@@ -384,8 +391,12 @@ def _run(context, task_id, check_id, data, provider, model, config, req_ids, cri
 
     acquired = False
     try:
-        workspace = Path(tempfile.mkdtemp(prefix="devroster-drift-"))
-        with ExecutionSafety(store).lease("drift:" + task_id, ttl=120, holder=check_id) as lease:
+        # The AI CLI's folder: in DevRoster's CLI folder, not the temporary one an isolated role of
+        # another task may write (a settings file or AGENTS.md put there would steer the check),
+        # and removed afterwards (T-159).
+        with run_folder("drift") as workspace, ExecutionSafety(store).lease(
+            "drift:" + task_id, ttl=120, holder=check_id
+        ) as lease:
             acquired = True
             if not _owned(store, lease, task_id, check_id):
                 return  # replaced while waiting for the lease: no AI call, nothing recorded

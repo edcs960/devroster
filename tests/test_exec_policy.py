@@ -7,7 +7,7 @@ import sys
 import pytest
 
 from agent_dev.adapters import process_launcher
-from agent_dev.domain import exec_policy
+from agent_dev.domain import env_routing, exec_policy
 from tests.test_execution_view import (
     Runner,
     runtime,  # noqa: F401 - fixture
@@ -92,3 +92,11 @@ def test_git_calls_have_a_time_limit_and_report_it(monkeypatch, tmp_path):
     with pytest.raises(RuntimeError, match="300 seconds"):
         git_publish.git_output(tmp_path, ["status"])
     assert calls[0]["timeout"] == 300 and calls[0]["env"]["GIT_TERMINAL_PROMPT"] == "0"
+
+
+def test_proxy_names_are_found_in_any_letter_case():
+    env = {"Https_Proxy": "a", "PATH": "/b", "no_proxy": "c", "FTP_PROXY": "d", "PROXY": "e", "all_proxy": "f"}
+    assert exec_policy.proxy_names(env) == ("Https_Proxy", "no_proxy", "FTP_PROXY", "all_proxy")
+    # the trust review warns about every proxy name and the two Node settings, as before (T-183)
+    assert env_routing.NAMES == {*exec_policy.PROXY, "NODE_OPTIONS", "NODE_EXTRA_CA_CERTS"}
+    assert env_routing.routes_ai_requests("ftp_proxy") and env_routing.routes_ai_requests("NODE_OPTIONS")

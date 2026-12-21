@@ -7,7 +7,11 @@ import uuid
 from dataclasses import replace
 from typing import Any
 
+from agent_dev.adapters.state.sqlite import note_store, reentry
 from agent_dev.adapters.state.sqlite.database import Database
+from agent_dev.adapters.state.sqlite.resume_void import VOID_QUERY
+from agent_dev.application.design import DesignAssessment
+from agent_dev.domain import ready_run
 from agent_dev.domain.content import canonical, digest, redact
 from agent_dev.domain.contracts import TaskRecord
 from agent_dev.domain.errors import DomainError, ErrorCode
@@ -31,20 +35,20 @@ def validate_dag(tasks: list[dict], existing: set[str] | frozenset[str] = frozen
         for task in tasks
     ):
         raise DomainError(
-            ErrorCode.INVALID_INPUT, "Tasks require ID/title strings and a dependency list."
+            ErrorCode.INVALID_INPUT, "작업마다 ID·제목 문자열과 의존 작업 목록이 있어야 합니다."
         )
     edges = {task["id"]: list(task.get("depends_on", [])) for task in tasks}
     if len(edges) != len(tasks):
-        raise DomainError(ErrorCode.INVALID_INPUT, "Duplicate task ID.")
+        raise DomainError(ErrorCode.INVALID_INPUT, "작업 ID가 중복됩니다. 작업마다 다른 ID를 쓰세요.")
     visiting, visited = set(), set()
 
     def visit(task_id):
         if task_id in visiting:
-            raise DomainError(ErrorCode.INVALID_INPUT, "Task dependency cycle.")
+            raise DomainError(ErrorCode.INVALID_INPUT, "작업 의존 관계에 순환이 있습니다. 순환이 없도록 의존 작업을 고치세요.")
         if task_id in visited or task_id in existing:
             return
         if task_id not in edges:
-            raise DomainError(ErrorCode.INVALID_INPUT, "Unknown task dependency.")
+            raise DomainError(ErrorCode.INVALID_INPUT, "의존 작업 중 계획에 없는 작업이 있습니다. 의존 작업 ID를 확인하세요.")
         visiting.add(task_id)
         for dependency in edges[task_id]:
             visit(dependency)
@@ -55,13 +59,14 @@ def validate_dag(tasks: list[dict], existing: set[str] | frozenset[str] = frozen
         visit(task_id)
 
 
-class WorkflowRepository:
+class WorkflowRepository(note_store.ResumeNoteStore):
     def __init__(self, db: Database, *, clock=time.time, secrets: tuple[str, ...] = ()):
         self.db, self.clock, self.secrets = db, clock, secrets
         # Project hook observer (ai_hooks.HookObserver); None when the project has no hooks.
         self.hook_observer: Any = None
         self.spend_limit: Any = None  # today's spend against the workspace's daily cap (T-72)
         self.skill_lock: Any = None  # the approved skills still in place (T-113)
+        self.run_guard: Any = None  # a ready run's check before each new AI call (T-172)
 
     def _json(self, content) -> str:
         return canonical(redact(content, self.secrets))
@@ -79,6 +84,8 @@ class WorkflowRepository:
         observer = self.hook_observer
         if observer is not None:
             observer.notify(aggregate_id, kind, payload)  # Queues only; hooks run elsewhere.
+        if kind in ready_run.TASK_KINDS:  # one summary per run goes out, never one per task (T-172 D32)
+            return event_id
         project_kinds = {
             "ProjectRegistered",
             "ProfileRevised",
@@ -92,7 +99,7 @@ class WorkflowRepository:
             owner = connection.execute(
                 "SELECT id FROM projects WHERE id=?", (aggregate_id,)
             ).fetchone()
-        elif kind in {"PlanCreated", "PlanDraftCreated", "PlanTasksMaterialized"} or (
+        elif kind in {"PlanCreated", "PlanDraftCreated", "PlanTasksMaterialized", *ready_run.KINDS} or (
             kind == "ApprovalRecorded" and payload.get("target_type") == "plan"
         ):
             owner = connection.execute(
@@ -125,7 +132,7 @@ class WorkflowRepository:
                         "aggregate_id": aggregate_id,
                         "project_id": project_id,
                         "kind": kind,
-                        "payload": payload,
+                        "payload": note_store.outbound(kind, ready_run.outbound(kind, payload)),  # T-176, T-172
                     }
                 ),
                 "pending",
@@ -136,6 +143,12 @@ class WorkflowRepository:
 
     def event(self, aggregate_id: str, kind: str, payload: dict) -> str:
         with self.db.transaction() as connection:
+            return self._event(connection, aggregate_id, kind, payload)
+
+    def event_fenced(self, lease: dict, aggregate_id: str, kind: str, payload: dict) -> str:
+        """An event written only while ``lease`` is still held, checked in the same write (T-172 D38)."""
+        with self.db.transaction() as connection:
+            self.assert_lease(connection, lease)
             return self._event(connection, aggregate_id, kind, payload)
 
     def recover_attempts(self, task_id, lease):
@@ -199,7 +212,7 @@ class WorkflowRepository:
                 "SELECT version FROM projects WHERE id=?", (project_id,)
             ).fetchone()
             if row is None or row[0] != expected_version:
-                raise DomainError(ErrorCode.STALE_VERSION, "Project version changed.")
+                raise DomainError(ErrorCode.STALE_VERSION, "프로젝트 버전이 바뀌었습니다. 새로 불러온 뒤 다시 시도하세요.")
             version = connection.execute(
                 "SELECT MAX(version)+1 FROM project_profile_versions WHERE project_id=?",
                 (project_id,),
@@ -221,7 +234,7 @@ class WorkflowRepository:
                 "SELECT version FROM projects WHERE id=?", (project_id,)
             ).fetchone()
             if row is None or row[0] != expected_version:
-                raise DomainError(ErrorCode.STALE_VERSION, "Project version changed.")
+                raise DomainError(ErrorCode.STALE_VERSION, "프로젝트 버전이 바뀌었습니다. 새로 불러온 뒤 다시 시도하세요.")
             latest = connection.execute(
                 "SELECT version, content_json FROM project_profile_versions WHERE project_id=? "
                 "ORDER BY version DESC LIMIT 1",
@@ -246,7 +259,7 @@ class WorkflowRepository:
             ).fetchone()
             if owner and owner[0] != project_id:
                 raise DomainError(
-                    ErrorCode.POLICY_VIOLATION, "Design identifier belongs to another project."
+                    ErrorCode.POLICY_VIOLATION, "설계 문서 ID가 다른 프로젝트에 속합니다."
                 )
             version = connection.execute(
                 "SELECT COALESCE(MAX(version),0)+1 FROM design_documents WHERE id=?", (design_id,)
@@ -267,7 +280,7 @@ class WorkflowRepository:
 
     def approve(self, target_type: str, target_id: str, version: int, actor: str) -> str:
         if target_type not in {"design", "plan"} or not actor:
-            raise DomainError(ErrorCode.INVALID_INPUT, "Approval target and actor required.")
+            raise DomainError(ErrorCode.INVALID_INPUT, "승인 대상과 승인자가 필요합니다.")
         with self.db.transaction() as connection:
             if target_type == "design":
                 row = connection.execute(
@@ -277,7 +290,7 @@ class WorkflowRepository:
                     "SELECT MAX(version) FROM design_documents WHERE id=?", (target_id,)
                 ).fetchone()[0]
                 if row is None or version != latest:
-                    raise DomainError(ErrorCode.STALE_VERSION, "Design version changed.")
+                    raise DomainError(ErrorCode.STALE_VERSION, "설계 문서 버전이 바뀌었습니다. 새 버전을 확인한 뒤 다시 승인하세요.")
             else:
                 row = connection.execute(
                     "SELECT * FROM task_plans WHERE id=? AND version=?", (target_id, version)
@@ -286,11 +299,10 @@ class WorkflowRepository:
                     connection, row["design_id"], row["design_version"]
                 ):
                     raise DomainError(
-                        ErrorCode.APPROVAL_REQUIRED, "Current design approval required."
+                        ErrorCode.APPROVAL_REQUIRED, "현재 설계 문서 승인이 필요합니다. 설계 문서를 먼저 승인하세요."
                     )
-            if target_type == "design":
-                from agent_dev.application.design import DesignAssessment
-
+            # T-173: a version already validly approved passed the rules of its time.
+            if target_type == "design" and not self._design_approved(connection, target_id, version):
                 assessment = DesignAssessment().assess(row["content"])
                 if not assessment.sufficient:
                     raise DomainError(ErrorCode.APPROVAL_REQUIRED, assessment.question)
@@ -344,7 +356,7 @@ class WorkflowRepository:
         plan = connection.execute("SELECT * FROM task_plans WHERE id=?", (plan_id,)).fetchone()
         expected = digest(redact(pending_tasks, self.secrets))
         if plan["digest"] != expected:
-            raise DomainError(ErrorCode.POLICY_VIOLATION, "Plan draft task digest mismatch.")
+            raise DomainError(ErrorCode.POLICY_VIOLATION, "계획 초안의 작업 해시가 기록과 다릅니다.")
         validate_dag(pending_tasks)
         project_id = plan["project_id"]
         for task in pending_tasks:
@@ -355,7 +367,7 @@ class WorkflowRepository:
                     task["id"],
                     project_id,
                     plan_id,
-                    task["title"],
+                    redact(task["title"], self.secrets),
                     task.get("priority", "medium"),
                     self._json(task),
                 ),
@@ -389,7 +401,7 @@ class WorkflowRepository:
                 if impact["task_id"] is None or impact["disposition"] == "excluded":
                     continue
                 if followup not in task_ids:
-                    raise DomainError(ErrorCode.POLICY_VIOLATION, "Invalid frozen follow-up mapping.")
+                    raise DomainError(ErrorCode.POLICY_VIOLATION, "고정된 후속 작업 연결이 올바르지 않습니다.")
                 connection.execute(
                     "UPDATE requirement_change_impacts SET followup_task_id=? WHERE change_id=? AND task_id=? AND requirement_id=?",
                     (followup, change["id"], impact["task_id"], impact["requirement_id"]),
@@ -422,13 +434,13 @@ class WorkflowRepository:
         validate_dag(tasks)
         with self.db.transaction() as connection:
             if not self._design_approved(connection, design_id, design_version):
-                raise DomainError(ErrorCode.APPROVAL_REQUIRED, "Current design approval required.")
+                raise DomainError(ErrorCode.APPROVAL_REQUIRED, "현재 설계 문서 승인이 필요합니다. 설계 문서를 먼저 승인하세요.")
             owner = connection.execute(
                 "SELECT project_id FROM design_documents WHERE id=? AND version=?",
                 (design_id, design_version),
             ).fetchone()[0]
             if owner != project_id:
-                raise DomainError(ErrorCode.POLICY_VIOLATION, "Design belongs to another project.")
+                raise DomainError(ErrorCode.POLICY_VIOLATION, "설계 문서가 다른 프로젝트에 속합니다.")
             connection.execute(
                 "INSERT INTO task_plans VALUES(?,?,?,?,?,?, 'approval_pending')",
                 (
@@ -448,7 +460,7 @@ class WorkflowRepository:
                         task["id"],
                         project_id,
                         plan_id,
-                        task["title"],
+                        redact(task["title"], self.secrets),
                         task.get("priority", "medium"),
                         self._json(task),
                     ),
@@ -475,7 +487,7 @@ class WorkflowRepository:
     def task(self, task_id: str) -> TaskRecord:
         rows = self.db.rows("SELECT * FROM tasks WHERE id=?", (task_id,))
         if not rows:
-            raise DomainError(ErrorCode.INVALID_INPUT, "Unknown task ID.")
+            raise DomainError(ErrorCode.INVALID_INPUT, "알 수 없는 작업 ID입니다. 작업 목록에서 ID를 확인하세요.")
         return self._record(rows[0])
 
     def _approved(self, connection, task_id: str) -> bool:
@@ -497,13 +509,16 @@ class WorkflowRepository:
         with self.db.transaction() as connection:
             return bool(self._approved(connection, task_id))
 
-    def create_snapshot(self, task_id: str, resolved: dict) -> str:
+    def create_snapshot(self, task_id: str, resolved: dict, fresh: bool = False) -> str:
+        """``fresh``: ``resolved`` was made from a confirmed basis, so a snapshot made meanwhile is refused."""
         with self.db.transaction() as connection:
             row = connection.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
             if row is None or not self._approved(connection, task_id):
                 raise DomainError(
-                    ErrorCode.APPROVAL_REQUIRED, "Current design and plan approvals required."
+                    ErrorCode.APPROVAL_REQUIRED, "현재 설계 문서와 계획 승인이 필요합니다. 두 승인을 먼저 받으세요."
                 )
+            if row["snapshot_id"] and fresh:
+                raise DomainError(ErrorCode.STALE_VERSION, "이 작업의 실행 조건(스냅샷)이 이미 만들어졌습니다.")
             if row["snapshot_id"]:
                 return row["snapshot_id"]
             snapshot_id = identifier()
@@ -521,7 +536,7 @@ class WorkflowRepository:
             ).fetchone()[0]
             if safe.get("design") != approved_content:
                 raise DomainError(
-                    ErrorCode.POLICY_VIOLATION, "Snapshot design differs from approved document."
+                    ErrorCode.POLICY_VIOLATION, "실행 조건(스냅샷)의 설계 문서가 승인한 문서와 다릅니다."
                 )
             safe["approval_binding"] = {
                 "design_digest": design[0],
@@ -556,11 +571,11 @@ class WorkflowRepository:
             (task_id,),
         )
         if not rows:
-            raise DomainError(ErrorCode.APPROVAL_REQUIRED, "Input snapshot required.")
+            raise DomainError(ErrorCode.APPROVAL_REQUIRED, "승인된 실행 조건(스냅샷)이 필요합니다. 작업을 다시 승인하세요.")
         row = rows[0]
         result = json.loads(row["resolved_json"])
         if digest(result) != row["digest"]:
-            raise DomainError(ErrorCode.POLICY_VIOLATION, "Input snapshot digest mismatch.")
+            raise DomainError(ErrorCode.POLICY_VIOLATION, "실행 조건(스냅샷) 해시가 승인한 값과 다릅니다.")
         return {"id": row["id"], "digest": row["digest"], "resolved": result}
 
     def dependencies_complete(self, task_id: str) -> bool:
@@ -581,7 +596,7 @@ class WorkflowRepository:
             or row["token"] != lease["token"]
             or row["expires_at"] <= self.clock()
         ):
-            raise DomainError(ErrorCode.LEASE_CONFLICT, "Lease expired or superseded.")
+            raise DomainError(ErrorCode.LEASE_CONFLICT, "작업 점유가 만료되었거나 다른 실행으로 넘어갔습니다.")
 
     def record_usage_thresholds(self, task_id, policy) -> list:
         """Record each newly crossed estimated-budget threshold once (with the usage write path)."""
@@ -652,6 +667,8 @@ class WorkflowRepository:
     def _daily_cap(self, task_id, pending):
         """("DAILY_CAP", today) when the workspace's daily cap is reached or cannot be read (T-72);
         the task's own budget is checked first. A resume never approves past it (U3)."""
+        if self.run_guard is not None and (stop := self.run_guard.check(task_id, pending)):
+            return stop  # ("READY_RUN_LIMIT", info): before the no-cap return, so a removed cap stops too
         if self.spend_limit is None:
             return self.skill_lock.check(task_id) if self.skill_lock else (False, None)
         try:
@@ -701,18 +718,18 @@ class WorkflowRepository:
                 self.assert_change_allowed(task_id, connection)
             row = connection.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
             if row is None:
-                raise DomainError(ErrorCode.INVALID_INPUT, "Unknown task ID.")
+                raise DomainError(ErrorCode.INVALID_INPUT, "알 수 없는 작업 ID입니다. 작업 목록에서 ID를 확인하세요.")
             if context.expected_version is None:
-                raise DomainError(ErrorCode.INVALID_INPUT, "Expected version required.")
+                raise DomainError(ErrorCode.INVALID_INPUT, "기준 버전이 필요합니다.")
             if lease is not None:
                 self._task_lease(task_id, lease)
                 self.assert_lease(connection, lease)
             if target in {TaskStatus.READY, TaskStatus.RUNNING} and not self._approved(
                 connection, task_id
             ):
-                raise DomainError(ErrorCode.APPROVAL_REQUIRED, "Current approvals invalidated.")
+                raise DomainError(ErrorCode.APPROVAL_REQUIRED, "현재 승인이 무효가 되었습니다. 바뀐 내용을 확인하고 다시 승인하세요.")
             if target == TaskStatus.RUNNING and lease is None:
-                raise DomainError(ErrorCode.LEASE_CONFLICT, "Task lease required.")
+                raise DomainError(ErrorCode.LEASE_CONFLICT, "작업 점유가 필요합니다.")
             if target == TaskStatus.RUNNING:
                 dependencies = connection.execute(
                     "SELECT t.state FROM task_dependencies d JOIN tasks t ON t.id=d.depends_on_task_id "
@@ -725,7 +742,7 @@ class WorkflowRepository:
                     lease_acquired=True,
                 )
                 if not row["snapshot_id"]:
-                    raise DomainError(ErrorCode.APPROVAL_REQUIRED, "Input snapshot required.")
+                    raise DomainError(ErrorCode.APPROVAL_REQUIRED, "승인된 실행 조건(스냅샷)이 필요합니다. 작업을 다시 승인하세요.")
             if target == TaskStatus.VERIFYING:
                 snapshot = connection.execute(
                     "SELECT resolved_json FROM input_snapshots WHERE id=?", (row["snapshot_id"],)
@@ -776,10 +793,13 @@ class WorkflowRepository:
     @staticmethod
     def _task_lease(task_id: str, lease: dict) -> None:
         if lease.get("resource") != f"task:{task_id}":
-            raise DomainError(ErrorCode.LEASE_CONFLICT, "Lease belongs to another task.")
+            raise DomainError(ErrorCode.LEASE_CONFLICT, "작업 점유가 다른 작업의 것입니다.")
 
     def generation(self, task_id: str) -> int:
         return self.db.rows("SELECT generation FROM tasks WHERE id=?", (task_id,))[0]["generation"]
+
+    def void_version(self, task_id: str) -> int:  # no older conversation is resumed (resume_void, T-143)
+        return int(dict(self.db.rows(VOID_QUERY, (task_id,))[0]).get("v") or 0)
 
     def begin_attempt(self, task_id: str, phase_id: str, key: str, lease: dict) -> dict:
         self._task_lease(task_id, lease)
@@ -793,7 +813,7 @@ class WorkflowRepository:
                 or not self._approved(connection, task_id)
             ):
                 raise DomainError(
-                    ErrorCode.APPROVAL_REQUIRED, "Phase requires an approved running task."
+                    ErrorCode.APPROVAL_REQUIRED, "단계는 승인되어 실행 중인 작업에서만 돌 수 있습니다."
                 )
             existing = connection.execute(
                 "SELECT * FROM phase_attempts WHERE idempotency_key=? "
@@ -807,14 +827,14 @@ class WorkflowRepository:
             ):
                 raise DomainError(
                     ErrorCode.POLICY_VIOLATION,
-                    "Phase idempotency key belongs to another execution.",
+                    "단계 요청 키가 다른 실행의 것입니다.",
                 )
             if existing and existing["state"] == "passed":
                 return dict(existing)
             if existing:
                 # Only a new fencing token may recover a crashed running attempt.
                 if existing["lease_token"] == lease["token"]:
-                    raise DomainError(ErrorCode.LEASE_CONFLICT, "Phase already running.")
+                    raise DomainError(ErrorCode.LEASE_CONFLICT, "이 단계가 이미 실행 중입니다.")
                 connection.execute(
                     "UPDATE phase_attempts SET state='interrupted',ended_at=? WHERE id=?",
                     (self.clock(), existing["id"]),
@@ -856,7 +876,7 @@ class WorkflowRepository:
 
     def finish_attempt(self, attempt_id: str, state: str, lease: dict, evidence=None) -> None:
         if state not in {"passed", "failed", "interrupted", "waiting_for_capacity"}:
-            raise DomainError(ErrorCode.INVALID_INPUT, "Invalid phase result.")
+            raise DomainError(ErrorCode.INVALID_INPUT, "단계 결과가 올바르지 않습니다.")
         with self.db.transaction() as connection:
             self.assert_lease(connection, lease)
             row = connection.execute(
@@ -864,7 +884,7 @@ class WorkflowRepository:
             ).fetchone()
             if row is None or row["state"] != "running" or row["lease_token"] != lease["token"]:
                 raise DomainError(
-                    ErrorCode.POLICY_VIOLATION, "Phase attempt is not owned and running."
+                    ErrorCode.POLICY_VIOLATION, "이 단계 시도는 지금 점유한 실행 중 시도가 아닙니다."
                 )
             self._task_lease(row["task_id"], lease)
             connection.execute(
@@ -929,7 +949,7 @@ class WorkflowRepository:
             ).fetchone()
             retries = row["retries"] if row else 0
             if retries >= max_reentries:
-                raise DomainError(ErrorCode.POLICY_VIOLATION, "Finding retry budget exhausted.")
+                raise DomainError(ErrorCode.POLICY_VIOLATION, "지적 사항 재시도 횟수를 모두 썼습니다.")
             if row:
                 connection.execute("UPDATE findings SET retries=retries+1, evidence=COALESCE(?, evidence) WHERE id=?",
                                    (evidence, row["id"]))  # fmt: skip
@@ -938,47 +958,7 @@ class WorkflowRepository:
                     "INSERT INTO findings VALUES(?,?,?,'high',?,'open',?,1)",
                     (identifier(), task_id, fingerprint, phase_ids[0], evidence or ""),
                 )
-            generation = connection.execute(
-                "SELECT generation+1 FROM tasks WHERE id=?", (task_id,)
-            ).fetchone()[0]
-            # Reuse unaffected passes in the new generation; never mutate terminal attempts.
-            passed = connection.execute(
-                "SELECT * FROM phase_attempts WHERE task_id=? AND state='passed' AND generation=?",
-                (task_id, generation - 1),
-            ).fetchall()
-            for attempt in passed:
-                if attempt["phase_id"] not in phase_ids:
-                    number = connection.execute(
-                        "SELECT MAX(attempt_no)+1 FROM phase_attempts WHERE task_id=? AND phase_id=?",
-                        (task_id, attempt["phase_id"]),
-                    ).fetchone()[0]
-                    key = digest(
-                        [task_id, attempt["phase_id"], generation, "inherited", attempt["id"]]
-                    )
-                    connection.execute(
-                        "INSERT INTO phase_attempts VALUES(?,?,?,?,?,'passed',?,?,?,?,?)",
-                        (
-                            identifier(),
-                            task_id,
-                            attempt["phase_id"],
-                            number,
-                            generation,
-                            key,
-                            lease["resource"],
-                            lease["token"],
-                            self.clock(),
-                            self.clock(),
-                        ),
-                    )
-            old_nodes = connection.execute(
-                "SELECT * FROM workflow_node_runs WHERE task_id=? AND generation=? AND state IN ('passed','skipped')",
-                (task_id, generation - 1),
-            ).fetchall()
-            for node in old_nodes:
-                if node["node_id"] not in phase_ids:
-                    connection.execute("INSERT INTO workflow_node_runs VALUES(?,?,?,?,?,?,?)",
-                        (task_id,node["node_id"],generation,node["state"],node["input_digest"],node["result_json"],0))
-            connection.execute("UPDATE tasks SET generation=?,version=version+1 WHERE id=?", (generation, task_id))
+            generation = reentry.advance(self, connection, task_id, phase_ids, lease)
             self._event(
                 connection,
                 task_id,
@@ -1012,13 +992,13 @@ class WorkflowRepository:
             self.assert_lease(sql,lease)
             task=sql.execute("SELECT * FROM tasks WHERE id=?",(task_id,)).fetchone()
             if task is None or task["generation"]!=generation or task["state"]!='running' or not self._approved(sql,task_id):
-                raise DomainError(ErrorCode.POLICY_VIOLATION,"Late Workflow result or invalid task approval.")
+                raise DomainError(ErrorCode.POLICY_VIOLATION,"늦게 도착한 Workflow 결과이거나 작업 승인이 유효하지 않습니다.")
             row=sql.execute("SELECT * FROM workflow_node_runs WHERE task_id=? AND node_id=? AND generation=?",(task_id,node_id,generation)).fetchone()
             if row and expected_version is not None and row['version']!=expected_version:
-                raise DomainError(ErrorCode.STALE_VERSION,"Workflow node changed.")
+                raise DomainError(ErrorCode.STALE_VERSION,"Workflow 단계가 바뀌었습니다. 화면을 새로고침하세요.")
             if row and row['state'] in {'passed','skipped'}:
                 if row['state']==state and row['input_digest']==input_digest:return dict(row)
-                raise DomainError(ErrorCode.POLICY_VIOLATION,"Terminal Workflow node is immutable.")
+                raise DomainError(ErrorCode.POLICY_VIOLATION,"끝난 Workflow 단계는 바꿀 수 없습니다.")
             previous=sql.execute("SELECT MAX(version) FROM workflow_node_runs WHERE task_id=? AND node_id=?",(task_id,node_id)).fetchone()[0]
             version=(previous+1) if previous is not None else 0
             sql.execute("INSERT INTO workflow_node_runs VALUES(?,?,?,?,?,?,?) ON CONFLICT(task_id,node_id,generation) DO UPDATE SET state=excluded.state,input_digest=excluded.input_digest,result_json=excluded.result_json,version=excluded.version",
@@ -1028,9 +1008,9 @@ class WorkflowRepository:
 
     def approve_node(self,task_id,node_id,actor,decision,expected_version,lease,note=""):
         if not isinstance(actor,str) or not actor.strip() or len(actor)>120 or decision not in {'approved','rejected'} or type(expected_version) is not int:
-            raise DomainError(ErrorCode.INVALID_INPUT,"Actor, decision and expected node version required.")
+            raise DomainError(ErrorCode.INVALID_INPUT,"승인자·결정·기준 단계 버전이 필요합니다.")
         if not isinstance(note,str) or len(note)>4000:
-            raise DomainError(ErrorCode.INVALID_INPUT,"Approval note must be text up to 4000 characters.")
+            raise DomainError(ErrorCode.INVALID_INPUT,"승인 메모는 4000자 이하 글이어야 합니다.")
         note=redact(note.strip(),self.secrets)
         self._task_lease(task_id,lease)
         with self.db.transaction() as sql:
@@ -1038,15 +1018,15 @@ class WorkflowRepository:
             self.assert_lease(sql,lease)
             task=sql.execute("SELECT * FROM tasks WHERE id=?",(task_id,)).fetchone()
             if task is None or task['state']!='blocked' or not self._approved(sql,task_id):
-                raise DomainError(ErrorCode.APPROVAL_REQUIRED,"Current blocked approved task required.")
+                raise DomainError(ErrorCode.APPROVAL_REQUIRED,"승인된 작업이 지금 막힌 상태여야 합니다.")
             snap=sql.execute("SELECT * FROM input_snapshots WHERE id=?",(task['snapshot_id'],)).fetchone()
             graph=json.loads(snap['resolved_json']).get('workflow_graph',{})
             node=next((n for n in graph.get('nodes',[]) if n['id']==node_id),None)
             if not node or node['kind']!='approval' or node.get('actor',actor)!=actor:
-                raise DomainError(ErrorCode.POLICY_VIOLATION,"Approval actor or node identity mismatch.")
+                raise DomainError(ErrorCode.POLICY_VIOLATION,"승인자나 단계 정보가 승인 요청과 다릅니다.")
             run=sql.execute("SELECT * FROM workflow_node_runs WHERE task_id=? AND node_id=? AND generation=?",(task_id,node_id,task['generation'])).fetchone()
             if run is None or run['state']!='awaiting_approval' or run['version']!=expected_version:
-                raise DomainError(ErrorCode.STALE_VERSION,"Approval node version or generation changed.")
+                raise DomainError(ErrorCode.STALE_VERSION,"승인할 단계의 버전이나 회차가 바뀌었습니다. 화면을 새로고침한 뒤 다시 승인하세요.")
             approval_id=identifier()
             sql.execute("INSERT INTO workflow_node_approvals VALUES(?,?,?,?,?,?,?,?,?)",(approval_id,task_id,node_id,task['generation'],snap['digest'],run['input_digest'],actor,decision,self.clock()))
             # The note carries the user's decisions on open questions to later roles.
