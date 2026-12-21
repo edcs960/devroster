@@ -13,6 +13,7 @@ jobs:
   quality:
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false  # the other Python's result is needed even when one fails
       matrix:
         python: ${{ fromJSON((github.event_name == 'workflow_dispatch' || !github.event.repository.private) && '["3.11", "3.14"]' || '["3.11"]') }}
     steps:

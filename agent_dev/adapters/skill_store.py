@@ -24,7 +24,7 @@ from pathlib import Path
 from urllib.parse import unquote
 
 from agent_dev import defaults
-from agent_dev.adapters import failure_log, safe_write
+from agent_dev.adapters import failure_log, git_guard, safe_write
 from agent_dev.adapters.dependency_links import EXCLUDE_REFUSED, git_common, rewrite_exclude
 from agent_dev.domain.errors import DomainError, ErrorCode
 from agent_dev.domain.skill_frontmatter import frontmatter
@@ -263,10 +263,10 @@ def _remove(path: Path) -> None:
 
 
 def _git(*args, cwd=None):
-    environment = dict(os.environ, GIT_TERMINAL_PROMPT="0")
+    environment = git_guard.env(dict(os.environ, GIT_TERMINAL_PROMPT="0"), fetch_missing=True)
     try:
         result = subprocess.run(
-            ["git", *args],
+            ["git", *git_guard.INTERNAL, *args],
             cwd=cwd,
             env=environment,
             capture_output=True,

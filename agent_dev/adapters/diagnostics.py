@@ -71,10 +71,15 @@ def diagnose(root: Path, *, check_auth=False, fix_permissions=False, protect_cre
         sys.version.split()[0],
         "Python 3.11 이상을 사용해주세요.",
     )
+    try:
+        git_problem = "" if git_guard.git_version() != (0, 0) else "Git을 찾을 수 없습니다."
+        git_guard.refuse_unstoppable()
+    except DomainError as error:
+        git_problem = str(error)
     add(
         "git",
-        "pass" if shutil.which("git") else "fail",
-        "Git을 찾았습니다." if shutil.which("git") else "Git을 찾을 수 없습니다.",
+        "fail" if git_problem else "pass",
+        git_problem or "Git을 찾았습니다.",
         "Git을 설치하고 커밋이 있는 소스 저장소를 준비해주세요.",
     )
     marker = None
@@ -279,7 +284,7 @@ def diagnose(root: Path, *, check_auth=False, fix_permissions=False, protect_cre
                     else "작업 공간 폴더가 Git에 추가될 수 있습니다.",
                     "/.agent-dev/ 와 생성 결과 폴더를 .gitignore 에 추가해주세요.",
                 )
-        except (OSError, subprocess.TimeoutExpired):
+        except (OSError, subprocess.TimeoutExpired, DomainError):  # DomainError: this git is refused
             add(
                 f"repository:{name}",
                 "fail",

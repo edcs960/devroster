@@ -9,7 +9,7 @@ from pathlib import Path
 from agent_dev.adapters.ai_providers import API_PROVIDERS, PROVIDERS
 from agent_dev.adapters.environment import MASK
 from agent_dev.adapters.presets import profile as preset_profile
-from agent_dev.adapters.project_setup import ProjectSetup
+from agent_dev.adapters.project_setup import ProjectSetup, validate_settings
 from agent_dev.core import ui_ports
 from agent_dev.domain.errors import DomainError, ErrorCode
 
@@ -154,7 +154,9 @@ def wizard(root):
         value["ports"][key] = int(ask(f"{key} 웹 포트({ui_ports.RANGE} 중)", str(val)))
     print("환경변수 값은 화면에 표시하지 않습니다. 기존 이름 입력으로 변경, -이름으로 삭제합니다.")
     env = {row["key"]: row["value"] for row in value["environment"]}
-    # Classification (T-27) stays as it was; a value added here is a secret until marked in the web screen.
+    # Classification (T-27) stays as it was, and a value added to classified ones is a secret until
+    # marked in the web screen. The first values a project stores are classified here (T-212).
+    first = not value.get("environment_classified") and not any(env.values())
     settings = {row["key"]: row["setting"] for row in value["environment"] if "setting" in row}
     while True:
         key = input("환경변수 이름 (끝내려면 Enter): ").strip()
@@ -165,6 +167,19 @@ def wizard(root):
         else:
             val = getpass.getpass("새 값 (Enter=기존 값 유지): ")
             env[key] = val or env.get(key, MASK)
+    while first and any(env.values()):
+        print("일반 설정으로 둔 값만 AI·기록에 그대로 나갑니다. 비밀번호·키·계정이 든 주소는 넣지 마세요.")
+        marked = {name.strip() for name in input("일반 설정으로 둘 이름 (쉼표 구분, Enter=모두 비밀값): ").split(",")} - {""}
+        unknown = sorted(marked - set(env))
+        try:
+            if unknown:
+                raise DomainError(ErrorCode.INVALID_INPUT, "입력하지 않은 환경변수입니다: " + ", ".join(unknown))
+            validate_settings(marked, env, (), value, service.root, (), service.current_profile()[2])
+        except DomainError as exc:
+            print(exc)
+            continue
+        settings = {name: name in marked for name in env}
+        value["environment_classified"], first = True, False
     value["environment"] = [
         {"key": key, "value": val} | ({"setting": settings.get(key, False)} if value.get("environment_classified") else {})
         for key, val in env.items()

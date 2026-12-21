@@ -7,6 +7,7 @@ launch-key folder here is never the developer's real one.
 import json
 import os
 import shutil
+import sys
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -64,7 +65,9 @@ def hidden_at(argv, place) -> bool:
 @posix_only
 def test_building_an_isolation_makes_the_launch_folder_and_carries_it(tmp_path):
     spec = make_spec(tmp_path)
-    assert spec.guarded == (str(launch_root()),) and not spec.guard_refused
+    # Linux also guards the browsers' own folders
+    assert spec.guarded[0] == str(launch_root()) and not spec.guard_refused
+    assert sys.platform != "darwin" or len(spec.guarded) == 1
     assert launch_root().is_dir() and oct(launch_root().stat().st_mode & 0o777) == "0o700"
 
 

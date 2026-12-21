@@ -171,11 +171,12 @@ def stored_form(previous, values, kept_keys=(), settings=None):
                 same = os_vault.reveal_value(entry) == value
             except os_vault.VaultError:
                 same = False
-            if same:
+            if same and value:
                 content["vault"][key] = entry
                 reused.add(key)
                 continue
-        entry = os_vault.protect_value(f"DevRoster/env/{key}", value)
+        # An empty value (a name copied without its value) is not a secret, and reads as no value yet.
+        entry = os_vault.protect_value(f"DevRoster/env/{key}", value) if value else None
         if entry is None:
             content["values"][key] = value
         else:

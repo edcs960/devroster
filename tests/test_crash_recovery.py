@@ -357,9 +357,10 @@ def hanging_gate(tmp_path):
     """First run: records itself and a grandchild, then waits 30 s; later runs pass at once."""
     import sys
 
-    from process_helpers import identity_source
+    from process_helpers import identity_source, outside_repos
 
-    flag, gate, grand = tmp_path / "gate-ran", tmp_path / "gate.json", tmp_path / "grand.json"
+    outside = outside_repos(tmp_path)
+    flag, gate, grand = outside / "gate-ran", outside / "gate.json", outside / "grand.json"
     child = identity_source(grand) + "; import time; time.sleep(30)"
     script = (f"import pathlib,subprocess,sys,time\nif pathlib.Path({str(flag)!r}).exists(): sys.exit(0)\n"
               f"pathlib.Path({str(flag)!r}).write_text('')\nexec({identity_source(gate)!r})\n"

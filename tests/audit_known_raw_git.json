@@ -1,9 +1,8 @@
 {
- "_about": "Raw git command lists tests/test_git_outside_audit.py allows: not a git DevRoster runs outside an isolation on a repository a role may write (gate commands run in the gate isolation, a ('git', ...) data tuple, the skill store's own clone in DevRoster's folder). Only ever lowered.",
+ "_about": "Raw git command lists tests/test_git_outside_audit.py allows: not a git DevRoster runs outside an isolation on a repository a role may write (gate commands run in the gate isolation, a ('git', ...) data tuple). Only ever lowered.",
  "kept": {
   "agent_dev/adapters/presets.py::<module>": 1,
   "agent_dev/adapters/project_setup.py::ProjectSetup.initial_profile": 1,
-  "agent_dev/adapters/ignored_watch.py::still_held": 1,
-  "agent_dev/adapters/skill_store.py::_git": 1
+  "agent_dev/adapters/ignored_watch.py::still_held": 1
  }
 }

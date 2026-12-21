@@ -23,10 +23,12 @@ included (measured, Git 2.50.1). On the command line it wins over ``.gitmodules`
 (``diff.submodule=short``): a patch of it would come from a git there too.
 """
 
+import math
 import os
 import re
 import subprocess
 import sys
+import time
 
 from agent_dev.domain.errors import DomainError, ErrorCode
 
@@ -52,7 +54,22 @@ _EVERY = (
     # (diff.submodule=diff would, following that repository's diff.external; measured, T-160 PR-3a).
     "-c", "diff.submodule=short",
 )  # fmt: skip
-ON_BEHALF = (*_EVERY, "-c", f"core.hooksPath={HOOKS_OFF}")
+# Git 2.54 or later also runs hooks the settings name (hook.<name>.command), which the hooks folder
+# does not turn off (measured, Git 2.56.1). Git 2.55 or later has a switch for each event; an older
+# Git ignores it, and 2.54, which has none, runs nothing here (refuse_unstoppable).
+HOOK_EVENTS = (
+    "applypatch-msg", "commit-msg", "fsmonitor-watchman", "p4-changelist", "p4-post-changelist", "p4-pre-submit",
+    "p4-prepare-changelist", "post-applypatch", "post-checkout", "post-commit", "post-index-change", "post-merge",
+    "post-receive", "post-rewrite", "post-update", "pre-applypatch", "pre-auto-gc", "pre-commit", "pre-merge-commit",
+    "pre-push", "pre-rebase", "pre-receive", "prepare-commit-msg", "proc-receive", "push-to-checkout",
+    "reference-transaction", "sendemail-validate", "update",
+)  # fmt: skip
+# The switch counts for the event only while no setting makes its name a hook's: a true ``.parallel``
+# is taken back here too, a ``.command`` cannot be (refuse_shadowed; measured, Git 2.56.1).
+_NAMED_HOOKS_OFF = tuple(
+    part for event in HOOK_EVENTS for name in ("enabled", "parallel") for part in ("-c", f"hook.{event}.{name}=false")
+)
+ON_BEHALF = (*_EVERY, "-c", f"core.hooksPath={HOOKS_OFF}", *_NAMED_HOOKS_OFF)
 INTERNAL = (*ON_BEHALF, "-c", "log.showSignature=false")
 WITH_HOOKS = _EVERY
 
@@ -65,6 +82,72 @@ _LOCAL = (
     "GIT_IMPLICIT_WORK_TREE", "GIT_REPLACE_REF_BASE", "GIT_CONFIG", "GIT_ATTR_SOURCE",
 )  # fmt: skip
 _DROPPED = ("GIT_EXTERNAL_DIFF", "GIT_PAGER", *_LOCAL)
+
+
+NAMED_HOOKS_FROM, NAMED_HOOKS_SWITCH = (2, 54), (2, 55)
+VERSION_UNKNOWN = "Git 버전을 확인하지 못해 DevRoster가 git을 실행하지 않았습니다. 터미널에서 git version이 되는지 확인해주세요."
+HOOKS_SHADOWED = (
+    "Git 설정 {keys} 때문에 DevRoster가 Git 설정에 적은 훅을 끌 수 없어 git을 실행하지 않았습니다. "
+    "훅 이름이 이벤트 이름과 같으면 Git이 끄기를 무시합니다. 그 설정을 지우거나 훅 이름을 바꾼 뒤 다시 하세요."
+)
+HOOKS_UNSTOPPABLE = (
+    "지금 쓰는 Git {major}.{minor}은 Git 설정에 적은 훅을 끌 수 없어 DevRoster가 git을 실행하지 않았습니다. "
+    "Git을 2.55 이상으로 올린 뒤 다시 하세요."
+)
+
+
+def git_version(environment=None) -> tuple[int, int]:
+    """The (major, minor) of the git that ``environment`` starts, (0, 0) with none. Asked by name
+    like every other git, never by a path looked up here: which program that is depends on Windows'
+    search order and on the tools Apple's git selects. The answer is kept for ``VERSION_KEPT``
+    seconds, not for a file, so an upgrade while the app is open is seen soon; no answer is a
+    refusal, and asked again next time."""
+    environment = os.environ if environment is None else environment
+    key, now = (environment.get("PATH"), environment.get("DEVELOPER_DIR")), time.monotonic()
+    version, asked = _VERSIONS.get(key, ((0, 0), -math.inf))
+    if now - asked >= VERSION_KEPT:
+        version = _ask_version(environment)
+        _VERSIONS[key] = (version, now)
+    return version
+
+
+VERSION_KEPT = 10.0
+_VERSIONS: dict[tuple, tuple[tuple[int, int], float]] = {}
+
+
+def _ask_version(environment) -> tuple[int, int]:
+    try:
+        said = subprocess.run(["git", *INTERNAL, "version"], env=dict(environment), capture_output=True, text=True,
+                              encoding="utf-8", errors="replace", timeout=30, check=False).stdout  # fmt: skip
+    except FileNotFoundError:
+        return (0, 0)  # the call that follows says so in its own words
+    except (OSError, subprocess.SubprocessError):
+        said = ""
+    found = re.match(r"git version (\d+)\.(\d+)", said)
+    if found is None:
+        raise DomainError(ErrorCode.POLICY_VIOLATION, VERSION_UNKNOWN)
+    return int(found[1]), int(found[2])
+
+
+_SHADOWING = frozenset(f"hook.{event}.command" for event in HOOK_EVENTS)
+
+
+def refuse_shadowed(keys) -> None:
+    """Refuse a repository's settings (their names) under which the event switches turn nothing off.
+    Only where they are read anyway (git_trust.require). Git itself never runs such a hook (it
+    refuses an event's name for one that has an event), so it is a mistake worth naming, not one
+    to look for before every git; SECURITY.md says where it is not looked for."""
+    found = sorted(_SHADOWING.intersection(keys))
+    if found and git_version() >= NAMED_HOOKS_SWITCH:
+        raise DomainError(ErrorCode.POLICY_VIOLATION, HOOKS_SHADOWED.format(keys=", ".join(found)))
+
+
+def refuse_unstoppable(environment=None) -> None:
+    """Git 2.54 runs hooks any settings file names and has no switch for them all: no git starts,
+    here where each guarded one passes, not where a hook happens to be found."""
+    version = git_version(environment)
+    if NAMED_HOOKS_FROM <= version < NAMED_HOOKS_SWITCH:
+        raise DomainError(ErrorCode.POLICY_VIOLATION, HOOKS_UNSTOPPABLE.format(major=version[0], minor=version[1]))
 
 
 def env(base=None, internal=True, fetch_missing=False, pin=None):
@@ -89,6 +172,7 @@ def env(base=None, internal=True, fetch_missing=False, pin=None):
         environment.update(GIT_OPTIONAL_LOCKS="0", GIT_NO_REPLACE_OBJECTS="1")
         if not fetch_missing:
             environment["GIT_NO_LAZY_FETCH"] = "1"
+    refuse_unstoppable(environment)
     return environment
 
 

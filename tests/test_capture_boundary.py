@@ -316,7 +316,7 @@ def test_u11_every_rendered_policy_has_only_known_forms(tmp_path, platform):
         assert view.rules or view.mounts, name
 
 
-@posix_only
+@pytest.mark.skipif(sys.platform != "darwin", reason="the spec is made for this system: macOS has its own temporary root")
 def test_u11_macos_values(tmp_path):
     spec = specs(tmp_path)["preview"]
     view = V.write_view(spec, platform="darwin")
@@ -402,7 +402,7 @@ def test_u11_without_an_anchor_the_temporary_root_is_not_protected(tmp_path):
     assert not spec.tmp_root  # no DRS rule: the self check of ①b refuses this (P3-6)
 
 
-@posix_only
+@pytest.mark.skipif(sys.platform != "darwin", reason="the spec is made for this system: macOS has its own temporary root")
 def test_u11_the_frame_holds_the_shapes(tmp_path):
     spec = specs(tmp_path)["preview"]
     frame = V.reopened(spec, V.write_view(spec, platform="darwin"), worktree_roots=("/other/worktrees",), cli_root="/m/cli")
