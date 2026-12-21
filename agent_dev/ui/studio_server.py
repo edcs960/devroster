@@ -10,19 +10,22 @@ from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler
 from importlib.resources import files
 from pathlib import Path
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, urlparse, urlsplit
 
+from agent_dev.adapters import failure_log, honeytoken_checks
 from agent_dev.adapters.ai_providers import metadata as provider_metadata
 from agent_dev.adapters.studio_generation import StudioJobs
 from agent_dev.adapters.studio_store import StudioStore
 from agent_dev.application.studio import Studio
 from agent_dev.domain.errors import DomainError
 from agent_dev.domain.studio import DOCUMENTS, OPTIONAL_GROUPS, REQUIRED_DOCUMENTS, StudioError
+from agent_dev.ui import launchd_routes
 from agent_dev.ui.local_server import LocalHTTPServer
 from agent_dev.ui.page_navigation import local_page_navigation
 from agent_dev.ui.responses import send
-from agent_dev.ui.session import OPEN_GETS
+from agent_dev.ui.session import OPEN_GETS, has_session, has_tab, proof
 from agent_dev.ui.shared_assets import shared_asset_name
+from agent_dev.ui.terminal_reopen import Reopener
 
 ASSETS = {
     "/studio": ("studio.html", "text/html"),
@@ -31,6 +34,10 @@ ASSETS = {
     "/studio.css": ("studio.css", "text/css"),
     "/mock.css": ("mock.css", "text/css"),
     "/mock_renderer.js": ("mock_renderer.js", "text/javascript"),
+}
+DASHBOARD_ASSETS = {  # the agent workroom's status part (the page itself redirects to /agent)
+    "/dashboard.js": ("dashboard.js", "text/javascript"),
+    "/dashboard.css": ("dashboard.css", "text/css"),
 }
 
 
@@ -60,6 +67,9 @@ class StudioWeb:
         self.token = secrets.token_urlsafe(32)
         # Set by the desktop launcher: lets the screen stop the app (no terminal to Ctrl+C).
         self.quit: Callable[[], None] | None = None
+        self.instance_secret = ""  # The app's record names it: a second start checks the proof (T-182 D21).
+        # What the app's start said about an upgrade (app.upgrade_notices, T-182 D45): fixed at start.
+        self.notices: tuple[str, ...] = ()
         from agent_dev.ui.code_stamp import code_stamp
 
         self.code_stamp = code_stamp()
@@ -69,7 +79,7 @@ class StudioWeb:
         # Static GETs must work before a workspace or Studio database exists.
         with self._initialization_lock:
             if self._studio is None:
-                self._studio = Studio(StudioStore(self.root), self.assets)
+                self._studio = Studio(StudioStore(self.root), self.assets, screen=honeytoken_checks.studio_input)
             return self._studio
 
     @property
@@ -161,7 +171,7 @@ class StudioWeb:
 
     def handle(self, handler):
         path = urlparse(handler.path).path
-        if path.startswith("/api/") and path not in OPEN_GETS:
+        if path.startswith("/api/") and path not in OPEN_GETS and path not in launchd_routes.PATHS:
             from agent_dev.adapters.secrets import unreadable_status
 
             # D-20: only a request that passed the session check (every screen's API, including
@@ -201,13 +211,16 @@ class StudioWeb:
                     handler.send_header("Cache-Control", "no-store")
                     handler.end_headers()
                     return
-                dashboard_assets = {
-                    "/dashboard.js": ("dashboard.js", "text/javascript"),
-                    "/dashboard.css": ("dashboard.css", "text/css"),
-                }
-                if parsed.path in dashboard_assets:
-                    name, kind = dashboard_assets[parsed.path]
+                if parsed.path in DASHBOARD_ASSETS:
+                    name, kind = DASHBOARD_ASSETS[parsed.path]
                     self.send(handler, self.assets.joinpath(name).read_bytes(), kind)
+                    return
+                if parsed.path == "/api/app/status" and not (has_session(handler) and has_tab(handler)):
+                    # T-182 D17: open to anyone, so only what finding the running app needs is
+                    # worked out; nothing else is read (the trust ledger is not even opened).
+                    challenge = parse_qs(parsed.query).get("challenge", [""])[0][:200]
+                    shown = {"proof": proof(self.instance_secret, challenge)} if challenge and self.instance_secret else {}
+                    self.send(handler, {**shown, "can_quit": self.quit is not None})
                     return
                 if parsed.path == "/api/app/status":
                     from agent_dev.adapters import workspace_trust
@@ -222,14 +235,22 @@ class StudioWeb:
                         trust = workspace_trust.status(self.root)
                     except (DomainError, OSError, ValueError):
                         trust = None
+                    challenge = parse_qs(parsed.query).get("challenge", [""])[0][:200]
+                    shown: dict[str, object] = (
+                        {"proof": proof(self.instance_secret, challenge)} if challenge and self.instance_secret else {}
+                    )
+                    # Only when there is some (D45).
+                    if self.notices:
+                        shown["notices"] = list(self.notices)
                     self.send(
                         handler,
                         {
+                            **shown,
                             "restart_required": code_stamp() != self.code_stamp,
                             "can_quit": self.quit is not None,
                             "workspace_trusted": bool(trust is None or trust["trusted"]),
                             # D-20: a registered value the OS store cannot return is not masked
-                            # on screens. Only a flag here (this answer needs no session).
+                            # on screens. Only a flag here.
                             "secrets_incomplete": bool(unreadable_status(self.root, refresh=False)),
                             # A slow keychain may take tens of seconds: the page asks again while true.
                             "secrets_checking": status_checking(self.root),
@@ -237,11 +258,17 @@ class StudioWeb:
                         },
                     )
                     return
+                if parsed.path == launchd_routes.LIST:  # T-197: launchd override notices (asked every 30 s)
+                    answer, status = launchd_routes.listing()
+                    self.send(handler, answer, status=status)
+                    return
                 if parsed.path in {"/api/tasks", "/api/task", "/api/doctor"}:
                     from agent_dev.ui.dashboard_queries import read_view
 
                     self.send(handler, read_view(self.root, parsed))
                     return
+                if not parsed.path.startswith("/api/studio/"):  # T-182 D22: only Studio's own routes.
+                    raise StudioError("요청한 페이지를 찾을 수 없습니다.", 404)
                 self.studio.recover_jobs()
                 query = parse_qs(parsed.query)
                 project_id = query.get("id", [""])[0]
@@ -336,6 +363,12 @@ class StudioWeb:
                 self.send(handler, {"stopping": True})
                 threading.Thread(target=self.quit, name="devroster-quit", daemon=True).start()
                 return
+            if parsed.path == launchd_routes.SEEN:  # same-origin (above), its own header and a small JSON body
+                answer, status = launchd_routes.seen(handler)
+                self.send(handler, answer, status=status)
+                return
+            if not parsed.path.startswith("/api/studio/"):  # T-182 D22: only Studio's own routes.
+                raise StudioError("요청한 기능을 찾을 수 없습니다.", 404)
             if not hmac.compare_digest(handler.headers.get("X-Studio-Token", ""), self.token):
                 raise StudioError("화면을 새로고침한 뒤 다시 시도해주세요.", 403)
             if handler.headers.get("Content-Type", "").split(";")[0].strip() != "application/json":
@@ -363,8 +396,8 @@ class StudioWeb:
             self.send(handler, {"error": str(exc)}, status=exc.status)
         except (ValueError, KeyError, TypeError, RecursionError):
             self.send(handler, {"error": "입력 형식을 확인해주세요."}, status=400)
-        except (OSError, sqlite3.Error):
-            logging.getLogger(__name__).exception("Storage error while handling %s", urlparse(handler.path).path)
+        except (OSError, sqlite3.Error) as exc:
+            failure_log.log(logging.getLogger(__name__), logging.ERROR, f"Storage error while handling {urlparse(handler.path).path}", exc, root=self.root)
             self.send(
                 handler,
                 {"error": "저장소를 사용할 수 없습니다. 로컬 환경을 확인해주세요."},
@@ -480,6 +513,7 @@ class StudioWeb:
 
 class StudioHTTPServer(LocalHTTPServer):
     studio: StudioWeb
+    public_routes = OPEN_GETS  # T-182 D17·D18: a second ``devroster app`` finds this one; OAuth returns.
 
 
 def make_server(root, port=8767, generator=None):
@@ -487,7 +521,7 @@ def make_server(root, port=8767, generator=None):
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
-            if self.path == "/":
+            if urlsplit(self.path).path == "/":  # the gate's reading of the address (D22)
                 # Same entry as the app launcher: setup until the project is saved.
                 self.send_response(302)
                 self.send_header("Location", start_path(web.root))
@@ -514,15 +548,15 @@ def make_server(root, port=8767, generator=None):
 
 def serve(root, port=8767):
     server = make_server(root, port)
-    from agent_dev.ui.session import launch_url
-
-    # The page only answers a browser that came through this one-time address.
-    print(f"기획·화면 검토 Studio: {launch_url(f'http://127.0.0.1:{server.server_port}', '/studio')}")
-    print("종료: Ctrl+C")
+    # The page only answers a browser that came through a one-time address (printed to a terminal only).
+    reopen = Reopener("기획·화면 검토 Studio", f"http://127.0.0.1:{server.server_port}", "/studio")
     try:
+        reopen.start()
+        print("종료: Ctrl+C")
         server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
+        reopen.close()
         server.studio.close()
         server.server_close()

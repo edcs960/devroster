@@ -9,7 +9,8 @@ function node(tag,text,cls){const el=document.createElement(tag);if(text!==undef
 function error(e){$('error').hidden=false;$('error').textContent=e.message||String(e);}
 async function api(action,payload){const response=await fetch('/api/agent/'+action,payload===undefined?{cache:'no-store'}:{method:'POST',headers:{'Content-Type':'application/json','X-Local-Token':token},body:JSON.stringify(payload)});const value=await response.json();if(!response.ok||value.error)throw new Error(value.error||'요청을 처리하지 못했습니다.');return value;}
 // Also forgets a check still being made: its answer is dropped, and only a new one may be asked again (T-93).
-function invalidate() {inputGeneration++;checked=null;previewPending=false;$('preview').hidden=true;$('execute').disabled=true;}
+let notePending=false;  // T-176, see notePrepared
+function invalidate() {inputGeneration++;checked=null;notePending=false;previewPending=false;$('preview').hidden=true;$('execute').disabled=true;}
 function payload(){const fields={},options={};selected.fields.forEach(f=>fields[f.name]=$('field-'+f.name).value);selected.options.forEach(name=>{const el=$('option-'+name);if(el.type==='checkbox')options[name]=el.checked;else if(el.value)options[name]=el.type==='number'?Number(el.value):el.value;});return {operation:selected.id,fields,options};}
 const preparationReason='준비 모드에서는 AI 실행을 할 수 없습니다. 프로젝트 설정의 AI 도구에서 기본 AI를 활성화하고 인증을 확인해주세요.';
 const aiBlocked=()=>!!context.preparation_mode&&['task.run','task.resume','task.quick'].includes(selected?.id);
@@ -29,9 +30,12 @@ function renderCatalog(){
 
 // T-24 K5: run state and step approval for the selected task (shared with /workflows).
 const steps=globalThis.DevRosterStepApproval.mount($('step-panel'),{currentTask:()=>selectedTask?.id??null,onResume:id=>{if(selectedTask?.id===id)startAction('task.resume');},onChanged:()=>refresh().catch(error)});
+// T-172: the ready run panel; a task in it opens here (past the list's first 100 it is looked up by ID).
+const openTask=async(id,then)=>{try{let task=taskRows.find(t=>t.id===id);if(!task){const found=(await api('tasks?search='+encodeURIComponent(id))).tasks.find(t=>t.id===id);task=found&&{...found,outside:true};}if(!task)throw new Error('작업 '+id+'을(를) 찾지 못했습니다. 작업 목록을 새로고침하세요.');selectTask(task,!then);if(then)then();}catch(e){error(e);}};
+const readyRun=globalThis.DevRosterReadyRun.mount($('ready-run'),{api,onTask:id=>openTask(id),onExplain:id=>openTask(id,()=>startAction('task.explain'))});
 function showSteps(task){const on=!!task?.next;$('step-section').hidden=!on;if(on)steps.load(task.id).catch(error);else steps.clear();}
 function focusSteps(){const heading=$('step-heading');if($('step-section').hidden)return;heading.scrollIntoView({block:'start'});heading.focus();}
-function selectTask(task,focus=true){selectedTask=task;pinned=false;showSteps(task);invalidate();$('selected-id').textContent=task.id;$('selected-title').textContent=task.title;$('selected-state').textContent=task.label||stateLabels[task.state]||task.state;chooseDefault(task);closeResult();showEditor(false);renderActions(task);renderTasks();loadOverview(task.id);watchExecution(task.id).catch(error);if(focus)($('primary-action').hidden?$('more-actions'):$('primary-action')).focus();}
+function selectTask(task,focus=true){selectedTask=task;pinned=false;notePending=false;showSteps(task);invalidate();$('selected-id').textContent=task.id;$('selected-title').textContent=task.title;$('selected-state').textContent=task.label||stateLabels[task.state]||task.state;chooseDefault(task);closeResult();showEditor(false);renderActions(task);renderTasks();loadOverview(task.id);watchExecution(task.id).catch(error);if(focus)($('primary-action').hidden?$('more-actions'):$('primary-action')).focus();}
 // Merged development status: state groups for the list and a read-only overview for the selection.
 // T-24 K3: the shared groups (task_guidance / domain STATE_GROUP); rows carry their group.
 const STATE_GROUPS=[['','전체'],['blocked','조치 필요',['blocked']],['needs_user','확인·승인 필요',['needs_user']],['in_progress','진행 중',['in_progress']],['planned','계획 중',['planned']],['completed','완료',['completed']],['cancelled','취소됨',['cancelled']]];
@@ -115,7 +119,7 @@ function openTaskMenu(anchor){
  UI.menu(anchor,items);
 }
 async function startAction(id){
- const task=selectedTask;if(!task||!id)return;
+ notePending=false;const task=selectedTask;if(!task||!id)return;
  if(id==='review-page'){location.href='/review?'+new URLSearchParams({task:task.id});return;}
  if(id==='step-approval'){focusSteps();return;}
  const op=catalog.find(o=>o.id===id),reason=unavailable(id,task);
@@ -133,12 +137,25 @@ let resultGeneration=0;
 function closeResult(){resultGeneration++;const box=$('action-result');if(box)box.hidden=true;}
 function facts(rows){const dl=node('dl',undefined,'facts');for(const [key,value] of rows){dl.append(node('dt',key),node('dd',value==null||value===''?'—':String(value)));}return dl;}
 const metricLabels={input_tokens:'입력 토큰',output_tokens:'출력 토큰',cached_input_tokens:'캐시 입력 토큰',reasoning_tokens:'추론 토큰',runner_seconds:'AI 실행 시간(초)',cost:'비용'};
+// T-176: the resume panel open right now was opened for a note just prepared: cancelling it keeps the note.
+// Any other panel, a new action, a failed run or a changed task clears it (invalidate, startAction).
+const NOTE_KEPT='메모가 준비된 채 남았습니다. 어느 이어서 실행(작업실·CLI·메신저)으로도 메모와 함께 실행됩니다.';
+function notePrepared(id){
+ if(selectedTask?.id!==id){globalThis.DevRosterUI?.toast('메모가 준비된 채 남았습니다. 그 작업을 이어서 실행하면 메모와 함께 실행됩니다.',{type:'info'});return;}
+ const reason=unavailable('task.resume',selectedTask);
+ if(reason){globalThis.DevRosterUI?.toast(NOTE_KEPT+' 지금은 이어서 실행할 수 없습니다: '+reason,{type:'info'});return;}
+ startAction('task.resume');notePending=true;  // set after: startAction clears it and opens the panel first
+}
 function explainView(data){
- const rows=data.next_actions||[];
- if(!rows.length)return [node('p',data.terminal?'끝난 작업입니다.':'막힌 이유가 없습니다. 다음 행동을 진행할 수 있습니다.','hint')];
+ const rows=data.next_actions||[],BR=globalThis.DevRosterBlockedReport,r=data.blocked_report,id=data.task?.id;
+ if(!rows.length)return [node('p',data.terminal?'끝난 작업입니다.':'막힌 이유가 없습니다. 다음 행동을 진행할 수 있습니다.','hint'),BR?.noteStatus?.(data.resume_note)].filter(Boolean);
  const list=node('ul',undefined,'reason-list');
  for(const row of rows){const li=node('li');li.append(node('strong',row.message),node('p',row.action));list.append(li);}
- return [list];
+ const parts=[list,BR?.render(r),BR?.noteStatus?.(data.resume_note)];  // T-170: each try of the stopped finding
+ if(r?.note_target&&BR?.note){const reason=selectedTask?.id===id?unavailable('task.resume',selectedTask):'';
+  parts.push(reason?node('p',reason,'hint'):BR.note(r,{taskId:id,remainingAttempts:(data.limits?.max_attempts??NaN)-(data.usage?.attempts??0),onPrepared:notePrepared,onStale:()=>{if(selectedTask?.id===id)startAction('task.explain');}}));}
+ else if(r?.note_refusal)parts.push(node('p',r.note_refusal,'hint'));
+ return parts.filter(Boolean);
 }
 function usageView(result){
  const usage=result.usage||{},cost=result.cost||{},limits=result.limits||{};
@@ -201,7 +218,7 @@ function taskTable(value){
  if(selectedTask){
   const current=taskRows.find(t=>t.id===selectedTask.id);
   if(current){
-   const changed=current.state!==selectedTask.state||JSON.stringify(current.next||null)!==JSON.stringify(selectedTask.next||null);selectedTask=current;
+   const changed=current.state!==selectedTask.state||JSON.stringify(current.next||null)!==JSON.stringify(selectedTask.next||null);selectedTask=selectedTask.outside?{...current,outside:true}:current;  // T-172: opened past the list stays so
    $('selected-title').textContent=current.title;$('selected-state').textContent=current.label||stateLabels[current.state]||current.state;
    if(changed){
     const pending=previewPending,open=!$('preview').hidden;
@@ -212,8 +229,10 @@ function taskTable(value){
     if((pending||open)&&!submitting)recheck(current,pending);
    }
    if(current.next&&(changed||['blocked','running'].includes(current.state)))steps.poll().catch(error);
+  }else if(selectedTask.outside&&value.has_next){
+   // T-172: opened by ID past the list's first 100; missing from that page is not gone.
   }else{
-   selectedTask=null;invalidate();renderActions(null);closeResult();$('selected-id').textContent='';$('selected-title').textContent='목록에서 작업을 다시 선택해주세요.';$('selected-state').textContent='';
+   selectedTask=null;gitExec=null;gitShow();invalidate();renderActions(null);closeResult();$('selected-id').textContent='';$('selected-title').textContent='목록에서 작업을 다시 선택해주세요.';$('selected-state').textContent='';
    if(selected?.id.startsWith('task.')&&$('field-task_id'))$('field-task_id').value='';
    clearTimeout(execTimer);execGen++;execTask='';$('task-detail').hidden=true;showSteps(null);
   }
@@ -245,6 +264,7 @@ function renderExecution(data){$('execution-retry').hidden=true;$('exec-title').
   ...(data.prompt&&data.prompt.total?[card('프롬프트 크기',`${data.prompt.total.toLocaleString()}자`,'큰 항목: '+data.prompt.sections.slice(0,3).map(x=>`${x.label} ${x.chars.toLocaleString()}자`).join(' · ')+(data.prompt.api_reference_bytes?` · API 모델이면 스킬 참고 파일 최대 ${data.prompt.api_reference_bytes.toLocaleString()}바이트 추가`:''))]:[]),
   card('대기',data.wait.capacity?'AI 사용량 대기':data.wait.lease_expires_at?'실행 소유권 유지 중':'대기 없음',data.wait.lease_expires_at?'만료 예정 '+fmtTime(data.wait.lease_expires_at)+'. '+data.wait.note:''),
   card(cost&&cost.cost_basis===2?'종량제 예상 비용':'예상 비용',!cost||!cost.configured?'가격표 미설정':`${cost.currency} ${cost.cost_basis===2?cost.budget_cost:cost.known_cost}`,!cost?'승인 스냅샷 없음':!cost.configured?'프로젝트 설정에서 가격표를 입력하면 추정합니다.'+(cost.failed_calls?` 실패한 AI 호출 ${cost.failed_calls}회 포함.`:''):costNote(cost)));
+ {const g=data.next_actions.find(r=>gitKinds.has(r.kind));gitExec=g?{kind:g.kind,message:g.message}:null;gitShow();}
  $('exec-actions').replaceChildren(...(data.next_actions.length?data.next_actions.map(r=>node('li',`${r.message} → ${r.action}`)):[node('li',data.terminal?'종료된 작업입니다.':'차단 사유가 없습니다.')]));
  for(const e of data.timeline){const li=node('li');const d=e.details||{};li.append(node('strong',e.label),node('span',' '+fmtTime(e.at)+' ',''),node('span',[d.phase_id,d.from&&d.to&&`${d.from}→${d.to}`,d.selection_model,d.reason,d.threshold&&`예산 ${Math.round(d.threshold*100)}% 도달(추정)`].filter(Boolean).join(' · '),'exec-meta'));$('exec-timeline').append(li);}
  execCursor=data.cursor;$('task-detail').hidden=data.task.state==='ready'&&!s.total&&!c.recorded&&!data.timeline.length&&!data.next_actions.length;}
@@ -256,16 +276,40 @@ function costNote(cost){const parts=[`산정 ${cost.known_calls}회 · 미산정
  if(cost.budget)parts.push('예산 대비 '+Math.round((cost.budget_ratio||0)*100)+'%');
  const flagged=Object.entries(cost.flags||{}).filter(([k])=>COST_FLAGS[k]).map(([k,n])=>`${COST_FLAGS[k]} ${n}회`);if(flagged.length)parts.push('추정 포함: '+flagged.join(', '));if(cost.cost_basis!==2)parts.push('이전 계산 기준(구독형·종량제 구분 전 승인)');
  return parts.join(' · ')+'. '+cost.note;}
-async function pollExecution(gen){if(gen!==execGen)return;try{const data=await api('execution?'+new URLSearchParams({task:execTask,cursor:String(execCursor)}));if(gen!==execGen)return;renderExecution(data);if(data.terminal)return;execTimer=setTimeout(()=>pollExecution(gen),document.hidden?data.poll.hidden_ms:data.poll.active_ms);}catch(e){if(gen===execGen){$('exec-state').textContent=e.message||'실행 현황을 불러오지 못했습니다.';$('exec-cards').replaceChildren();$('exec-actions').replaceChildren(node('li','프로젝트 설정의 준비 상태와 선택한 작업을 확인해주세요.'));$('execution-retry').hidden=false;error(e);}}}
+async function pollExecution(gen){if(gen!==execGen)return;try{const data=await api('execution?'+new URLSearchParams({task:execTask,cursor:String(execCursor)}));if(gen!==execGen)return;renderExecution(data);if(data.terminal)return;execTimer=setTimeout(()=>pollExecution(gen),document.hidden?data.poll.hidden_ms:data.poll.active_ms);}catch(e){if(gen===execGen){gitExec=null;gitShow();$('exec-state').textContent=e.message||'실행 현황을 불러오지 못했습니다.';$('exec-cards').replaceChildren();$('exec-actions').replaceChildren(node('li','프로젝트 설정의 준비 상태와 선택한 작업을 확인해주세요.'));$('execution-retry').hidden=false;error(e);}}}
 let logTimer=null,logGen=0,logAttempt='',logOffset=0;
 function resetLog(){clearTimeout(logTimer);logGen+=1;logAttempt='';logOffset=0;$('live-log-text').textContent='아직 기록이 없습니다.';$('live-log-state').textContent='';}
 async function pollLog(gen,task){if(gen!==logGen)return;let running=false;try{const data=await api('log?'+new URLSearchParams({task,attempt:logAttempt,offset:String(logOffset)}));if(gen!==logGen)return;const pre=$('live-log-text');if(data.attempt_id&&data.attempt_id!==logAttempt){if(logAttempt)pre.textContent+='\n── '+data.phase_id+' ──\n';else pre.textContent='── '+data.phase_id+' ──\n';logAttempt=data.attempt_id;}if(data.text){const atEnd=pre.scrollTop+pre.clientHeight>=pre.scrollHeight-8;pre.textContent+=data.text;if(atEnd)pre.scrollTop=pre.scrollHeight;}logOffset=data.offset;running=data.running;$('live-log-state').textContent=running?'· 진행 중':data.attempt_id?'· 멈춤':'';}catch(e){$('live-log-state').textContent='· 불러오지 못함';}
  if(gen===logGen&&(running||$('live-log').open))logTimer=setTimeout(()=>pollLog(gen,task),document.hidden?10000:running?1000:5000);}
-async function watchExecution(id){clearTimeout(execTimer);execGen+=1;execTask=id;resetLog();pollLog(logGen,id);execCursor=0;$('exec-timeline').replaceChildren();$('execution-empty').hidden=true;$('task-detail').hidden=false;$('exec-title').textContent=id+' · 실행 현황';$('exec-cards').replaceChildren();$('exec-actions').replaceChildren();$('execution-retry').hidden=true;$('exec-state').textContent='실행 현황을 불러오는 중…';$('exec-raw').textContent='불러오는 중…';const gen=execGen;api('task?id='+encodeURIComponent(id)).then(raw=>{if(gen===execGen)$('exec-raw').textContent=JSON.stringify(raw,null,2);}).catch(()=>{});await pollExecution(execGen);}
+async function watchExecution(id){clearTimeout(execTimer);execGen+=1;execTask=id;gitExec=null;gitShow();resetLog();pollLog(logGen,id);execCursor=0;$('exec-timeline').replaceChildren();$('execution-empty').hidden=true;$('task-detail').hidden=false;$('exec-title').textContent=id+' · 실행 현황';$('exec-cards').replaceChildren();$('exec-actions').replaceChildren();$('execution-retry').hidden=true;$('exec-state').textContent='실행 현황을 불러오는 중…';$('exec-raw').textContent='불러오는 중…';const gen=execGen;api('task?id='+encodeURIComponent(id)).then(raw=>{if(gen===execGen)$('exec-raw').textContent=JSON.stringify(raw,null,2);}).catch(()=>{});await pollExecution(execGen);}
 document.addEventListener('visibilitychange',()=>{if(!document.hidden&&execTask&&execTimer){clearTimeout(execTimer);pollExecution(execGen);}});
-function history(jobs){$('history').replaceChildren();if(!jobs.length){$('history').append(node('p','실행 이력이 없습니다.'));return;}for(const job of jobs){const article=node('article',undefined,'job'),line=node('div',undefined,'job-line');line.append(node('strong',job.operation),node('span',states[job.state]||job.state,'state'),node('span',job.task_id||''),node('small',new Date(job.created_at*1000).toLocaleString()));if(['running','queued'].includes(job.state)){const button=node('button','실행 요청 취소');button.addEventListener('click',async()=>{button.disabled=true;try{await api('cancel',{id:job.id});await refresh();}catch(e){error(e);button.disabled=false;}});line.append(button);}article.append(line);const details=node('details'),summary=node('summary','결과 · '+job.id),pre=node('pre',JSON.stringify(job.result||{error:job.error||'진행 중',code:job.code},null,2));details.append(summary,pre);article.append(details);if(job.state==='completed'&&['backup.inspect','backup.restore'].includes(job.operation)&&job.result?.manifest){const download=node('button','검증 manifest 내려받기');download.type='button';download.addEventListener('click',()=>{const url=URL.createObjectURL(new Blob([JSON.stringify(job.result.manifest,null,2)],{type:'application/json'})),link=node('a');link.href=url;link.download=job.id+'-manifest.json';link.click();setTimeout(()=>URL.revokeObjectURL(url),1000);});article.append(download);}$('history').append(article);}}
+// T-160: a refusal over changed Git settings in a source repository; the shown settings can be trusted
+// here (GIT_SETTINGS_CHANGED), a Git folder other than the approved one only put back (GIT_FOLDER_MOVED).
+const gitKinds=new Set(['GIT_SETTINGS_CHANGED','GIT_FOLDER_MOVED']);let gitJob=null,gitExec=null,gitTrusted='';
+// Settings names and paths come from the repository: control and bidi characters would hide what they say.
+// Blank-looking fillers and stacked marks too; a long name is cut in the middle so its last part (the
+// setting that runs, e.g. .helper after a long subsection) stays shown, with … where it was cut.
+const gitClean=v=>{const c=Array.from(String(v??'-').replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\u115F\u1160\u3164\uFFA0\u2800]/gu,'?').replace(/\p{M}{3,}/gu,'?'));return c.length>300?c.slice(0,140).join('')+'…'+c.slice(-140).join(''):c.join('');},gitBy={'first-use':'처음 사용','cli':'명령줄','web':'작업실 화면'};
+// Trusting hides the banner and its button: the focus goes to the task instead of the page body.
+function gitFocus(){if(!$('git-trust-banner').hidden)return;const p=$('primary-action');(!p.hidden&&!p.disabled&&!$('task-actions').hidden?p:$('selected-title')).focus();}
+function gitShow(){const r=gitExec||gitJob,banner=$('git-trust-banner');banner.hidden=!r||r.message===gitTrusted;if(banner.hidden)return;if($('git-trust-text').textContent!==r.message)$('git-trust-text').textContent=r.message;$('git-trust-check').hidden=r.kind!=='GIT_SETTINGS_CHANGED';}
+async function gitCheck(){const UI=globalThis.DevRosterUI,title='원본 저장소 Git 설정 확인';let rows;try{rows=(await api('git-check')).repositories.filter(r=>r.state!=='same');}catch(e){error(e);return;}
+ if(!rows.length){UI.toast('바뀐 Git 설정이 없습니다. 작업을 다시 실행해 보세요.',{type:'info'});return;}
+ for(const r of rows){const box=node('div');box.append(node('p','저장소: '+gitClean(r.repository)));
+  if(r.state!=='changed'){box.append(node('p',gitClean(r.reason||'Git 설정을 읽지 못했습니다.')));await UI.dialog({title,body:'이 저장소의 Git 설정을 읽지 못해 신뢰할 수 없습니다. 원본 저장소에서 git status로 원인을 확인하세요.',content:box,cancel:'',confirm:'닫기',wide:true});continue;}
+  const changed=r.changed||[],list=node('ul');for(const item of changed)list.append(node('li',gitClean(item)));box.append(node('p',`바뀐 항목 ${changed.length}개`),list,node('p',`마지막으로 신뢰한 기록: ${Object.hasOwn(gitBy,r.recorded_by)?gitBy[r.recorded_by]:gitClean(r.recorded_by)} · ${gitClean(r.at)}`));
+  const ok=await UI.dialog({title,body:`직접 바꾼 것만 신뢰하세요. 모르는 변경이면 원본 저장소의 Git 폴더(${gitClean(r.common_dir)})에서 되돌린 뒤 다시 실행하세요. 격리 없이 실행된 AI 역할이 바꾼 것일 수 있습니다.`,content:box,confirm:'이 설정 신뢰',danger:true,wide:true});
+  if(!ok)continue;
+  // The fingerprint with hooks: the dialog listed hook changes too, so only what it showed is trusted.
+  try{await api('git-trust',{fingerprint:r.current});const text=$('git-trust-text').textContent;
+   // Only a refusal naming this repository's fingerprint is cleared; another repository's stays up.
+   // The last "git-trust <fingerprint>" is the refusal's own; the changed names before it are the repository's.
+   const named=[...text.matchAll(/git-trust ([0-9a-f]{16})\)/g)].at(-1)?.[1];
+   if(named&&[r.current,r.current_without_hooks].includes(named))gitTrusted=text;gitShow();gitFocus();UI.toast('신뢰했습니다. 작업을 다시 실행하세요.',{type:'success'});}catch(e){UI.toast(e.message||'신뢰하지 못했습니다. Git 설정을 다시 확인하세요.',{type:'error'});}
+ }}
+function history(jobs){const done=jobs.find(job=>!['running','queued'].includes(job.state));gitJob=done?.state==='failed'&&gitKinds.has(done.kind)?{kind:done.kind,message:done.error}:null;gitShow();$('history').replaceChildren();if(!jobs.length){$('history').append(node('p','실행 이력이 없습니다.'));return;}for(const job of jobs){const article=node('article',undefined,'job'),line=node('div',undefined,'job-line');line.append(node('strong',job.operation),node('span',states[job.state]||job.state,'state'),node('span',job.task_id||''),node('small',new Date(job.created_at*1000).toLocaleString()));if(['running','queued'].includes(job.state)){const button=node('button','실행 요청 취소');button.addEventListener('click',async()=>{button.disabled=true;try{await api('cancel',{id:job.id});await refresh();}catch(e){error(e);button.disabled=false;}});line.append(button);}article.append(line);const details=node('details'),summary=node('summary','결과 · '+job.id),pre=node('pre',JSON.stringify(job.result||{error:job.error||'진행 중',code:job.code},null,2));details.append(summary,pre);article.append(details);if(job.state==='completed'&&['backup.inspect','backup.restore'].includes(job.operation)&&job.result?.manifest){const download=node('button','검증 manifest 내려받기');download.type='button';download.addEventListener('click',()=>{const url=URL.createObjectURL(new Blob([JSON.stringify(job.result.manifest,null,2)],{type:'application/json'})),link=node('a');link.href=url;link.download=job.id+'-manifest.json';link.click();setTimeout(()=>URL.revokeObjectURL(url),1000);});article.append(download);}$('history').append(article);}}
 async function refresh(){if(pollBusy)return;pollBusy=true;try{const [jobs,tasks]=await Promise.all([api('history'),api('tasks')]);history(jobs.jobs);const prep=typeof tasks.preparation_mode==='boolean'&&tasks.preparation_mode!==!!context.preparation_mode;if(prep){context.preparation_mode=tasks.preparation_mode;$('workspace').textContent=$('workspace').textContent.replace(/ · 준비 모드$/,'')+(context.preparation_mode?' · 준비 모드':'');}taskTable(tasks);if(prep){if(aiBlocked())invalidate();blockState();if(selectedTask)renderActions(selectedTask);}}finally{pollBusy=false;}}
-$('task-filter').addEventListener('input',renderTasks);$('task-operation').addEventListener('change',()=>{pinned=true;choose(catalog.find(o=>o.id===$('task-operation').value),selectedTask?.id);});$('execution-retry').addEventListener('click',()=>watchExecution(execTask).catch(error));$('filter').addEventListener('input',renderCatalog);$('refresh').addEventListener('click',()=>refresh().catch(error));$('live-log').addEventListener('toggle',()=>{if($('live-log').open&&execTask){clearTimeout(logTimer);pollLog(logGen,execTask);}});$('quick-fix').addEventListener('click',()=>{const op=catalog.find(o=>o.id==='task.quick');if(!op)return;selectedTask=null;renderTasks();choose(op);showEditor(true);$('task-actions').hidden=true;$('selected-id').textContent='새 작업';$('selected-title').textContent='빠른 수정';$('selected-state').textContent='설명과 모듈을 입력하면 설계·계획 승인과 실행을 한 번의 확인으로 진행합니다.';$('operation-editor').focus();});
+$('git-trust-check').addEventListener('click',gitCheck);$('task-filter').addEventListener('input',renderTasks);$('task-operation').addEventListener('change',()=>{pinned=true;choose(catalog.find(o=>o.id===$('task-operation').value),selectedTask?.id);});$('execution-retry').addEventListener('click',()=>watchExecution(execTask).catch(error));$('filter').addEventListener('input',renderCatalog);$('refresh').addEventListener('click',()=>refresh().catch(error));$('ready-run-open').addEventListener('click',event=>readyRun.open(event.currentTarget));$('live-log').addEventListener('toggle',()=>{if($('live-log').open&&execTask){clearTimeout(logTimer);pollLog(logGen,execTask);}});$('quick-fix').addEventListener('click',()=>{const op=catalog.find(o=>o.id==='task.quick');if(!op)return;selectedTask=null;renderTasks();choose(op);showEditor(true);$('task-actions').hidden=true;$('selected-id').textContent='새 작업';$('selected-title').textContent='빠른 수정';$('selected-state').textContent='설명과 모듈을 입력하면 설계·계획 승인과 실행을 한 번의 확인으로 진행합니다.';$('operation-editor').focus();});
 $('primary-action').addEventListener('click',()=>startAction($('primary-action').dataset.action));$('more-actions').addEventListener('click',event=>openTaskMenu(event.currentTarget));$('action-result-close').addEventListener('click',()=>{closeResult();$('more-actions').focus();});
 $('form').addEventListener('submit',async e=>{
  e.preventDefault();if(!selected||submitting)return;if(aiBlocked()){error(new Error(preparationReason));return;}
@@ -284,12 +328,12 @@ $('form').addEventListener('submit',async e=>{
  }catch(e){if(generation===inputGeneration&&request===previewRequest)error(e);}
  finally{if(request===previewRequest){previewPending=false;$('preview-button').disabled=aiBlocked();}}
 });
-$('preview-cancel').addEventListener('click',()=>{invalidate();($('primary-action').hidden||$('task-actions').hidden?$('operation-editor'):$('primary-action')).focus();});
+$('preview-cancel').addEventListener('click',()=>{const kept=notePending;invalidate();if(kept)globalThis.DevRosterUI?.toast(NOTE_KEPT,{type:'info'});($('primary-action').hidden||$('task-actions').hidden?$('operation-editor'):$('primary-action')).focus();});
 $('execute').addEventListener('click',async()=>{
  if(!checked||submitting)return;if(aiBlocked()){invalidate();error(new Error(preparationReason));return;}
  const current=payload();
  if(JSON.stringify(current)!==JSON.stringify({operation:checked.operation,fields:checked.fields,options:checked.options})){invalidate();error(new Error('입력 내용이 바뀌었습니다. 입력·범위를 다시 확인해주세요.'));return;}
- const confirmed=checked;submitting=true;$('execute').disabled=true;
+ const confirmed=checked;submitting=true;notePending=false;$('execute').disabled=true;
  try{const job=await api('submit',confirmed);$('result').textContent='실행 요청이 등록되었습니다: '+job.id+'\n실행 이력에서 진행과 결과를 확인할 수 있습니다.';globalThis.DevRosterUI?.toast('실행 요청을 등록했습니다. 진행은 실행 현황에서 확인할 수 있습니다.',{type:'success'});$('result').closest('details').open=true;invalidate();await refresh();}
  catch(e){error(e);}
  finally{submitting=false;$('execute').disabled=!checked;}

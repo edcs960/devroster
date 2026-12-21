@@ -7,6 +7,7 @@ import sqlite3
 from zipfile import ZipFile
 
 import pytest
+from conftest import browser_timeout
 from test_studio import http_studio, seed, studio  # noqa: F401  (pytest fixture)
 from test_studio_handoff import canonical_db, register, selection, studio_root  # noqa: F401
 
@@ -244,6 +245,6 @@ def test_the_screen_review_keeps_notes_apart_and_closes_several_at_once(http_stu
     result = subprocess.run(
         ["node", str(Path(__file__).with_name("comment_notes_browser.cjs")), module, executable,
          f"http://127.0.0.1:{http_studio.server_port}", data["project"]["id"]],
-        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120, check=False,
+        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=browser_timeout(120), check=False,
     )  # fmt: skip
     assert result.returncode == 0, result.stdout + result.stderr

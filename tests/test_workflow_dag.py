@@ -3,6 +3,7 @@ import json
 import pytest
 
 pytest_plugins = ["test_workflow_runtime"]
+from agent_dev.adapters import safe_write
 from agent_dev.adapters.workflow_definitions import WorkflowDefinitions
 from agent_dev.domain.contracts import PhaseResult
 from agent_dev.domain.errors import DomainError, ErrorCode
@@ -137,12 +138,12 @@ def test_late_node_results_fenced_by_generation(runtime):
 def test_narrow_roles_reject_unregistered_paths_and_symlink(tmp_path):
     role = policy("tech-writer", project_paths=["docs", "source.py"], document_paths=["docs"])
     with pytest.raises(DomainError):
-        apply_structured(tmp_path, [{"path": "source.py", "content": "bad"}], role)
+        apply_structured(tmp_path, [{"path": "source.py", "content": "bad"}], role, write=safe_write.write)
     outside = tmp_path.parent / "outside-doc"
     outside.mkdir(exist_ok=True)
     (tmp_path / "docs").symlink_to(outside, target_is_directory=True)
     with pytest.raises(DomainError):
-        apply_structured(tmp_path, [{"path": "docs/file.md", "content": "bad"}], role)
+        apply_structured(tmp_path, [{"path": "docs/file.md", "content": "bad"}], role, write=safe_write.write)
     assert not (outside / "file.md").exists()
 
 
@@ -208,7 +209,7 @@ def test_internal_symlink_cannot_expand_document_writer_scope(tmp_path):
     document_policy = policy("tech-writer", project_paths=["docs"], document_paths=["docs"])
     with pytest.raises(DomainError):
         apply_structured(
-            tmp_path, [{"path": "docs/source/product.md", "content": "bypass"}], document_policy
+            tmp_path, [{"path": "docs/source/product.md", "content": "bypass"}], document_policy, write=safe_write.write
         )
     assert not (tmp_path / "src" / "product.md").exists()
 

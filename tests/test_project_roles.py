@@ -5,7 +5,7 @@ import pytest
 from agent_dev.adapters.project_setup import ProjectSetup
 from agent_dev.adapters.workflow_definitions import preset, roster_graph
 from agent_dev.domain import project_roles
-from agent_dev.domain.errors import DomainError
+from agent_dev.domain.errors import DomainError, ErrorCode
 from agent_dev.domain.role_policy import instruction, policy
 
 CUSTOM = {
@@ -187,5 +187,6 @@ def test_snapshot_injects_custom_role_instruction(tmp_path):
     runtime.store.approve("design", "D2", 1, "user")
     runtime.store.create_plan("P2", "PLAN2", "D2", 1, [{"id": "T2", "title": "Task"}])
     runtime.store.approve("plan", "PLAN2", 1, "user")
-    with pytest.raises(DomainError, match="Unregistered project role"):
+    with pytest.raises(DomainError, match="등록되지 않은 프로젝트 역할") as refused:
         runtime.resolve_snapshot("T2")
+    assert refused.value.code == ErrorCode.INVALID_INPUT

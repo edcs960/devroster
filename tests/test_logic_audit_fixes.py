@@ -14,6 +14,7 @@ from agent_dev.adapters.development_review import _bounded
 from agent_dev.adapters.project_setup import ProjectSetup
 from agent_dev.adapters.workspace_registry import configuration_for, register_root
 from agent_dev.domain.errors import DomainError
+from agent_dev.domain.test_evidence import EVIDENCE_TEXT
 
 
 def test_re_registration_keeps_legacy_settings_and_revision(tmp_path, monkeypatch):
@@ -167,12 +168,12 @@ def test_verification_output_budget_preserves_gate_and_audit_contract(runtime, s
     rows = runtime.store.db.rows("SELECT exit_code,evidence FROM verification_results WHERE gate='unit'")
     assert rows[0]['exit_code'] == expected_code
     evidence = json.loads(rows[0]['evidence'])['text']
-    assert 'Output truncated' in evidence
+    assert EVIDENCE_TEXT['output_truncated'] in evidence
     assert len(evidence) < 12300
     if expected_code == 0:
         assert evidence.endswith('END')
     else:
-        assert 'Verification output limit exceeded' in evidence
+        assert EVIDENCE_TEXT['output_limit'] in evidence
     assert runtime.store.db.rows("SELECT state FROM verification_runs")[0]['state'] == ('passed' if expected_code == 0 else 'failed')
 
 

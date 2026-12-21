@@ -16,6 +16,8 @@ SECRET_NAMES = frozenset(
         ".netrc", "_netrc", ".npmrc", ".pypirc", ".git-credentials", ".pgpass", ".dockercfg",
     }
 )
+# Secret files that are also an install tool's settings (registry, token): a change is a dependency warning.
+INSTALL_CONFIG_NAMES = frozenset({".npmrc", ".pypirc"})
 # Name beginnings: ".env", ".env.local", ".envrc", ".env.example" (kept as wide as before).
 SECRET_PREFIXES = (".env",)
 # Name endings: private keys and key stores.
@@ -28,8 +30,44 @@ HOME_SECRET_PATHS = (
     ".password-store", ".netrc", ".npmrc", ".pypirc", ".git-credentials", "Library/Keychains",
     # Personal CLI homes: DevRoster runs the CLIs with its own homes, so it never needs these.
     ".claude", ".codex", ".gemini",
+    # Other tools' logins at their default places (T-197). Left out, as they also hold build
+    # settings a blocked read would break: .m2 and .gradle, .terraformrc (mirrors), .yarnrc(.yml)
+    # (Yarn stops on an unreadable one) and .bundle/config.
+    ".pgpass", ".dockercfg", ".cargo/credentials", ".cargo/credentials.toml", ".gem/credentials",
+    ".config/git/credentials", ".config/hub", ".composer/auth.json", ".config/composer/auth.json",
+    ".terraform.d/credentials.tfrc.json", ".cache/huggingface/token", ".huggingface/token",
+    ".vault-token", ".my.cnf", ".s3cfg", ".boto", ".databrickscfg", ".pulumi/credentials.json",
+    ".config/rclone", ".config/op", ".op",
 )
-HOME_SECRET_FILES = frozenset({".netrc", ".npmrc", ".pypirc", ".git-credentials"})
+HOME_SECRET_FILES = frozenset(
+    {
+        ".netrc", ".npmrc", ".pypirc", ".git-credentials",
+        ".pgpass", ".dockercfg", ".cargo/credentials", ".cargo/credentials.toml", ".gem/credentials",
+        ".config/git/credentials", ".config/hub", ".composer/auth.json", ".config/composer/auth.json",
+        ".terraform.d/credentials.tfrc.json", ".cache/huggingface/token", ".huggingface/token",
+        ".vault-token", ".my.cnf", ".s3cfg", ".boto", ".databrickscfg", ".pulumi/credentials.json",
+    }
+)
+# What a shell reads when it starts or ends, what runs at login, and the shells' and REPLs' history
+# (T-197): not secret stores, so only an isolated command is kept from reading them (no Claude
+# rule, no project refusal). ZDOTDIR or XDG_CONFIG_HOME set elsewhere is not followed.
+HOME_STARTUP_PATHS = (
+    ".zshenv", ".zprofile", ".zshrc", ".zlogin", ".zlogout",
+    ".zshenv.zwc", ".zprofile.zwc", ".zshrc.zwc", ".zlogin.zwc", ".zlogout.zwc",
+    ".bashrc", ".bash_profile", ".bash_login", ".bash_logout", ".profile",
+    ".zsh_history", ".bash_history", ".python_history", ".node_repl_history", ".psql_history",
+    ".mysql_history", ".lesshst",
+    ".zhistory", ".histfile", ".sh_history", ".sqlite_history", ".irb_history", ".pry_history", ".rediscli_history",
+    ".dbshell",  # T-198 D9
+    ".config/fish", ".config/zsh", ".zsh_sessions", ".bash_sessions", ".local/share/fish", "Library/LaunchAgents",
+    ".config/environment.d", ".config/systemd/user", ".config/autostart",
+)
+HOME_STARTUP_FOLDERS = frozenset(
+    {
+        ".config/fish", ".config/zsh", ".zsh_sessions", ".bash_sessions", ".local/share/fish", "Library/LaunchAgents",
+        ".config/environment.d", ".config/systemd/user", ".config/autostart",
+    }
+)
 
 
 def secret_file_name(name: str) -> bool:

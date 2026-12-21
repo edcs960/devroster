@@ -62,7 +62,7 @@ def initialize(
         or "\\" in project_id
         or runner not in {"codex_cli", "claude_cli", "gemini_cli"}
     ):
-        raise DomainError(ErrorCode.INVALID_INPUT, "Invalid project identifier or runner.")
+        raise DomainError(ErrorCode.INVALID_INPUT, "프로젝트 ID나 실행기가 올바르지 않습니다. 프로젝트 ID는 폴더 이름 하나로, 실행기는 codex_cli·claude_cli·gemini_cli 중에서 고르세요.")
     from agent_dev.adapters.presets import profile as preset_profile
     from agent_dev.adapters.presets import select
 
@@ -80,13 +80,13 @@ def initialize(
         or path.startswith((".git/", ".agent-dev/"))
         for path in allowed
     ):
-        raise DomainError(ErrorCode.INVALID_INPUT, "Use explicit relative source/test allow-paths.")
+        raise DomainError(ErrorCode.INVALID_INPUT, "허용 경로는 작업 공간 안의 상대 경로여야 합니다. 절대 경로·..·.git·.agent-dev를 빼고 소스·시험 폴더를 직접 적으세요.")
     root.mkdir(parents=True, exist_ok=True)
     try:
         managed.mkdir(mode=0o700)
     except FileExistsError:
         raise DomainError(
-            ErrorCode.POLICY_VIOLATION, "Workspace already exists; init never overwrites it."
+            ErrorCode.POLICY_VIOLATION, "이미 작업 공간이 있습니다. init은 덮어쓰지 않으니 기존 작업 공간을 그대로 쓰세요."
         ) from None
     try:
         template = files("agent_dev.templates")
@@ -145,7 +145,7 @@ def initialize(
         "guide": str(managed / "README.md"),
         "preset": preset,
         "operator_actions": [
-            "Run devroster doctor; review config/profile.json allow-paths, test gates and runner authentication.",
-            "Add /.agent-dev/ and generated output directories to your repository ignore rules.",
+            "devroster doctor를 실행하고, config/profile.json의 허용 경로·검사(게이트)·AI 도구 로그인을 확인하세요.",
+            "/.agent-dev/와 생성되는 출력 폴더를 저장소의 무시 규칙(.gitignore)에 추가하세요.",
         ],
     }

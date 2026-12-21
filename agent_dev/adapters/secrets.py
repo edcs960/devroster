@@ -13,9 +13,11 @@ import threading
 import time
 from pathlib import Path
 
-from agent_dev.adapters import secret_status
+from agent_dev.adapters import honeytokens, secret_status
 from agent_dev.config.settings import is_secret_key
+from agent_dev.domain import env_secret_names
 from agent_dev.domain.errors import DomainError, ErrorCode
+from agent_dev.domain.honeytoken import DecoyText, RegisteredDecoy
 
 UNREADABLE = (
     "OS 보안 저장소에서 읽지 못한 값이 있어 비밀값을 모두 가릴 수 없습니다: {keys}. "
@@ -39,7 +41,11 @@ class SecretsUnreadable(DomainError):
 
 def _plain(root, names=()):
     """Secret-named values of the shell and the root ``.env`` (plain text, always readable), and
-    those of ``names`` (names used as credentials, which may not look secret)."""
+    those of ``names`` (names used as credentials, which may not look secret).
+
+    Beyond the old name rule (T-186): names the wider rule finds (``PGPASSWORD``, ``DB_PASSWD``,
+    ``BASIC_AUTH``) when the value can be a secret, and the password of every address with
+    credentials (``postgres://user:password@``) whatever the name."""
     # The shell and .env are read separately: one may set a name the other also sets, and both
     # values stay masked.
     pairs = list(os.environ.items())
@@ -48,18 +54,52 @@ def _plain(root, names=()):
         for line in path.read_text(encoding="utf-8").splitlines():
             if "=" in line and not line.lstrip().startswith("#"):
                 key, value = line.split("=", 1)
-                pairs.append((key.strip(), value.strip().strip('"').strip("'")))
+                key = key.strip()
+                key = key[len("export "):].strip() if key.startswith("export ") else key
+                pairs.append((key, value.strip().strip('"').strip("'")))
     names = set(names)
-    return {value for key, value in pairs if value and (is_secret_key(key) or key in names)}
+    found = set()
+    for key, value in pairs:
+        if not value:
+            continue
+        kind = env_secret_names.secret_name(key)
+        if kind == "old" or key in names or (kind == "new" and env_secret_names.maskable(value, os.path.exists)):
+            found.add(value)
+        found |= env_secret_names.url_secrets(value, os.path.exists)
+    return found
 
 
-def redaction(root, *, env_file=None, shared_dir=None):
+def redaction(root, *, env_file=None, shared_dir=None, decoys=True):
     """(mask values, names of values that could not be read), from one read of every store.
 
     ``env_file`` and ``shared_dir`` are resolved by the caller when this runs on another thread
-    (they depend on the environment of the request, e.g. DEVROSTER_HOME)."""
+    (they depend on the environment of the request, e.g. DEVROSTER_HOME). ``decoys``: DevRoster's
+    decoy values are masked too wherever content is stored (T-143 ⑥(e)); they are not secrets, so
+    reading them never fails and never makes the list incomplete."""
     values, missing, _plain_values = _collect(root, env_file, shared_dir)
-    return values, missing
+    extra = honeytokens.mask_values() if decoys else ()
+    return (merged(values, extra) if extra else values), missing
+
+
+def merged(*lists):
+    """Mask lists joined, each value once. A value registered as well as added as a decoy keeps
+    both marks whichever list holds it first (``RegisteredDecoy``): the live log leaves out only
+    decoy-only values, object keys are masked with every decoy (T-143)."""
+    kept = {}
+    for values in lists:
+        for value in values:
+            old = kept.get(value)
+            if old is None:
+                kept[value] = value
+            elif (isinstance(old, DecoyText) or isinstance(value, DecoyText)) and (
+                _registered(old) or _registered(value)
+            ):
+                kept[value] = RegisteredDecoy(value)
+    return tuple(kept.values())
+
+
+def _registered(value):
+    return not isinstance(value, DecoyText) or value.registered
 
 
 def _collect(root, env_file=None, shared_dir=None):
@@ -140,11 +180,12 @@ def unreadable_values(root):
         return ["(환경변수·공유 인증 파일)"]
 
 
-def require_readable(root):
+def require_readable(root, *, decoys=True):
     """The complete mask list, or ``SecretsUnreadable`` before anything leaves this computer
-    or is stored. Callers mask with the returned list: the same read that passed the check."""
+    or is stored. Callers mask with the returned list: the same read that passed the check.
+    ``decoys=False``: the list without decoy values (a backup warns about those, T-143)."""
     try:
-        values, missing = redaction(root)
+        values, missing = redaction(root) if decoys else redaction(root, decoys=False)
     except (OSError, ValueError):
         raise SecretsUnreadable(["(환경변수·공유 인증 파일)"]) from None
     if missing:
@@ -200,7 +241,9 @@ def unreadable_status(root, wait=False, refresh=True):
     def work():
         try:
             missing = (
-                ["(환경변수·공유 인증 파일)"] if paths is None else redaction(root, **paths)[1]
+                ["(환경변수·공유 인증 파일)"]
+                if paths is None
+                else redaction(root, env_file=paths["env_file"], shared_dir=paths["shared_dir"])[1]
             )
         except (DomainError, OSError, ValueError):
             missing = ["(환경변수·공유 인증 파일)"]

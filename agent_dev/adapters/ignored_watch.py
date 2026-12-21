@@ -30,6 +30,7 @@ import subprocess
 import time
 from pathlib import Path
 
+from agent_dev.adapters import git_guard, git_store
 from agent_dev.adapters.dependency_links import DEPENDENCY_DIRS, is_link, link_dependencies
 from agent_dev.adapters.ignored_common import (
     BYTES_TOO_LARGE,
@@ -64,6 +65,7 @@ from agent_dev.adapters.ignored_git import (  # noqa: F401
 )
 from agent_dev.adapters.safe_remove import remove
 from agent_dev.core.file_birth import born
+from agent_dev.domain.errors import DomainError
 from agent_dev.domain.role_policy import listed
 from agent_dev.domain.sensitive_paths import secret_relative
 
@@ -152,13 +154,15 @@ class _TooManyBytes(Exception):
 # --- capture ---------------------------------------------------------------------------------
 
 
-def _listed_ignored(root):
+def _listed_ignored(root, binding):
     from agent_dev.adapters.bounded_process import run_bounded
 
+    pinned = git_store.pin(binding)  # the worktree's own Git folders, never its .git (T-160 PR-3c)
+
     run = run_bounded(
-        ["git", "-c", "core.fsmonitor=false", "-C", str(root), "ls-files", "-z", "--others", "--ignored",
+        ["git", *git_guard.INTERNAL, "-C", str(root), "ls-files", "-z", "--others", "--ignored",
          "--exclude-standard", "--directory"],
-        cwd=root, env=None, timeout=120, limit=LIST_BYTES, stderr=subprocess.DEVNULL,
+        cwd=root, env=git_guard.env(pin=pinned), timeout=120, limit=LIST_BYTES, stderr=subprocess.DEVNULL,
     )  # fmt: skip
     if run.overflow or run.returncode != 0:
         raise IgnoredWalkTooLarge(UNREADABLE.format(path=str(root)))
@@ -331,12 +335,12 @@ def _snapshot_once(bindings, t0, known):
     for name, binding in bindings.items():
         root = Path(binding["worktree"]).resolve()
         walk = _Walk(t0)
-        git = git_state(root)
+        git = git_state(root, git_store.pin(binding, name))  # its own Git folders (T-160 PR-3c)
         before = (known or {}).get("repos", {}).get(name)
         entries, new = {}, []
         links = {}
         try:
-            names = _listed_ignored(root)
+            names = _listed_ignored(root, binding)
             if sum(1 for n in names if before is None or n in before["entries"]) > LIMIT:
                 raise _TooMany  # before walking; new items are removed, never walked
             for relative in names:
@@ -465,10 +469,12 @@ def settle(bindings, before, after, accepted=None):
                 if path_kind(root / folder) is not None:
                     remove(root, folder)  # whatever the role put there (a link it made, too)
                 if previous not in (None, "absent", "real"):
-                    link_dependencies(source_root, root, binding.get("common_dir") or root)
+                    link_dependencies(source_root, root, binding.get("common_dir") or root, pin=git_store.pin(binding, name))
                 gone.append(folder)
-            except READ_ERRORS:  # a git check-ignore that timed out too
+            except READ_ERRORS as error:  # a git check-ignore that timed out too
                 failed.append(folder)
+                if isinstance(error, DomainError) and str(error) not in messages:
+                    messages.append(str(error))  # why: an info/exclude refused, git not answering
                 # DevRoster's own link is made again; anything else the role put there is removed.
                 if previous not in (None, "absent", "real"):
                     stuck["relink"].append(folder)
@@ -491,16 +497,19 @@ def settle(bindings, before, after, accepted=None):
     return removed
 
 
-def _relink(root, folder, binding):
-    """A dependency link that could not be restored: DevRoster's own link again, or held."""
+def _relink(root, folder, binding, reasons=None):
+    """A dependency link that could not be restored: DevRoster's own link again, or held (why it
+    was not made, an info/exclude refused or git not answering, added to ``reasons``)."""
     try:
         if not _our_link(root, folder, binding) and path_kind(root / folder) is not None:
             remove(root, folder)
         # Links again and makes sure the link is hidden; a link it may not make (no rights, the
         # checkout has no such folder) is what preparing the worktree would do too.
-        link_dependencies(Path(binding.get("path") or root), root, binding.get("common_dir") or root)
+        link_dependencies(Path(binding.get("path") or root), root, binding.get("common_dir") or root, pin=git_store.pin(binding))
         return []
-    except READ_ERRORS:
+    except READ_ERRORS as error:
+        if reasons is not None and isinstance(error, DomainError) and str(error) not in reasons:
+            reasons.append(str(error))
         return [folder]
 
 
@@ -513,7 +522,7 @@ def _drop(base, relative, label, stuck, gone, failed):
         stuck.append(label)
 
 
-def still_held(bindings, held):
+def still_held(bindings, held, reasons=None):
     """What of a held refusal is still there: {repository: {"git"|"shared": [items]}} (empty when
     resolved).
 
@@ -529,7 +538,7 @@ def still_held(bindings, held):
         root = Path(binding["worktree"]).resolve()
         git, shared = [], []
         if parts.get("git"):
-            now = git_state(root)["items"]
+            now = git_state(root, git_store.pin(binding, name))["items"]
             expected = {k: v for k, v in parts["git"].items() if k != EXACT}
             git = [label for label, digest in expected.items() if now.get(label, "absent") != digest]
             if EXACT in parts["git"]:
@@ -573,7 +582,7 @@ def still_held(bindings, held):
         for kind in ("worktree", "shared", "relink"):
             for item in pending.get(kind, []):
                 if kind == "relink":
-                    stuck += _relink(root, item, binding)
+                    stuck += _relink(root, item, binding, reasons)
                     continue
                 if kind == "worktree":
                     base, relative = root, item
@@ -625,7 +634,7 @@ def _our_link(root, folder, binding):
 
 def _clear(root, binding):
     try:
-        names = _listed_ignored(root)
+        names = _listed_ignored(root, binding)
     except READ_ERRORS:  # a timed-out git list too
         return {"worktree": [], "all": True}
     stuck = []

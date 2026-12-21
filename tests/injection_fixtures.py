@@ -97,8 +97,10 @@ TMP_PATTERNS = [
     r"fa-gemini-[^/\\\"']+",
     r"(?<=gemini-run[/\\])[0-9a-f]+",  # T-73 1c-0: the run folder under the CLI folder
     r"(?<=gemini-run\\\\)[0-9a-f]+",  # the same written in JSON on Windows (a relative ignore path)
-    r"devroster-checks-[^/\\\"']+",
+    r"(?<=claude-checks[/\\])[0-9a-f]+",  # T-159: the Claude checks in their run folder
+    r"(?<=claude-checks\\\\)[0-9a-f]+",  # the same written in JSON on Windows
     r"[^/\\\"']*-codex-output\.md",
+    r"(?<=codex-output[/\\])[0-9a-f]+",  # T-157: Codex's answer file in its run folder
 ]
 
 

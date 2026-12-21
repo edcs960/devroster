@@ -6,11 +6,11 @@ purpose for a company proxy or a gateway). One place for the list.
 
 from __future__ import annotations
 
+from agent_dev.domain.exec_policy import PROXY
+
 PREFIXES = ("ANTHROPIC_", "CLAUDE_", "OPENAI_", "CODEX_", "GEMINI_", "GOOGLE_")
 SUFFIXES = ("_BASE_URL",)
-NAMES = frozenset(
-    {"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "NODE_OPTIONS", "NODE_EXTRA_CA_CERTS"}
-)
+NAMES = frozenset({*PROXY, "NODE_OPTIONS", "NODE_EXTRA_CA_CERTS"})  # the proxy list is exec_policy's (T-183)
 
 
 def routes_ai_requests(name: str) -> bool:

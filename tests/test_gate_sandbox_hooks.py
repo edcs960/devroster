@@ -3,8 +3,9 @@
 import json
 
 import pytest
+from screen_port_checks import refuses_screens
 from test_ai_hooks import approve, approved_here, py, write_hooks
-from test_preview_host import call, pids, prepare_and_start, preview, wait_dead  # noqa: F401 - fixture
+from test_preview_host import call, extra_services, pids, prepare_and_start, preview, wait_dead  # noqa: F401 - fixture
 from test_reusable_workspace import Runner, approved, workspace  # noqa: F401 - fixture
 
 from agent_dev.adapters import ai_hooks
@@ -72,11 +73,13 @@ def test_hooks_without_a_snapshot_policy_run_as_before(tmp_path, monkeypatch):
     assert row["ok"] and "isolation" not in row and row["output"].replace("\r\n", "\n") == "ok\n"
 
 
-def test_an_isolated_hook_runs_under_the_supervisor_with_a_cpu_limit(tmp_path, monkeypatch):
+@pytest.mark.parametrize("network", [False, True])
+def test_an_isolated_hook_runs_under_the_supervisor_with_a_cpu_limit(tmp_path, monkeypatch, network):
     from agent_dev.adapters import bounded_process
 
     monkeypatch.setattr(G, "available", lambda **k: (None, "없음"))
-    seen = {}
+    seen, specs, wrap = {}, [], G.wrap
+    monkeypatch.setattr(G, "wrap", lambda command, spec, **k: specs.append(spec) or wrap(command, spec, **k))
     real = bounded_process.run_bounded
 
     def record(command, **kwargs):
@@ -84,11 +87,31 @@ def test_an_isolated_hook_runs_under_the_supervisor_with_a_cpu_limit(tmp_path, m
         return real(command, **kwargs)
 
     monkeypatch.setattr(bounded_process, "run_bounded", record)
-    bundle, config = approved_here(tmp_path, {"after_edit": [{"run": py("print('ok')"), "timeout": 7}]})
+    hook = {"run": py("print('ok')"), "timeout": 7, **({"network": True} if network else {})}
+    bundle, config = approved_here(tmp_path, {"after_edit": [hook]})
     ai_hooks.run("after_edit", bundle, tmp_path, tmp_path, {}, config_root=config, sandbox=maker(tmp_path, "prefer"))
     import os
 
     assert seen["watch_parent"] is True and seen["cpu_seconds"] == 7 * (os.cpu_count() or 1)
+    assert len(specs) == 1 and specs[0].network is network
+    refuses_screens(specs[0])  # T-182 D24
+
+
+def test_a_hooks_local_ports_reach_its_spec_and_a_failure_gets_the_hook_remedy(tmp_path, monkeypatch):
+    """T-199: the approved ports go to the hook's spec; a blocked hook is told to change its hook file."""
+    asked = []
+
+    def sandbox(network, timeout, **more):
+        asked.append(more)
+        return G.Spec()
+
+    isolation = {"state": "isolated", "tool": "sandbox-exec", "network": False, "local": "outside_blocked"}
+    monkeypatch.setattr(G, "wrap", lambda command, spec, **k: G.Wrapped(list(command), isolation))
+    hooks = [{"run": py("import sys; print('Operation not permitted'); sys.exit(1)"), "local_ports": [5432]}, {"run": py("pass")}]
+    bundle, config = approved_here(tmp_path, {"after_verify": hooks})
+    rows = ai_hooks.run("after_verify", bundle, tmp_path, tmp_path, {}, config_root=config, sandbox=sandbox)
+    assert asked == [{}, {"local_ports": (5432,)}, {}]  # the availability check first
+    assert G.BLOCKED_HINT not in rows[0]["output"] and ".ai/hooks/hooks.json" in rows[0]["output"]
 
 
 def test_a_failing_after_edit_from_unavailable_isolation_stops_instead_of_sending_work_back(workspace, monkeypatch):  # noqa: F811
@@ -138,7 +161,7 @@ def test_a_launched_preview_runs_isolated_with_the_network_and_no_cpu_limit(prev
     real = subprocess.Popen
 
     def capture(argv, *args, **kwargs):
-        if isinstance(argv, list) and any("process_guard" in str(a) for a in argv[:2]):
+        if isinstance(argv, list) and any("process_guard" in str(a) for a in argv[:4]):
             seen.append(argv)
         return real(argv, *args, **kwargs)
 
@@ -210,3 +233,29 @@ def test_a_preview_that_requires_missing_isolation_starts_nothing_and_frees_its_
     safety = ExecutionSafety(store)
     again = safety.acquire("preview:T:web", "another-holder", 30)  # nobody holds it any more
     safety.release(again)
+
+
+@pytest.mark.parametrize("isolated", [True, False])
+def test_a_preview_on_an_approved_port_stops_only_where_the_bind_is_refused(preview, monkeypatch, isolated):  # noqa: F811
+    """T-199 S1: macOS isolation refuses serving a port the task approved for reaching, so the preview stops
+    before it starts there; run without that isolation (another OS, isolation off) it starts as before."""
+    import dataclasses
+
+    real_maker = G.spec_maker
+
+    def maker(store, config_root, resolved, bindings, **kwargs):
+        made = real_maker(store, config_root, resolved, bindings, **kwargs)
+        port = resolved["preview_services"][0]["port"]
+        return lambda *a, **k: dataclasses.replace(made(*a, **k), bind_refused=(port,))
+
+    tool = {"state": "isolated", "tool": "sandbox-exec", "network": True} if isolated else {"state": "off"}
+    monkeypatch.setattr(G, "spec_maker", maker)
+    monkeypatch.setattr(G, "wrap", lambda command, spec, **k: G.Wrapped(list(command), tool))
+    status, session = prepare_and_start(preview, "launch")
+    if isolated:
+        assert status != 200 and "허용한 로컬 포트라" in json.dumps(session, ensure_ascii=False), session
+        return
+    assert status == 200, session
+    parent, child = pids(preview)
+    call(preview["server"], "/api/review/preview-stop", {"task": "T", "session_id": session["session_id"]}, preview["web"].token)
+    assert wait_dead([parent, child])

@@ -3,6 +3,8 @@
 import json
 import re
 
+from agent_dev.adapters import honeytoken_checks
+from agent_dev.domain.control_format import MALFORMED, NOT_ONE_BLOCK
 from agent_dev.domain.errors import DomainError, ErrorCode
 
 _FIELDS = {
@@ -53,8 +55,12 @@ def _trailing_object(output):
 
 
 def parse_harness(output: str, allowed_phases: set[str] | None = None) -> dict:
-    if not isinstance(output, str) or len(output) > 2_000_000:
-        raise DomainError(ErrorCode.INVALID_INPUT, "Agent output exceeds control parser limits.")
+    # A decoy spelled with JSON escapes anywhere in the answer (T-143 ⑥(g)): before any block is
+    # read and before the size check, so no format error or repair request comes first.
+    if isinstance(output, str):
+        honeytoken_checks.decoded(output)
+    if not isinstance(output, str) or len(output) > honeytoken_checks.CONTROL_LIMIT:
+        raise DomainError(ErrorCode.INVALID_INPUT, "AI 출력이 Harness Control 해석 한도(2,000,000자)를 넘습니다.")
     controls = []
     blocks = re.findall(r"```(?:json)?\s*(.*?)\s*```", output, re.DOTALL)
     if not any("handoff_status" in block for block in blocks):
@@ -67,24 +73,24 @@ def parse_harness(output: str, allowed_phases: set[str] | None = None) -> dict:
         try:
             payload = json.loads(block, object_pairs_hook=_unique_fields)
         except ValueError:
-            raise DomainError(ErrorCode.INVALID_INPUT, "Malformed Harness Control JSON.") from None
+            raise DomainError(ErrorCode.INVALID_INPUT, MALFORMED) from None
         if not isinstance(payload, dict) or set(payload) - _FIELDS:
-            raise DomainError(ErrorCode.INVALID_INPUT, "Unknown Harness Control field.")
+            raise DomainError(ErrorCode.INVALID_INPUT, "Harness Control에 알 수 없는 항목이 있습니다.")
         if any(not isinstance(value, str) or len(value) > 12000 for value in payload.values()):
-            raise DomainError(ErrorCode.INVALID_INPUT, "Harness fields must be bounded strings.")
+            raise DomainError(ErrorCode.INVALID_INPUT, "Harness Control 항목은 12,000자 이하 문자열이어야 합니다.")
         if payload.get("handoff_status") not in {"pass", "issue", "blocked", "rework"}:
-            raise DomainError(ErrorCode.INVALID_INPUT, "Invalid Harness status.")
+            raise DomainError(ErrorCode.INVALID_INPUT, "Harness Control 상태(handoff_status)는 pass·issue·blocked·rework 중 하나여야 합니다.")
         if (
             payload["handoff_status"] != "pass"
             and not {"issue_type", "root_cause", "reentry_step_id"} <= payload.keys()
         ):
-            raise DomainError(ErrorCode.INVALID_INPUT, "Issue control fields missing.")
+            raise DomainError(ErrorCode.INVALID_INPUT, "pass가 아닌 결과에는 issue_type·root_cause·reentry_step_id가 있어야 합니다.")
         owner = payload.get("reentry_step_id", "")
         if owner and allowed_phases is not None and owner not in allowed_phases:
-            raise DomainError(ErrorCode.POLICY_VIOLATION, "Unknown reentry phase.")
+            raise DomainError(ErrorCode.POLICY_VIOLATION, "재진입 단계(reentry_step_id)가 이 Workflow에 없습니다.")
         if payload["handoff_status"] == "pass" and owner:
-            raise DomainError(ErrorCode.INVALID_INPUT, "Pass result cannot request reentry.")
+            raise DomainError(ErrorCode.INVALID_INPUT, "pass 결과에는 재진입 단계(reentry_step_id)를 쓸 수 없습니다.")
         controls.append(payload)
     if len(controls) != 1:
-        raise DomainError(ErrorCode.INVALID_INPUT, "Exactly one Harness Control block required.")
+        raise DomainError(ErrorCode.INVALID_INPUT, NOT_ONE_BLOCK)
     return controls[0]

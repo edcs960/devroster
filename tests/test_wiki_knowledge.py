@@ -240,6 +240,27 @@ def test_cli_propose_approve_list_render(runtime, capsys):
     assert item["approval"]["actor"] == "reviewer"
 
 
+def test_cli_knowledge_file_errors_are_korean_without_the_raw_cause(runtime, capsys, caplog):
+    from agent_dev.adapters.command_line import main
+
+    (runtime.project_root / "broken.json").write_text("{not json", encoding="utf-8")
+
+    def message(*arguments):
+        with pytest.raises(SystemExit):
+            main(["knowledge", *arguments, "--root", str(runtime.root), "--json"])
+        envelope = json.loads(capsys.readouterr().out)
+        assert envelope["status"] == "rejected" and envelope["error"]["code"] == "INVALID_INPUT"
+        return envelope["error"]["message"]
+
+    broken = message("propose", "P", "broken.json")
+    assert broken == "지식 파일(broken.json): 파일 형식(JSON)이 올바르지 않습니다(1행 2열)."
+    missing = message("propose", "P", "missing.json")
+    assert missing == "지식 파일(missing.json): 파일이나 폴더가 없습니다. 경로를 확인하세요."
+    assert "Expecting" not in broken + missing and "No such file" not in missing
+    assert "Expecting property name" in caplog.text  # the cause stays in the server log only
+    assert message("approve", "P", "L01", "one").startswith("리비전은 숫자여야 합니다(revision)")
+
+
 def test_backup_from_before_knowledge_revisions_still_validates(tmp_path):
     import sqlite3
 

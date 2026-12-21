@@ -5,10 +5,11 @@ import re
 import time
 from pathlib import Path
 from typing import Any, NoReturn
-from urllib.parse import unquote, urlencode, urlsplit
+from urllib.parse import urlencode, urlsplit
 
-from agent_dev.adapters import launch_identity, trust_approvals
+from agent_dev.adapters import launch_identity, mcp_isolation, trust_approvals
 from agent_dev.adapters.environment import read_environment, validate_key
+from agent_dev.adapters.integration_arguments import bound_arguments
 from agent_dev.adapters.integration_catalog import catalog, provider
 from agent_dev.adapters.integration_store import IntegrationStore
 from agent_dev.adapters.mcp_client import McpClient, remote_address
@@ -35,30 +36,34 @@ FIELDS = {
     "supported_client",
     "token_mode",
     "oauth_client_id",
-}
-RESOURCE_KEYS = {
-    "parent",
-    "file_key",
-    "fileKey",
-    "fileId",
-    "project_id",
-    "projectId",
-    "project_ref",
-    "project_path",
-    "relative_path",
-    "path",
-    "repo",
-    "repository",
-    "owner",
-    "url",
-    "name",
-    "cloudId",
-    "organization_slug",
+    "network",  # T-125: a stdio server's network, stored only when allowed
 }
 
 
 def invalid(message, code=ErrorCode.INVALID_INPUT) -> NoReturn:
     raise DomainError(code, message)
+
+
+def network_default(config) -> bool:
+    """A new connection of a catalog server that needs the network starts with it allowed (T-125)."""
+    try:
+        return provider(config.get("provider", "")).get("network") is True
+    except DomainError:
+        return False
+
+
+def _attempted(attempt):
+    client = attempt.get("client")
+    return mcp_isolation.summary(getattr(client, "isolation", None) if client is not None else attempt.get("isolation"))
+
+
+def _record(row, attempt):
+    """A check result keeps the isolation of this attempt (none for a remote connection)."""
+    found = _attempted(attempt)
+    if found is None:
+        row.pop("isolation", None)
+    else:
+        row["isolation"] = found
 
 
 def unusable_notice(schemas) -> str:
@@ -88,6 +93,10 @@ class Integrations:
         return self.store.get(key)
 
     def configure(self, config, expected_version=0, *, _persist=True):
+        if isinstance(config, dict) and "network" not in config and _persist:
+            # T-125: an edit that does not say keeps what was allowed; a new one gets the catalog's
+            existing = next((r for r in self.list() if r["id"] == config.get("id")), None)
+            config = dict(config, network=existing.get("network") is True if existing else network_default(config))
         row = self.connection_row(config, self.project)
         from agent_dev.adapters.environment import refuse_settings_as_credentials, setup_lock
 
@@ -123,11 +132,16 @@ class Integrations:
             bound_arguments=config.get("bound_arguments", {}),
             environment_keys=config.get("environment_keys", []),
             token_mode=config.get("token_mode", "balanced"),
+            network=config.get("network", False),  # absent: not allowed (a stored row, a definition)
             state="configured",
             checked_at=None,
             schema_digest="",
             tool_schemas={},
         )
+        if not isinstance(row["network"], bool):
+            invalid("네트워크 허용은 참/거짓이어야 합니다.")
+        if row["network"] is not True or row["transport"] != "stdio":
+            row.pop("network")  # stored only when allowed: an existing row keeps its bytes and digests
         if (
             not isinstance(row["enabled"], bool)
             or not isinstance(row["local"], bool)
@@ -268,7 +282,8 @@ class Integrations:
             invalid("로컬 실행(stdio) 연결만 실행 확인이 필요합니다.")
         measured = launch_identity.measure(self.root, row["command"], fresh)
         executable = measured["executable"]
-        base = {"executable": executable, "command": list(row["command"]), "environment_keys": sorted(row["environment_keys"])}
+        base = {"executable": executable, "command": list(row["command"]), "environment_keys": sorted(row["environment_keys"]),
+                **({"network": True} if mcp_isolation.network(row) else {})}  # allowing it asks again (T-125)
         value = digest(dict(base, v=2, content=measured["content"], scripts=measured["scripts"]))
         from agent_dev.adapters import workspace_trust
 
@@ -294,6 +309,8 @@ class Integrations:
             "content_changed": usable and bool(stored) and stored.get("base") == digest(base) and stored.get("digest") != value,
             "legacy": legacy,
             "approved": usable and (stored.get("digest") == value or legacy),
+            # What it will run with (T-125): shown beside the command, never part of the digest.
+            "isolation": mcp_isolation.preview(row, measured["real_path"], self._profile()),
         }
 
     def launch_scan(self, key):
@@ -346,7 +363,19 @@ class Integrations:
             invalid("읽기 도구로 등록한 도구를 서버가 쓰기 도구로 표시해 쓰지 않습니다. " + "; ".join(conflicts[:3]),
                     ErrorCode.POLICY_VIOLATION)  # fmt: skip
 
-    def _client(self, row, timeout=30):
+    def _profile(self):
+        from agent_dev.adapters.project_setup import ProjectSetup
+
+        try:
+            return ProjectSetup(self.root).current_profile()[2]
+        except (DomainError, OSError, ValueError):
+            return None  # no profile: an MCP server still runs isolated ("prefer")
+
+    def _client(self, row, timeout=30, attempt=None):
+        """``attempt`` (a dict) keeps this attempt's client or refused isolation for the caller's
+        record, even when the client then fails to start (T-125)."""
+        attempt = {} if attempt is None else attempt
+        attempt.clear()  # only this attempt: a check's read never reports its list's client
         self._require_trust(row)
         launch = self.launch(row, fresh=True) if row.get("transport") == "stdio" else None
         if launch and launch["approved"] and launch["legacy"]:
@@ -372,11 +401,23 @@ class Integrations:
         )
         if launch:
             config["_executable"] = launch["executable"]  # run exactly what was measured (T-114)
-        return self.client_factory(config, credential=self._credentials(row), cwd=self.root, timeout=timeout)
+        options = {}
+        if launch:  # after the approval and the launch policy (T-125)
+            try:
+                sandbox, isolation = mcp_isolation.decide(row, launch["real_path"], profile=self._profile(),
+                                                          locations=mcp_isolation.locations_of(self.store.config),
+                                                          timeout=timeout)  # fmt: skip
+            except DomainError as exc:
+                attempt["isolation"] = {"state": "refused", "reason": str(exc)}
+                raise
+            options = {"sandbox": sandbox, "isolation": isolation}
+        client = attempt["client"] = self.client_factory(config, credential=self._credentials(row), cwd=self.root,
+                                                         timeout=timeout, **options)  # fmt: skip
+        return client
 
     def check(self, key, *, operation="", arguments=None, scope=""):
         row, base = self.show(key), provider(self.show(key)["provider"])
-        masks = ()
+        masks, attempt = (), {}
         if operation or row["transport"] == "api":
             from agent_dev.adapters.secrets import require_readable
 
@@ -430,7 +471,7 @@ class Integrations:
                     )
                     self.store.save(row, row["version"])
                     return dict(self.show(key), sample=redact(result, (*masks, self._credentials(row))))
-                with self._client(row) as client:
+                with self._client(row, attempt=attempt) as client:
                     tools = client.tools()
                     row['protocol_version'] = getattr(client, 'protocol_version', '')
                     row['protocol_era'] = getattr(client, 'protocol_era', '')
@@ -454,9 +495,10 @@ class Integrations:
                     message += f" MCP {row['protocol_version']} ({row['protocol_era']})."
                 message += unusable_notice(selected)
                 row.update(state=state, checked_at=time.time(), message=message)
+                _record(row, attempt)
                 self.store.save(row, row["version"])
                 if operation:
-                    bundle = self.call(key, operation, arguments or {}, scope=scope, _checking=True)
+                    bundle = self.call(key, operation, arguments or {}, scope=scope, _checking=True, _attempt=attempt)
                     row = self.show(key)
                     row.update(
                         state="ready", checked_at=time.time(), message=(
@@ -466,6 +508,7 @@ class Integrations:
                         ),
                         last_read_digest=bundle["artifact_digest"]
                     )
+                    _record(row, attempt)  # the read's own attempt
                     return self.store.save(row, row["version"])
                 return self.show(key)
             except (DomainError, OSError, ValueError) as exc:
@@ -485,65 +528,15 @@ class Integrations:
                     else "연결 검사에 실패했습니다. 설치/입력/서버 상태를 확인해주세요."
                 )
         row.update(state=state, checked_at=time.time(), message=message)
+        _record(row, attempt)  # this attempt's isolation (none when nothing started), never an earlier one's
         return self.store.save(row, row["version"])
 
     def _bound(self, row, arguments, scope):
-        if not isinstance(arguments, dict) or len(canonical(arguments)) > 20_000:
-            invalid("도구 입력은 제한된 JSON 객체가 필요합니다.")
-        if scope not in row["scopes"]:
-            invalid("이 연결에 등록된 자료 범위를 선택해주세요.", ErrorCode.POLICY_VIOLATION)
-        fixed = dict(row["bound_arguments"])
-        for key, value in arguments.items():
-            if key in RESOURCE_KEYS and isinstance(value, str):
-                decoded = unquote(value)
-                if "\\" in decoded or any(part in {".", ".."} for part in decoded.split("/")):
-                    invalid("자료 범위에 경로 이동을 사용할 수 없습니다.", ErrorCode.POLICY_VIOLATION)
-            if key in fixed and value != fixed[key]:
-                invalid("등록된 도구 자료 범위를 변경할 수 없습니다.", ErrorCode.POLICY_VIOLATION)
-            if (
-                key in RESOURCE_KEYS
-                and key not in fixed
-                and (
-                    not isinstance(value, str)
-                    or not (
-                        value == scope
-                        or value.startswith(scope.rstrip("/") + "/")
-                        or key in {"name", "parent"}
-                        and (value == "projects/" + scope.rstrip("/")
-                             or value.startswith("projects/" + scope.rstrip("/") + "/"))
-                    )
-                )
-            ):
-                invalid(
-                    "도구 입력 자료가 등록 범위를 벗어납니다. 고정 입력값을 등록해주세요.",
-                    ErrorCode.POLICY_VIOLATION,
-                )
-        fixed.update(arguments)
-        if (
-            row["provider"] == "github"
-            and "method" in fixed
-            and fixed["method"]
-            not in {
-                "get",
-                "get_diff",
-                "get_files",
-                "get_comments",
-                "get_reviews",
-                "get_status",
-                "get_review_comments",
-            }
-        ):
-            invalid("GitHub 읽기 메서드만 사용할 수 있습니다.", ErrorCode.POLICY_VIOLATION)
-        if row["provider"] == "dbhub" and any(k.lower() in {"sql", "query"} for k in fixed):
-            invalid(
-                "DBHub는 metadata 조회를 사용하세요. SQL 실행에는 별도 read-only 검증 경로가 필요합니다.",
-                ErrorCode.POLICY_VIOLATION,
-            )
-        return fixed
+        return bound_arguments(row, arguments, scope)
 
     def call(
         self, connection_id, operation, arguments, *, scope="", _checking=False, expected_grant=None,
-        timeout_seconds=30, extract=None, limit=None
+        timeout_seconds=30, extract=None, limit=None, _attempt=None
     ):
         """Read through an approved operation. Internal only (never from HTTP/CLI input):
         ``extract(content) -> (content, found)`` runs before anything is redacted, cached or
@@ -583,31 +576,39 @@ class Integrations:
         # D-20: refuse before anything is requested from the server; the content is stored and
         # later handed to AI roles, masked with exactly this list.
         masks = require_readable(self.store.config)
+        attempt: dict = {} if _attempt is None else _attempt  # a check's read records it as its own
         if row["transport"] == "api":
             content = self._figma(row, scope, operation, args, timeout_seconds)
         else:
-            with self._client(row, timeout_seconds) as client:
-                client.tool_guard = lambda tool: self._annotations(row, [tool])  # on a refreshed list too
-                tools = client.tools()
-                self._annotations(row, tools)
-                schemas = {
-                    t["name"]: t.get("inputSchema", {"type": "object"})
-                    for t in tools
-                    if t["name"] in row["tool_schemas"]
-                }
-                if digest(schemas) != row["schema_digest"]:
-                    invalid(
-                        "도구 스키마가 변경되었습니다. 연결을 다시 검사해주세요.",
-                        ErrorCode.STALE_VERSION,
-                    )
-                schema = row["tool_schemas"].get(spec["tool"])
-                if schema is None:
-                    invalid(
-                        "이 서버에서 허용 도구를 사용할 수 없습니다.",
-                        ErrorCode.CAPABILITY_UNAVAILABLE,
-                    )
-                validate_arguments(schema, args)
-                content = client.call(spec["tool"], args)
+            try:
+                with self._client(row, timeout_seconds, attempt=attempt) as client:
+                    client.tool_guard = lambda tool: self._annotations(row, [tool])  # on a refreshed list too
+                    tools = client.tools()
+                    self._annotations(row, tools)
+                    schemas = {
+                        t["name"]: t.get("inputSchema", {"type": "object"})
+                        for t in tools
+                        if t["name"] in row["tool_schemas"]
+                    }
+                    if digest(schemas) != row["schema_digest"]:
+                        invalid(
+                            "도구 스키마가 변경되었습니다. 연결을 다시 검사해주세요.",
+                            ErrorCode.STALE_VERSION,
+                        )
+                    schema = row["tool_schemas"].get(spec["tool"])
+                    if schema is None:
+                        invalid(
+                            "이 서버에서 허용 도구를 사용할 수 없습니다.",
+                            ErrorCode.CAPABILITY_UNAVAILABLE,
+                        )
+                    validate_arguments(schema, args)
+                    content = client.call(spec["tool"], args)
+            except (DomainError, OSError, ValueError) as exc:
+                self.store.event("IntegrationReadFailed", {
+                    "connection_id": connection_id, "operation": operation, "scope": scope,
+                    "isolation": _attempted(attempt), "code": getattr(getattr(exc, "code", None), "value", type(exc).__name__),
+                })  # fmt: skip
+                raise
         found = []
         if extract is not None:
             content, found = extract(content)
@@ -623,9 +624,10 @@ class Integrations:
             "digest": digest(content),
             "fetched_at": time.time(),
         }
-        self.store.event(
-            "IntegrationRead", {key: value for key, value in bundle.items() if key != "content"}
-        )
+        read = {key: value for key, value in bundle.items() if key != "content"}
+        if row["transport"] != "api":
+            read["isolation"] = _attempted(attempt)  # the event only: the bundle is handed to AI roles
+        self.store.event("IntegrationRead", read)
         cache = self.store.locations.cache_root
         directory = cache / "integration-artifacts" / connection_id
         from agent_dev.adapters.project_setup import atomic_json
@@ -638,8 +640,7 @@ class Integrations:
         if not path.exists():
             atomic_json(path, bundle)
         encoded = canonical(content)
-        from agent_dev.adapters.project_setup import ProjectSetup
-        _project, _version, profile = ProjectSetup(self.root).current_profile()
+        profile = self._profile()
         token_mode = (profile or {}).get("context_policy", {}).get("token_mode", row["token_mode"])
         limit = limit or (
             20_000
@@ -729,6 +730,9 @@ class Integrations:
                     if k in {"id", "provider", "name", "transport", "operations", "token_mode"}
                 }
                 | {"enabled": False}
+                # T-125: only an allowed network is written (an older version's import refuses the key;
+                # an import without it is off, so off survives the round trip too)
+                | ({"network": True} if row.get("network") is True else {})
                 for row in rows
             ],
         }
@@ -752,9 +756,10 @@ class Integrations:
                 "operations",
                 "token_mode",
                 "enabled",
+                "network",
             }:
                 invalid("가져오기에는 credential/자료 범위/경로를 포함할 수 없습니다.")
-            item: dict[str, Any] = dict(source, scopes=[], enabled=False)
+            item: dict[str, Any] = dict(source, scopes=[], enabled=False, network=source.get("network", False))
             key = item["id"]
             suffix = 1
             while key in used:

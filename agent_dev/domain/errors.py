@@ -35,3 +35,11 @@ class DomainError(Exception):
             ErrorCode.CAPACITY_EXHAUSTED,
             ErrorCode.EXTERNAL_TRANSIENT,
         }
+
+
+def swallowed(exc: DomainError, value: object = None) -> object:
+    """``value`` for an error a caller may pass over (another step reports it); a decoy detection
+    (kind "honeytoken", T-143) is raised again: it stops the step wherever it is found."""
+    if getattr(exc, "kind", None) == "honeytoken":
+        raise exc
+    return value

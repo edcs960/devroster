@@ -10,20 +10,24 @@ launch confirmation shows it as it is.
 
 from __future__ import annotations
 
+import os
 import re
 from urllib.parse import unquote, urlsplit
 
 from agent_dev.domain.launch_grammar import (
+    BUN_FLAGS,
+    DOT_PACKAGE,
     TESTS,
-    URL_REASON,
     UV_FORM,
     environment_reason,
     host_reason,
     node_reason,
+    package_dot,
     program_name,
     python_reason,
     runtime_reason,
     url_like,
+    url_reason,
     uv_reason,
 )
 
@@ -97,6 +101,10 @@ AUTO_CONFIG = {"bun": ("bunfig.toml",), "deno": ("deno.json", "deno.jsonc")}
 RUN_WORD = {"bun": frozenset({"run"}), "deno": frozenset({"run", "serve", "test", "bench"})}  # node has no subcommands: `node run` runs ./run
 RUNNER_WORDS = frozenset({"run", "tool", "exec"})  # subcommands before the program a runner starts
 WORKDIR_OPTIONS = {"uv": ("--directory",), "bun": ("--cwd",)}
+# bun joins paths loosely: a \ in its entry or --cwd may be a separator to bun while it is part of
+# a name here (POSIX). Inferred from bun's source, not measured (T-136): refused there.
+BACKSLASH_IS_A_NAME = os.name != "nt"
+BUN_ONCE = (("--cwd",), ("-c", "--config"))  # given twice, which one bun keeps is not measured
 # Package managers start whatever a script, a bin link or a package names: a wrapper (R2).
 PACKAGE_MANAGERS = frozenset({"pnpm", "yarn", "yarnpkg"})
 RUNNER_VALUE_OPTIONS = {
@@ -179,9 +187,10 @@ def entry_word(runtime: str, words) -> list:
     return words[:1]
 
 
-def _leading(runtime: str, args, words=frozenset()) -> list:
+def _leading(runtime: str, args, words=frozenset(), flags=frozenset()) -> list:
     """[(option name, its value or '')] a runtime itself reads: before its entry script, skipping
-    the leading ``words`` (bun's ``run``). Inline code (``-e``, ``-pe``) takes the next argument."""
+    the leading ``words`` (bun's ``run``). Inline code (``-e``, ``-pe``) takes the next argument.
+    One of ``flags`` written with ``=`` (even an empty value) keeps its whole text as its name."""
     values = INTERPRETER_VALUE_OPTIONS.get(runtime, frozenset()) | FILE_OPTIONS.get(runtime, frozenset())
     found, index = [], 0
     while index < len(args) and args[index] != "--":
@@ -192,7 +201,7 @@ def _leading(runtime: str, args, words=frozenset()) -> list:
                 continue
             break
         _, has_value, value = arg.partition("=")
-        name = option_name(arg)
+        name = arg if has_value and option_name(arg) in flags else option_name(arg)
         takes = not has_value and (name in values or (is_code(name) and code_takes_next(name, args, index)))
         if takes:
             value = args[index + 1] if index + 1 < len(args) else ""
@@ -218,13 +227,16 @@ def local_path(value: str) -> str:
     (``file:tmp/x.js``) gives ''."""
     if not value.lower().startswith("file:"):
         return value
-    parts = urlsplit(value)
+    try:
+        parts = urlsplit(value)
+    except ValueError:
+        return ""  # a host urlsplit cannot read (file://x＠y/...): not measurable
     if parts.netloc and parts.netloc.lower() != "localhost":
         return ""
     path = unquote(parts.path)
     if not path.startswith("/"):
         return ""  # file:tmp/x.js: resolved by the runtime against its own base, not measurable here
-    return path[1:] if re.match(r"^/[A-Za-z]:", path) else path
+    return path[1:] if os.name == "nt" and re.match(r"^/[A-Za-z]:", path) else path  # /C:/x is a drive on Windows only
 
 
 def workdir(name: str, args) -> str:
@@ -312,6 +324,25 @@ def _runner(name: str, args) -> str:
     return uv_reason(args) if name == "uv" else ""
 
 
+CONTAINERS = frozenset({"docker", "podman"})
+
+
+def is_container(argv, real_name: str = "") -> bool:
+    """A container runtime (docker or podman, by the registered program and the measured real one;
+    never by its arguments): the isolation cannot reach what it runs (T-125)."""
+    argv = [str(arg) for arg in argv or []]
+    names = ({program_name(argv[0])} if argv else set()) | ({program_name(real_name)} if real_name else set())
+    return bool(names & CONTAINERS)
+
+
+def _encodable(text: str) -> bool:
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
 def blocked(argv, real_name: str = "", environment=()) -> str:
     """Why this launch command is refused, or '' when only the user's confirmation decides.
 
@@ -321,6 +352,8 @@ def blocked(argv, real_name: str = "", environment=()) -> str:
     argv = [str(arg) for arg in argv or []]
     if not argv:
         return ""
+    if not all(_encodable(arg) for arg in argv):  # a lone surrogate: the runtime reads another name (T-136)
+        return "실행 명령의 인수에 UTF-8로 나타낼 수 없는 글자가 있어 확인할 수 없습니다."
     names = {program_name(argv[0])} | ({program_name(real_name)} if real_name else set())
     args = argv[1:]
     if names & WRAPPERS:
@@ -349,7 +382,7 @@ def blocked(argv, real_name: str = "", environment=()) -> str:
             return TESTS
         if runtime == "bun" and entry and not re.match(r"^(?:\.{1,2}[\\/]|[\\/]|[A-Za-z]:[\\/])", entry[0]):
             # bun runs a package.json script before a file of the same name: only ./ or absolute paths
-            return "bun은 package.json 스크립트가 같은 이름의 파일보다 먼저 실행되므로 `./server.ts`처럼 ./로 시작하는 경로나 절대 경로를 등록하세요."
+            return "bun은 package.json 스크립트가 같은 이름의 파일보다 먼저 실행되므로 `bun --no-install ./server.ts`처럼 ./로 시작하는 경로나 절대 경로를 등록하세요."
         if runtime == "deno" and words[:1] == ["task"]:
             return "deno.json 작업(task) 대신 실행할 파일 경로를 등록하세요(`deno run 경로.ts`)."
         current = files + entry
@@ -378,7 +411,7 @@ def blocked(argv, real_name: str = "", environment=()) -> str:
         return "python -m으로 패키지를 설치·실행하는 대신 미리 설치한 MCP 실행 파일을 등록하세요."
     if any(REMOTE_MODULE.match(value) for value in loaded):
         return "실행할 때 내려받는 모듈 대신 미리 설치한 MCP 실행 파일을 등록하세요."
-    if names & {"docker", "podman"} and args[:1] != ["mcp"]:
+    if names & CONTAINERS and args[:1] != ["mcp"]:
         reason = _container(args)
         if reason:
             return reason
@@ -393,10 +426,28 @@ def _grammar(names, args) -> str:
     reason = node_reason(args) if "node" in names else ""
     reason = reason or (python_reason(args) if "python" in names else "")
     for runtime in sorted(names & {"bun", "deno"}):
-        pairs = _leading(runtime, args, RUN_WORD[runtime])
+        # A bun flag written with a value (--no-install=, --no-install=false) is not the flag the table knows.
+        pairs = _leading(runtime, args, RUN_WORD[runtime], BUN_FLAGS if runtime == "bun" else frozenset())
         leading = [name for name, _ in pairs]
         values = INTERPRETER_VALUE_OPTIONS[runtime] | FILE_OPTIONS[runtime]
-        url = next((name for name, value in pairs if name in FILE_OPTIONS[runtime] and url_like(value)), "")
-        reason = reason or (URL_REASON.format(name=url) if url else "")
-        reason = reason or runtime_reason(runtime, leading, interpreter_files(runtime, args)[1], values)
+        url = next(((name, value) for name, value in pairs if name in FILE_OPTIONS[runtime] and url_like(value)), None)
+        reason = reason or (url_reason(*url) if url else "")
+        words = interpreter_files(runtime, args)[1]
+        reason = reason or runtime_reason(runtime, leading, words, values)
+        if runtime == "bun" and not reason:
+            reason = _bun_paths(pairs, entry_word("bun", words))
     return reason
+
+
+def _bun_paths(pairs, entry) -> str:
+    """bun's entry and --cwd as measured: one --cwd and one config, no backslash read as a separator."""
+    dotted = next(((name, value) for name, value in pairs if name in FILE_OPTIONS["bun"] and package_dot(value)), None)
+    if dotted:
+        return DOT_PACKAGE.format(name=dotted[0], value=dotted[1])
+    for group in BUN_ONCE:
+        if sum(name in group for name, _ in pairs) > 1:
+            return f"bun의 `{group[-1]}`는 한 번만 주세요(여러 번이면 bun이 어느 값을 쓰는지 확인할 수 없음)."
+    paths = [value for name, value in pairs if name in ("--cwd", *FILE_OPTIONS["bun"], *LOADED_OPTIONS["bun"])]
+    if BACKSLASH_IS_A_NAME and any("\\" in value for value in [*paths, *entry]):
+        return "bun 진입과 `--cwd`·설정·환경 파일 경로는 `/`로 적으세요(`\\`는 bun이 구분자로 읽을 수 있어 확인한 파일과 다를 수 있음)."
+    return ""

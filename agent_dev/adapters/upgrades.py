@@ -38,7 +38,7 @@ def idle(sql):
         ("SELECT 1 FROM phase_attempts WHERE state='running' LIMIT 1", ()),
     ]
     if live_commands(sql, time.time()) > 0 or any(sql.execute(query, args).fetchone() for query, args in checks):
-        reject("Workspace is active; finish or recover execution before upgrade.")
+        reject("작업 공간에서 실행 중인 작업이 있습니다. 끝내거나 복구한 뒤 업그레이드하세요.")
 
 
 def atomic(path, payload):
@@ -60,7 +60,7 @@ def inputs(root):
     for name in FILES:
         path = root / name
         if path.is_symlink() or not path.resolve().is_relative_to(root) or not path.is_file():
-            reject("Upgrade requires regular managed configuration files.")
+            reject("업그레이드하려면 관리 설정 파일이 일반 파일이어야 합니다.")
         values[name] = path.read_bytes()
     return values
 
@@ -69,10 +69,10 @@ def preflight(root):
     root = configuration_root(root)
     marker = metadata(root)
     if not marker:
-        reject("Upgrade supports initialized portable workspaces only.")
+        reject("업그레이드는 초기화된 이동식 작업 공간만 지원합니다. 작업 공간을 먼저 초기화하세요.")
     current = marker.get("engine_version", "0.2.0")
     if current not in {"0.2.0", TARGET}:
-        reject("Unsupported or newer workspace version; use a compatible package.")
+        reject("지원하지 않거나 더 새로운 작업 공간 버전입니다. 맞는 버전의 DevRoster를 쓰세요.")
     validate_database(root / "state.db")
     db = Database(root / "state.db", read_only=True)
     sql = db.connect()
@@ -92,12 +92,12 @@ def preflight(root):
         "changes": []
         if current == TARGET
         else [
-            "Record workspace engine version",
-            "Add bounded execution defaults to latest profiles (historical snapshots unchanged)",
+            "작업 공간 엔진 버전 기록",
+            "최신 프로필에 실행 한도 기본값 추가(이전 실행 조건(스냅샷)은 그대로)",
         ],
         "pending_recovery": (root / "upgrade-journal.json").exists(),
         "operator_actions": [
-            "Run devroster upgrade --apply to back up and apply; use --recover for an interrupted journal."
+            "devroster upgrade --apply로 백업한 뒤 적용하세요. 중단된 업그레이드는 --recover로 복구하세요."
         ],
     }
 
@@ -110,10 +110,10 @@ def recover(root):
     root = configuration_root(root)
     journal = root / "upgrade-journal.json"
     if not journal.is_file() or journal.is_symlink():
-        reject("No valid upgrade journal to recover.")
+        reject("복구할 올바른 업그레이드 기록이 없습니다.")
     value = json.loads(journal.read_text(encoding="utf-8"))
     if value.get("format_version") != 1 or set(value.get("files", {})) != set(FILES):
-        reject("Invalid upgrade journal.")
+        reject("업그레이드 기록(journal)이 올바르지 않습니다.")
     # Validate the schema without migrating it, then hold the write lock on a plain
     # connection: a mode=ro connection cannot take BEGIN IMMEDIATE. Recovery only reads.
     db = Database(root / "state.db", read_only=True)
@@ -131,12 +131,12 @@ def recover(root):
         # Recover only config still owned by this interrupted operation.
         for name, record in value["files"].items():
             if content_digest(originals[name]) not in {record["old_digest"], record["new_digest"]}:
-                reject("Configuration changed after interruption; recovery needs manual review.")
+                reject("중단된 뒤 설정이 바뀌어 자동으로 복구할 수 없습니다. 설정을 직접 확인하세요.")
         decoded = {}
         for name, record in value["files"].items():
             payload = base64.b64decode(record["new" if committed else "old"], validate=True)
             if content_digest(payload) != record["new_digest" if committed else "old_digest"]:
-                reject("Upgrade journal digest mismatch.")
+                reject("업그레이드 기록 해시가 맞지 않습니다.")
             decoded[name] = payload
         for name, record in value["files"].items():
             payload = decoded[name]
@@ -147,7 +147,7 @@ def recover(root):
                     record["old_digest"],
                     record["new_digest"],
                 }:
-                    reject("Unowned upgrade staging file.")
+                    reject("이 업그레이드가 만들지 않은 준비 파일입니다.")
                 temporary.unlink()
             atomic(root / name, payload)
         journal.unlink()
@@ -165,7 +165,7 @@ def upgrade(root, *, apply=False, backup=None):
     root = configuration_root(root)
     report = preflight(root)
     if report["pending_recovery"]:
-        reject("Interrupted upgrade requires devroster upgrade --recover before proceeding.")
+        reject("중단된 업그레이드가 있습니다. devroster upgrade --recover를 먼저 실행하세요.")
     if not apply or not report["changes"]:
         return dict(report, applied=False)
     originals = inputs(root)
@@ -198,7 +198,7 @@ def upgrade(root, *, apply=False, backup=None):
         with db.transaction() as sql:
             idle(sql)
             if fingerprint(sql) != before or inputs(root) != originals:
-                reject("Workspace changed during backup; retry when idle.")
+                reject("백업하는 동안 작업 공간이 바뀌었습니다. 실행 중인 작업이 없을 때 다시 시도하세요.")
             value = {
                 "format_version": 1,
                 "id": upgrade_id,
@@ -262,6 +262,6 @@ def upgrade(root, *, apply=False, backup=None):
         backup=bundle,
         pending_recovery=False,
         operator_actions=[
-            "Run devroster doctor. Existing tasks keep their approved snapshots; new plans use revised profiles."
+            "devroster doctor를 실행하세요. 기존 작업은 승인된 실행 조건(스냅샷)을 그대로 쓰고, 새 계획은 바뀐 프로필을 씁니다."
         ],
     )

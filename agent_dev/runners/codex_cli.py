@@ -5,15 +5,15 @@ from __future__ import annotations
 import os
 import re
 import subprocess
-import tempfile
 from copy import deepcopy
 from pathlib import Path
 
 from agent_dev.adapters.windows_launch import windows_command
-from agent_dev.core.cli_home import isolated_environment
+from agent_dev.core.cli_home import isolated_environment, run_folder
 from agent_dev.core.models import AgentConfig, PipelineStep, Task
 from agent_dev.core.paths import PROJECT_ROOT
 from agent_dev.domain.errors import DomainError, ErrorCode
+from agent_dev.domain.honeytoken import HoneytokenTripped
 from agent_dev.domain.model_routing import select_model
 from agent_dev.domain.session_ids import valid as valid_session
 from agent_dev.runners.common import (
@@ -22,7 +22,7 @@ from agent_dev.runners.common import (
     ensure_mcp_servers,
     is_usage_limit_message,
     load_cli_env_files,
-    read_optional_text,
+    read_answer_file,
     resolve_project_path,
 )
 
@@ -95,7 +95,6 @@ class CodexCliRunner:
         self.process_env = config.get("process_env")
         self.workspace_path = Path(config.get("workspace_path", PROJECT_ROOT)).resolve()
         self.timeout_seconds = int(config.get("timeout_seconds", 1800))
-        self.stdin_prompt = bool(config.get("stdin_prompt", False))
         self.inline_instruction = config.get("inline_instruction", "Return one Harness Control JSON result. Follow the approved phase scope.\n")
         self.collect_usage = bool(config.get("collect_usage", False))
         self.last_usage = {}
@@ -127,24 +126,19 @@ class CodexCliRunner:
         self.last_usage_detail = {}
         self.call_started = False  # True once the provider process exists (a call that counts).
         self.last_session_id = ""
+        self.last_tripwire = None  # the decoy check of this call only (T-143)
         self.last_selection = select_model(self.model_config, task.to_dict(), step.step_id)
         self.skill_args = self._skill_args()  # before anything runs; refuses when they cannot be off
         self.ensure_required_mcp_servers(step)
 
         instruction = self.inline_instruction + prompt
 
-        with tempfile.NamedTemporaryFile(
-            mode="w+",
-            encoding="utf-8",
-            suffix=f"-{step.step_id}-codex-output.md",
-            delete=False,
-        ) as output_file:
-            codex_output_path = Path(output_file.name)
-
-        try:
-            return self._run_with_output(task, step, instruction, codex_output_path)
-        finally:
-            codex_output_path.unlink(missing_ok=True)  # whatever happens after it was made (D16)
+        # The answer file lives in a folder of DevRoster's own (T-157): the user's temporary folder
+        # is writable by every Codex sandbox, so a role (or another task's Codex) could put a FIFO,
+        # a link or other text there. Codex itself (not its sandboxed commands) writes the file; an
+        # isolation put around Codex later must grant this folder. Removed afterwards (D16).
+        with run_folder("codex-output") as folder:
+            return self._run_with_output(task, step, instruction, folder / "last-message.md")
 
     def _skill_args(self):
         """Every skill folder Codex would read turned off (T-104): found first (no process), then
@@ -209,18 +203,31 @@ class CodexCliRunner:
         if self.collect_usage:
             command.append("--json")
         command.extend(self.extra_args)
-        command.append("-" if self.stdin_prompt else instruction)
+        # The prompt always goes on stdin ("-", T-185): never on the command line, where every
+        # process of the same user can read it. ``exec`` and ``exec resume`` both read "-".
+        command.append("-")
 
         from agent_dev.runners import process as lifecycle
 
         live = getattr(self, "live_log", None)
-        # Codex reads extra input from a stdin that is not a terminal until it ends; without a
-        # prompt on stdin it gets none (DEVNULL) so an app without a terminal never waits there.
-        run = lifecycle.launch(
-            self, command, kind="codex_cli", task_id=task.task_id, phase=step.step_id,
-            input_text=instruction if self.stdin_prompt else None,
-            on_line=live.write if live is not None else None,
-        )  # fmt: skip
+        # Codex reads a stdin that is not a terminal until it ends: the prompt is written and the
+        # pipe closed, so an app without a terminal never waits there.
+        run = None
+        try:
+            run = lifecycle.launch(
+                self, command, kind="codex_cli", task_id=task.task_id, phase=step.step_id,
+                input_text=instruction,
+                on_line=live.write if live is not None else None,
+            )  # fmt: skip
+        except Exception as exc:  # noqa: BLE001 - raised again below, after the answer file check
+            failure = exc
+        else:
+            failure = None
+        if failure is not None:  # a failed run's answer file is checked before its folder goes
+            if lifecycle.watching(self) and not isinstance(failure, HoneytokenTripped):
+                lifecycle.check_answer(self, read_answer_file(codex_output_path), getattr(failure, "output", "") or "")
+            raise failure
+        assert run is not None
         stdout, stderr = run.stdout, run.stderr
 
         # Usage first: reading the answer file may fail after the provider already counted tokens.
@@ -229,7 +236,9 @@ class CodexCliRunner:
 
             self._keep_usage(stdout)
             self.last_session_id = codex_session(stdout) if run.returncode == 0 else ""
-        output_text = read_optional_text(codex_output_path).strip()
+        answer = read_answer_file(codex_output_path)
+        lifecycle.check_answer(self, answer, stdout)
+        output_text = (answer if answer is not None else "(읽지 않음: 마지막 답 파일이 일반 파일이 아님)").strip()
         if run.returncode != 0:
             message = "\n".join(
                 [
@@ -249,6 +258,11 @@ class CodexCliRunner:
             if self.resume_session_id and "no rollout found" in message:
                 raise CodexResumeUnavailableError(message)
             raise CliRunFailed(message, run.returncode, stdout, stderr)
+        if answer is None:  # stdout is not the answer either: stop rather than take it
+            raise DomainError(
+                ErrorCode.POLICY_VIOLATION,
+                "Codex 마지막 답 파일이 일반 파일이 아니거나 너무 커서 읽지 않았습니다. 단계를 다시 실행해 주세요.",
+            )
         return output_text or stdout.strip()
 
     def _keep_usage(self, stdout):

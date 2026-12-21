@@ -6,6 +6,7 @@ import sqlite3
 from types import SimpleNamespace
 
 import pytest
+from conftest import browser_timeout
 from test_project_setup import config
 from test_reusable_workspace import approved, workspace  # noqa: F401 -- pytest fixture
 
@@ -338,7 +339,7 @@ def test_setup_checkbox_saves_in_a_real_browser(tmp_path, monkeypatch):
         result = subprocess.run(
             ["node", str(Path(__file__).with_name("untrusted_repository_browser.cjs")), module, executable,
              f"http://127.0.0.1:{server.server_port}", str(shots)],
-            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=240, check=False,
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=browser_timeout(240), check=False,
         )  # fmt: skip
     finally:
         server.shutdown()
@@ -347,6 +348,7 @@ def test_setup_checkbox_saves_in_a_real_browser(tmp_path, monkeypatch):
         thread.join(timeout=5)
     assert result.returncode == 0, result.stdout + result.stderr
     assert ProjectSetup(root).current_profile()[2]["repository_trust"] == MARK
+    assert ProjectSetup(root).current_profile()[2]["repository_hooks"] == {"run_on_publish": True}  # T-160 D1
 
 
 def test_registry_refuses_a_retry_after_the_mark_is_turned_on():
@@ -462,7 +464,7 @@ def studio_jobs(root, generation):
 def test_studio_generation_through_the_job_queue(tmp_path, monkeypatch):
     import threading
 
-    from test_studio import BRIEF, specifications, wait_done
+    from test_studio import BRIEF, WAIT_LIMIT, specifications, wait_done
 
     from agent_dev.adapters import workspace_trust
 
@@ -473,7 +475,7 @@ def test_studio_generation_through_the_job_queue(tmp_path, monkeypatch):
     called, release = [], threading.Event()
 
     def generation(kind, data, provider, model, folder, grant):
-        release.wait(5)
+        assert release.wait(WAIT_LIMIT)
         repository_trust.refuse_codex(provider, grant["trust_scope"])  # what cli_generate decides
         called.append(provider)
         return specifications()
@@ -553,7 +555,7 @@ def test_cli_plan_approval_reports_the_isolation_and_still_approves(workspace, m
     _args, envelope, rejected = execute(["plan", "approve", "PLAN", "--root", str(workspace), "--json"])
     assert not rejected, envelope.get("error")
     assert "'필수'" in envelope["result"]["sandbox_warning"] and "시험용 이유" in envelope["result"]["sandbox_warning"]
-    assert envelope["result"]["sandbox_note"].startswith("검증 격리: 필수 · 이 컴퓨터: 격리 없이")
+    assert envelope["result"]["sandbox_note"].startswith("검증 격리: 필수 · 이 컴퓨터: 격리 실행을 쓸 수 없습니다")
     assert runtime.store.snapshot("T")["resolved"]["verification"]["sandbox"] == "require"
 
 def test_a_present_null_mark_counts_as_marked(tmp_path):
@@ -649,7 +651,7 @@ def test_the_warning_reads_legacy_phase_ids_like_the_approval():
 def test_a_damaged_run_database_after_queueing_fails_the_job_with_the_reason(tmp_path, monkeypatch):
     import threading
 
-    from test_studio import BRIEF, specifications, wait_done
+    from test_studio import BRIEF, WAIT_LIMIT, specifications, wait_done
 
     from agent_dev.adapters import workspace_trust
 
@@ -660,7 +662,7 @@ def test_a_damaged_run_database_after_queueing_fails_the_job_with_the_reason(tmp
     release = threading.Event()
 
     def generation(kind, data, provider, model, folder, grant):
-        release.wait(5)
+        assert release.wait(WAIT_LIMIT)
         repository_trust.refuse_codex(provider, grant["trust_scope"])
         return specifications()
 

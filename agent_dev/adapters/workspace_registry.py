@@ -3,12 +3,14 @@
 import sqlite3
 from pathlib import Path
 
+from agent_dev.adapters import failure_log
 from agent_dev.adapters.project_roots import protected_root_problem
 from agent_dev.adapters.project_setup import ProjectSetup
 from agent_dev.adapters.registry_state import LIMIT, read_state, root_path, roots, state_file
 from agent_dev.adapters.workspace_locator import remembered_configuration
 from agent_dev.core.io import atomic_json, locked
 from agent_dev.domain.errors import DomainError, ErrorCode
+from agent_dev.domain.public_failure import Refusal
 
 
 def register_root(root, *, remember=False):
@@ -78,15 +80,16 @@ def project_list(current):
             "available": False,
             "configured": False,
         }
+        where = path  # masks the log with this project's values: its configuration folder once known
         try:
             if not Path(path).is_dir():
-                raise ValueError("폴더가 없거나 이동되었습니다.")
+                raise Refusal("폴더가 없거나 이동되었습니다. 폴더를 원래 자리로 옮기거나 목록에서 지우세요.")
             problem = protected_root_problem(path)
             if problem:  # registered before T-30: listed with the reason, not usable
-                raise ValueError(problem)
-            settings = (
-                current_service if path == current else ProjectSetup(configuration_for(path))
-            ).read()
+                raise Refusal(problem)  # its own sentence (public_failure.OWN_SENTENCE)
+            service = current_service if path == current else ProjectSetup(configuration_for(path))
+            where = str(service.config)
+            settings = service.read()
             row.update(
                 name=settings["name"],
                 configuration_root=settings["configuration_root"],
@@ -94,6 +97,7 @@ def project_list(current):
                 configured=settings["revision"] > 0,
             )
         except (OSError, ValueError, KeyError, RuntimeError, DomainError, sqlite3.Error) as exc:
-            row["error"] = str(exc)
+            # The user sees a Korean sentence; a standard exception's text goes to the masked log (D17).
+            row["error"] = failure_log.public_text(exc, subject="프로젝트 설정을 읽지 못했습니다", what="project list row", root=where)
         projects.append(row)
     return {"active_root": current, "projects": projects}

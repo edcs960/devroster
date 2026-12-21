@@ -13,6 +13,9 @@ from agent_dev.core.timezones import KST
 
 # What start_identity() returns for a process that is not there any more (or a zombie).
 GONE = "gone"
+# Entries of runs started with the isolation that hides the launch-key folder (T-182 D33). A live
+# entry without it is a run of an older DevRoster: new launch keys wait until it has ended.
+ISOLATION_VERSION = 1
 
 
 class ProcessRegistry:
@@ -56,6 +59,7 @@ class ProcessRegistry:
                     "command": command[:8],
                     "started_at": now_iso(),
                     "start": None if start == GONE else start,
+                    "isolation_version": ISOLATION_VERSION,
                 }
             )
             data["processes"] = processes

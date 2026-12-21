@@ -2,12 +2,22 @@
 // T-24 U8 (K17·K18): /setup saves one step at a time; /ai edits task-based model choice.
 const assert=require('node:assert/strict');
 const {chromium}=require(process.argv[2]);
+const {hold,firstOf}=require('./browser_sync.cjs');
 const base=process.argv[4];
 (async()=>{
  const browser=await chromium.launch({executablePath:process.argv[3],headless:true});
  try{
   const page=await browser.newPage({viewport:{width:1440,height:1000}});
   const errors=[];page.on('pageerror',e=>errors.push(e.message));
+  // A save that must not be sent: whichever comes first, a new message or the request. The
+  // message is then checked, so another message (a later check reached) fails by its words.
+  const refused=async click=>{
+   const before=await page.locator('#notice').textContent();
+   const outcome=firstOf({notice:page.waitForFunction(old=>document.getElementById('notice').textContent!==old,before),
+    sent:page.waitForRequest(r=>r.method()==='POST'&&r.url().endsWith('/api/setup/save'))});
+   await click();return outcome;
+  };
+  const notice=()=>page.locator('#notice').textContent();
   const saved=async()=>(await (await page.request.get(base+'/api/setup/bootstrap')).json()).settings;
   const before=await saved();
   await page.goto(base+'/setup#project');await page.waitForFunction(()=>document.getElementById('name').value);
@@ -32,19 +42,21 @@ const base=process.argv[4];
   // Saving the broken step points at the field instead of sending.
   await page.locator('#gates [data-field=command]').first().fill('echo "unclosed');
   let posts=0;page.on('request',r=>{if(r.method()==='POST'&&r.url().endsWith('/api/setup/save'))posts++;});
-  await page.locator('#development-actions [data-step-save]').click();await page.waitForTimeout(200);
-  assert.equal(posts,0);assert.match(await page.locator('#notice').textContent(),/따옴표|인용|quote|명령/i);
+  assert.equal(await refused(()=>page.locator('#development-actions [data-step-save]').click()),'notice');
+  assert.match(await notice(),/따옴표를 닫아/);assert.equal(posts,0);
   await page.locator('#development-actions [data-step-revert]').click();
   // A module change: development alone is refused; the project step asks to save the dependents too.
   await page.locator('a[href="#project"]').click();
   const moduleId=page.locator('#modules [data-field=id]').first();const oldId=await moduleId.inputValue();
   await moduleId.fill(oldId+'-renamed');
   await page.locator('a[href="#development"]').click();await page.locator('#gates [data-field=name]').first().fill('renamed-check');
-  await page.locator('#development-actions [data-step-save]').click();await page.waitForTimeout(150);
-  assert.equal(posts,0,'dependent step alone is not sent');assert.match(await page.locator('#notice').textContent(),/프로젝트 단계를 먼저 저장/);
+  assert.equal(await refused(()=>page.locator('#development-actions [data-step-save]').click()),'notice','dependent step alone is not sent');
+  assert.match(await notice(),/프로젝트 단계를 먼저 저장/);assert.equal(posts,0);
   await page.locator('a[href="#project"]').click();await page.locator('#project-actions [data-step-save]').click();
   const dialog=page.locator('dialog.modal');await dialog.waitFor();assert.match(await dialog.textContent(),/함께 저장/);
-  await dialog.locator('[data-cancel]').click();await page.waitForTimeout(150);assert.equal(posts,0);
+  // The dialog resolves and closes in one step: once it is gone, a cancelled save has stopped.
+  await dialog.locator('[data-cancel]').click();await dialog.waitFor({state:'detached'});assert.equal(posts,0);
+  assert.doesNotMatch(await page.locator('#notice').textContent(),/다시 고른 뒤 저장/,'a cancelled save goes no further');
   await page.locator('#project-actions [data-step-revert]').click();await page.locator('a[href="#development"]').click();await page.locator('#development-actions [data-step-revert]').click();
   // A conflict keeps the draft and says so.
   await page.locator('a[href="#project"]').click();await page.fill('#name','충돌 뒤에도 남는 이름');
@@ -124,12 +136,14 @@ const base=process.argv[4];
   await page.locator('#save').click();await page.waitForFunction(()=>/두 번/.test(document.querySelector('[data-routing] .field-error')?.textContent||''));
   await levels.fill('');
   // While saving, the order cannot change under the request.
-  let release;const held=new Promise(r=>release=r);
-  await page.route('**/api/settings/ai',async route=>{if(route.request().method()==='POST')await held;await route.continue();});
-  const aiSave=page.waitForResponse(r=>r.url().includes('/api/settings/ai')&&r.request().method()==='POST');
-  await page.locator('#save').click();await page.waitForTimeout(200);
-  assert.equal(await page.locator('#ai-form button:not([disabled])').count(),0,'every button waits for the save');
-  release();assert.equal((await aiSave).status(),200);await page.unroute('**/api/settings/ai');
+  // The buttons are locked before the request is sent: once it arrives, they must all be off.
+  const aiHold=await hold(page,'**/api/settings/ai',{method:'POST'});
+  const aiSave=page.waitForResponse(r=>r.url().includes('/api/settings/ai')&&r.request().method()==='POST');aiSave.catch(()=>{});  // awaited below unless an assertion fails first
+  try{
+   await page.locator('#save').click();await aiHold.hit;
+   assert.equal(await page.locator('#ai-form button:not([disabled])').count(),0,'every button waits for the save');
+  }finally{aiHold.release();}
+  assert.equal((await aiSave).status(),200);await aiHold.stop();
   const tool=(await (await page.request.get(base+'/api/settings/ai')).json()).values.tools[provider];
   assert.equal(tool.routing.mode,'auto');assert.equal(tool.routing.max_effort,'medium');
   assert.deepEqual(['simple','standard','complex'].map(t=>tool.routing.profiles[t].model),['model-s','model-m','model-l']);
@@ -149,8 +163,8 @@ const base=process.argv[4];
   assert.equal(policy.daily_cap,3);assert.equal(policy.estimated_budget,6);assert.equal(policy.pause_at_budget,false);
   await page.selectOption('#cost-currency','KRW');let capPosts=0;
   page.on('request',r=>{if(r.method()==='POST'&&r.url().endsWith('/api/setup/save'))capPosts++;});
-  await page.locator('#development-actions [data-step-save]').click();await page.waitForTimeout(200);
-  assert.equal(capPosts,0);assert.match(await page.locator('#notice').textContent(),/환율/);
+  assert.equal(await refused(()=>page.locator('#development-actions [data-step-save]').click()),'notice');
+  assert.match(await notice(),/환율/);assert.equal(capPosts,0);
   assert.deepEqual(errors,[]);
  }finally{await browser.close();}
 })().catch(error=>{console.error(error);process.exit(1);});

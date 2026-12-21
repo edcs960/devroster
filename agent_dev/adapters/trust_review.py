@@ -29,6 +29,7 @@ from pathlib import Path
 from agent_dev.adapters import tool_configs, trust_outside, workspace_trust
 from agent_dev.adapters.trust_outside import OutsideUnreadable
 from agent_dev.adapters.workspace_trust import status
+from agent_dev.domain import local_ports as ports_rule
 from agent_dev.domain.content import digest
 from agent_dev.domain.env_routing import routes_ai_requests
 from agent_dev.domain.errors import DomainError, ErrorCode
@@ -119,14 +120,26 @@ def _runner_items(runners: dict, review: Review) -> None:
             })  # fmt: skip
 
 
+def reach_detail(row) -> dict:
+    """What a command or hook reaches from inside its isolation, shown before it is approved (T-199 R1·R3)."""
+    if row.get("network") is True:
+        return {"detail": "네트워크 허용: 격리 실행에서도 외부와 실행 전부터 떠 있던 로컬 서버(DB 등)에 접속",
+                "badge": "네트워크 허용", "warning": True}  # fmt: skip
+    ports = ports_rule.bound(row.get("local_ports"))
+    if not ports:
+        return {}
+    risky = ports_rule.warnings(ports)
+    return {"detail": f"로컬 포트 {'·'.join(map(str, ports))} 허용(macOS): 실행 전부터 떠 있던 이 포트의 로컬 서버에 접속 — "
+                      "그 서버가 허락하는 일은 모두 격리 밖에서 일어나니 테스트 전용 서버만" + (f" · 주의: {', '.join(risky)}" if risky else ""),
+            "badge": "로컬 포트 허용", "warning": True}  # fmt: skip
+
+
 def _command_items(verification: list, previews: list, review: Review) -> None:
     for row in verification:
         if isinstance(row, dict):
             review.items.append({
                 "kind": "검증 명령", "name": str(row.get("name", "")), "command": _argv(row.get("command")),
-                "folder": str(row.get("cwd") or "."),
-                **({"detail": "네트워크 허용: 격리 실행에서도 외부에 접속", "badge": "네트워크 허용"}
-                   if row.get("network") is True else {}),
+                "folder": str(row.get("cwd") or "."), **reach_detail(row),
             })  # fmt: skip
     for row in previews:
         if isinstance(row, dict):
@@ -230,7 +243,7 @@ def _profile_items(value, review: Review, source_root: Path | None, part: str, u
             for row in rows:
                 review.items.append({
                     "kind": f"훅 ({event}, 이미 승인된 작업)", "name": str(row.get("name", "")),
-                    "command": _argv(row.get("run")), "warning": True, "badge": "확인 필요",
+                    "command": _argv(row.get("run")), **reach_detail(row), "warning": True, "badge": "확인 필요",
                 })  # fmt: skip
     return names
 
@@ -524,7 +537,7 @@ def _hooks(root, review: Review) -> None:
         return
     for event, rows in hooks.items():
         for row in rows:
-            review.items.append({"kind": f"훅 ({event}, 별도 승인 필요)", "name": row["name"], "command": row["run"]})
+            review.items.append({"kind": f"훅 ({event}, 별도 승인 필요)", "name": row["name"], "command": row["run"], **reach_detail(row)})
 
 
 def collect(root) -> Review:

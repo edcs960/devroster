@@ -4,6 +4,7 @@ from pathlib import Path
 from typing import ClassVar
 from urllib.parse import urlsplit
 
+from agent_dev.adapters.failure_log import public_text
 from agent_dev.adapters.state.sqlite.database import Database
 from agent_dev.domain.errors import DomainError, ErrorCode
 from agent_dev.ui.local_web import LocalWeb
@@ -88,5 +89,6 @@ class WikiWeb(LocalWeb):
             try:
                 result["rendered"] = wiki.render(project_id)
             except (DomainError, OSError) as error:
-                result["render_error"] = str(error)
+                # The OS text stays in the log (masked); the screen gets a fixed sentence (T-107).
+                result["render_error"] = public_text(error, subject="위키 문서 만들기", what=f"wiki render for {project_id}", root=self._config)
         return result

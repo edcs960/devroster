@@ -7,6 +7,7 @@ import threading
 from pathlib import Path
 
 import pytest
+from conftest import browser_timeout
 from test_studio import BRIEF, fixture_generator, specifications
 
 from agent_dev.adapters.studio_generation import DIAGRAMS, prompt_for
@@ -46,7 +47,7 @@ def test_studio_shows_mermaid_source_with_a_copy_button(tmp_path):
         result = subprocess.run(
             ["node", str(Path(__file__).with_name("mermaid_view_browser.cjs")), module, executable,
              f"http://127.0.0.1:{server.server_port}", project],
-            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=90, check=False,
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=browser_timeout(90), check=False,
         )
         assert result.returncode == 0, result.stdout + result.stderr
     finally:

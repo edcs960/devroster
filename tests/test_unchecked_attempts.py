@@ -11,6 +11,7 @@ from test_budget_pause import runtime_with
 from test_ignored_changes import POLICY, kinds, project, write
 
 from agent_dev.domain.contracts import PhaseResult
+from agent_dev.domain.control_format import REPAIR_CHANGED_FILES
 from agent_dev.domain.errors import DomainError, ErrorCode
 
 PASS = '```json\n{"handoff_status":"pass","summary":"done"}\n```'
@@ -88,7 +89,7 @@ def test_a_format_repair_that_changed_files_is_undone_and_the_first_call_kept(tm
         (write("other.txt", "written by the repair"), PASS),  # the repair changes a file
     ])  # fmt: skip
     first = runtime.execute("T", "run-1", runner=runner)
-    assert first["state"] == "blocked" and "Control repair changed files" in first["reason"]
+    assert first["state"] == "blocked" and first["reason"] == REPAIR_CHANGED_FILES
     runtime.execute("T", "run-2", runner=runner)
     root = worktree(runtime)
     assert not (root / "other.txt").exists()  # the repair's stretch is readonly
@@ -190,6 +191,38 @@ def test_the_copy_made_at_the_stop_survives_putting_back_several_stretches(tmp_p
     assert not (root / "package.json").exists()
     copies = list((root.parent / ".attempts").glob("*-interrupted/source/package.json"))
     assert [c.read_text() for c in copies] == ["C"]  # what was there at the stop
+
+
+def test_no_stretch_is_put_back_unless_every_stretch_can_be(tmp_path, monkeypatch):
+    """T-160 PR-2b: an earlier stretch that would stop (a 0.5.0 baseline through a Git filter)
+    stops the latest one too, before it writes."""
+    import subprocess
+
+    import pytest
+
+    from agent_dev.adapters import role_execution
+
+    runtime = runtime_with(tmp_path, POLICY, None, PHASES)
+    runner = Calls([
+        (write("package.json", "B"), "no control block here"),
+        (write("package.json", "C"), Crash()),
+    ])  # fmt: skip
+    with pytest.raises(Crash):
+        runtime.execute("T", "run-1", runner=runner)
+    runtime.execute("T", "run-2", runner=runner)
+    real = role_execution.restorable
+
+    def earliest_stops(bindings, baseline, changed):
+        root, tree = bindings["source"]["worktree"], baseline["trees"]["source"]
+        held = subprocess.run(["git", "-C", root, "cat-file", "-e", f"{tree}:package.json"], check=False, capture_output=True)
+        if held.returncode:  # the first stretch started before package.json existed
+            raise role_execution.FilteredPaths("package.json")
+        return real(bindings, baseline, changed)
+
+    monkeypatch.setattr(role_execution, "restorable", earliest_stops)
+    stopped = runtime.execute("T", "run-3", runner=runner)
+    assert stopped["state"] == "blocked" and "Git 필터" in stopped["reason"]
+    assert (worktree(runtime) / "package.json").read_text() == "C"  # as at the stop: nothing put back
 
 
 # --- Antigravity (part 2) ---------------------------------------------------------------------

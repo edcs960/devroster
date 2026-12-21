@@ -15,11 +15,15 @@ from __future__ import annotations
 
 import json
 import time
+from types import SimpleNamespace
 
-from agent_dev.adapters import price_catalog
+from agent_dev.adapters import approval_isolation, price_catalog, quick_fix, sandbox_approval
+from agent_dev.adapters.approval_isolation import merge, profile_row
 from agent_dev.adapters.global_ai import GlobalAi, compose_runners, selected_tools
 from agent_dev.adapters.skill_lock import skill_changes
-from agent_dev.domain.errors import DomainError
+from agent_dev.adapters.state.sqlite.database import Database
+from agent_dev.domain.content import digest, redact
+from agent_dev.domain.errors import DomainError, ErrorCode
 from agent_dev.domain.usage_policy import (
     api_models,
     cost_basis,
@@ -29,6 +33,9 @@ from agent_dev.domain.usage_policy import (
     without_daily_cap,
 )
 
+# T-201 D3-1: operations whose preview digest stands on the approval basis, compared by ``confirm``.
+CONFIRMED = frozenset({"plan.approve", "task.quick"})
+START_REFUSED = "지금 설정으로는 이 승인이 거부됩니다. 프로젝트 설정을 확인한 뒤 '입력·범위 확인'을 다시 눌러주세요."
 NOT_CHECKED = "가격 설정을 읽지 못해 비용을 추정할 수 없는 종량제 AI 모델이 있는지 확인하지 못했습니다. 승인에는 영향이 없습니다."
 
 
@@ -75,26 +82,8 @@ def _with_shared_runners(profile):
     return dict(profile, runners=compose_runners(shared, selected, store.auth(), {}))
 
 
-def profile_row(db, project_id, scope):
-    """The profile a snapshot uses: the handoff's pinned version, or the project's latest."""
-    if scope:
-        rows = db.rows(
-            "SELECT * FROM project_profile_versions WHERE project_id=? AND version=?",
-            (project_id, scope.get("profile_version")),
-        )
-        if not rows or rows[0]["digest"] != scope.get("profile_digest"):
-            return None  # Approval refuses this task itself.
-        return rows[0]
-    rows = db.rows(
-        "SELECT * FROM project_profile_versions WHERE project_id=? ORDER BY version DESC LIMIT 1", (project_id,)
-    )
-    return rows[0] if rows else None
-
-
 def _merged(stored, override):
     """The snapshot-to-be; an override cannot clear the stored mark (the approval refuses it)."""
-    from agent_dev.adapters.workflow_runtime import merge
-
     profile = merge(stored, override)
     profile.pop("repository_trust", None)  # the override's value never counts
     if isinstance(profile.get("usage_policy"), dict):  # the daily cap is not frozen (T-72)
@@ -151,8 +140,6 @@ def trust_preview(db, plan_id=None, profile=None, override=None, project_id=None
 
 def preview_profile(profile, override=None, clock=time.time):
     """Before a run made from ``profile`` with ``override`` (``task.quick``: its own graph)."""
-    from agent_dev.adapters.workflow_runtime import merge
-
     try:
         items = [_with_shared_runners(merge(profile or {}, override or {}))]
     except Exception:  # noqa: BLE001 -- Advisory only.
@@ -160,8 +147,9 @@ def preview_profile(profile, override=None, clock=time.time):
     return _check(items, clock(), basis=2)
 
 
-def approved(repository, task_ids, clock=time.time):
-    """After approving: the snapshots just frozen for ``task_ids``."""
+def approved(repository, task_ids, clock=time.time, basis=None):
+    """After approving: the snapshots just frozen for ``task_ids``. ``basis=2`` checks every
+    pay-per-use tool whatever basis the snapshot has (a ready run, T-172)."""
     items = []
     try:
         for task_id in task_ids:
@@ -171,31 +159,80 @@ def approved(repository, task_ids, clock=time.time):
                 continue
     except Exception:  # noqa: BLE001 -- The approval is already saved; never fail it here.
         return {"rows": [], "problem": NOT_CHECKED}
-    return _check(items, clock())
+    return _check(items, clock(), basis)
 
 
-def sandbox_preview(db, plan_id=None, profile=None, override=None) -> dict:
-    """Before ``plan.approve``/``task.quick``: the isolation line (T-103). A profile or override
-    the approval refuses (``check_profile``/``check_override``) gets no line: the refusal says it."""
-    from agent_dev.adapters import gate_sandbox, sandbox_approval
-
-    empty = {"note": "", "warning": ""}
+def sandbox_preview(basis) -> dict:
+    """Before ``plan.approve``/``task.quick``: the isolation line (T-103) from the approval inputs
+    read once (``approval_isolation.Basis``, T-201): what each task's snapshot will hold."""
     try:
-        if plan_id is not None:
-            pairs = []
-            for task in db.rows("SELECT project_id,definition_json FROM tasks WHERE plan_id=? ORDER BY rowid", (plan_id,)):
-                definition = json.loads(task["definition_json"] or "{}")
-                row = profile_row(db, task["project_id"], definition.get("handoff_scope"))
-                if row is not None:
-                    pairs.append((json.loads(row["content_json"]), definition.get("config_override") or {}))
-        else:
-            pairs = [(profile or {}, override or {})]
-        for stored, extra in pairs:
-            gate_sandbox.check_profile(stored)
-            gate_sandbox.check_override(extra)
-        return sandbox_approval.approval_summary(*sandbox_approval.approval_inputs(_merged(s, o) for s, o in pairs))
+        return sandbox_approval.approval_summary(*sandbox_approval.approval_inputs(basis.views, missing="off"))
     except Exception:  # noqa: BLE001 -- Advisory only; the approval decides and reports its own errors.
-        return empty
+        return {"note": "", "warning": ""}
+
+
+def masks_now(root):
+    """The complete mask list as of now (``approval_isolation.complete_masks``), or None when a
+    registered value cannot be read: a confirmation then shows nothing it could not mask (T-201)."""
+    try:
+        return tuple(approval_isolation.complete_masks(root))
+    except Exception:  # noqa: BLE001 -- the caller shows a fixed text instead
+        return None
+
+
+def isolation_line(db, root, masks, **inputs) -> tuple[dict, dict | None]:
+    """The isolation line from the approval inputs read once, or why the approval would refuse them,
+    and the token of that same basis (None without one) for the preview digest (T-201).
+
+    Hook and command names are read now: the line is counted from the views as the snapshots will
+    store them (masked with ``masks``, from ``masks_now``) and masked again with them; without them
+    there is no line. A refusal shows only a fixed text."""
+    if masks is None:
+        return {"note": "", "warning": approval_isolation.UNREADABLE}, None
+    try:
+        found = approval_isolation.basis(db, root, read_only=True, masks=masks, **inputs)
+    except DomainError as error:
+        text = str(error)
+        return {"note": "", "warning": text if text in approval_isolation.SHOWN else approval_isolation.REFUSED}, None
+    return redact(sandbox_preview(found), masks), found.token
+
+
+def confirm(db_path, root, raw, preview_digest, taken):
+    """``start`` of a ``CONFIRMED`` operation (T-201 D3-1): (the record of a request ID already
+    taken, None) or (None, the basis token the worker compares again). The basis is read now as
+    the preview read it; a different one asks to confirm again. A request recorded meanwhile is
+    answered with its record, not refused."""
+    if (record := taken()) is not None:
+        return record, None
+    try:
+        token = _token_now(db_path, root, raw)
+        if digest(dict(raw, basis=token)) != preview_digest:
+            raise DomainError(ErrorCode.STALE_VERSION, approval_isolation.RECONFIRM)
+    except DomainError:
+        if (record := taken()) is not None:
+            return record, None
+        raise
+    return None, token
+
+
+def _token_now(db_path, root, raw):
+    if not db_path.is_file():
+        raise DomainError(ErrorCode.INVALID_INPUT, approval_isolation.NO_PROFILE)
+    masks = masks_now(root)
+    if masks is None:
+        raise DomainError(ErrorCode.INVALID_INPUT, approval_isolation.UNREADABLE)
+    fields = raw.get("fields") or {}
+    try:
+        db = Database(db_path, read_only=True)
+        if raw.get("operation") == "plan.approve":
+            return approval_isolation.basis(db, root, plan_id=fields.get("plan_id"), read_only=True, masks=masks).token
+        return quick_fix.confirm_basis(SimpleNamespace(db=db), root, fields.get("module", ""), fields.get("title", ""),
+                                       fields.get("source", ""), masks=masks)[2].token  # fmt: skip
+    except DomainError as error:  # as on the confirmation: only fixed texts (사용자 위임, T-201 §15)
+        text = str(error)
+        raise DomainError(error.code, text if text in approval_isolation.SHOWN else START_REFUSED) from error
+    except Exception as error:
+        raise DomainError(ErrorCode.INVALID_INPUT, approval_isolation.UNREADABLE) from error
 
 
 def skills_preview(project_root) -> str:
@@ -220,11 +257,9 @@ def with_sandbox(result, repository, task_ids):
 
 def sandbox_approved(repository, task_ids) -> dict:
     """After approving: the same line from the snapshots just frozen (CLI and messenger)."""
-    from agent_dev.adapters import sandbox_approval
-
     try:
         resolved = []
-        for task_id in task_ids:
+        for task_id in sorted(task_ids):  # task ID order, like the confirmation (T-201)
             try:
                 resolved.append(repository.snapshot(task_id)["resolved"])
             except DomainError:

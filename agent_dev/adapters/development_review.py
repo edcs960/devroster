@@ -12,13 +12,12 @@ from __future__ import annotations
 
 import bisect
 import json
-import os
 import re
 import subprocess
 from pathlib import Path, PurePosixPath
-from typing import NoReturn
+from typing import NamedTuple, NoReturn
 
-from agent_dev.adapters import own_commits
+from agent_dev.adapters import git_guard, git_store, own_commits, safe_write
 from agent_dev.adapters.bounded_process import run_bounded
 from agent_dev.adapters.source_explorer import forbidden
 from agent_dev.adapters.state.sqlite.store import WorkflowRepository, identifier
@@ -44,8 +43,6 @@ _GIT_OPTIONS = (
     "--no-pager",
     "--literal-pathspecs",
     "-c",
-    "core.fsmonitor=false",
-    "-c",
     "core.quotepath=false",
     "-c",
     "color.ui=never",
@@ -63,12 +60,17 @@ def fail(message, code=ErrorCode.INVALID_INPUT) -> NoReturn:
     raise DomainError(code, message)
 
 
-def _bounded(root, arguments, limit, timeout=30):
-    """Run git and stop reading once ``limit`` bytes arrive (never buffers more)."""
-    env = {k: v for k, v in os.environ.items() if k not in {"GIT_EXTERNAL_DIFF", "GIT_PAGER"}}
+def _bounded(root, arguments, limit, timeout=30, pin=None):
+    """Run git and stop reading once ``limit`` bytes arrive (never buffers more). A diff may read
+    the work tree: no filter the settings name runs there (git_guard.filters_off). ``pin``
+    (git_store.Pin): the worktree's own Git folders, never its ``.git`` (T-160 PR-3c)."""
+    # no diff or pager program from the shell, no repository program (T-160)
+    env = git_guard.filters_off(root, pin=pin) if arguments[0] == "diff" else git_guard.env(pin=pin)
+    if arguments[0] == "diff":  # and no git in a submodule there (T-160 PR-3a)
+        arguments = [arguments[0], git_guard.NO_SUBMODULES, *arguments[1:]]
     try:
         result = run_bounded(
-            ["git", *_GIT_OPTIONS, "-C", str(root), *arguments],
+            ["git", *git_guard.INTERNAL, *_GIT_OPTIONS, "-C", str(root), *arguments],
             cwd=root, env=env, timeout=timeout, limit=limit, stderr=subprocess.DEVNULL,
         )
     except subprocess.TimeoutExpired:
@@ -98,6 +100,22 @@ def _private(root: Path, path: str) -> bool:
         if candidate.is_symlink():
             return True
     return False
+
+
+def _work_bytes(root, path: str, limit: int) -> bytes | None:
+    """Up to ``limit + 1`` bytes of the regular file ``path`` in the worktree, or None when there is
+    none to read: never through a link on the way, never a FIFO or device (T-157). A folder swapped
+    for a link after ``_private`` looked would otherwise put a file outside into the patch, which
+    the drift check sends to another AI."""
+    try:
+        found = safe_write.open_regular(root, path)
+    except OSError:  # a link on the way (LinkInPath), a folder that cannot be read, ...
+        return None
+    if found is None:
+        return None
+    stream, _ = found
+    with stream:
+        return stream.read(limit + 1)
 
 
 def _whole(raw: bytes) -> bytes:
@@ -141,12 +159,15 @@ class ReviewContext:
             for name, binding in self.resolved.get("repositories", {}).items()
             if isinstance(binding, dict) and binding.get("worktree")
         }
+        self.pins = {}  # module -> git_store.Pin, set by binding()
 
     def binding(self, module):
         if module not in self.bindings:
             fail("작업에 등록된 모듈이 아닙니다.")
         binding = self.bindings[module]
-        if not WorktreeManager.validate(binding):
+        # Every git below runs on the worktree's own Git folders, never its .git (T-160 PR-3c).
+        self.pins[module] = pinned = git_store.own_worktree(binding, module)
+        if not WorktreeManager.validate(binding, pinned):
             fail("작업 저장소가 등록된 브랜치와 다릅니다.", ErrorCode.POLICY_VIOLATION)
         allowed = binding.get("allowed_paths") or self.resolved.get("allowed_paths") or []
         return Path(binding["worktree"]).resolve(), binding, allowed
@@ -155,7 +176,7 @@ class ReviewContext:
         return redact(text, self.secrets)
 
 
-def _entries(root, binding):
+def _entries(root, binding, pin=None):
     base = binding.get("base_commit")
     sources = []
     if base:
@@ -166,7 +187,7 @@ def _entries(root, binding):
     ]
     budget, truncated = MAX_NAME_BYTES, False
     for stage, arguments in sources:
-        raw, cut = _bounded(root, arguments, budget)
+        raw, cut = _bounded(root, arguments, budget, pin=pin)
         budget -= len(raw)
         truncated |= cut
         for status, old, new in _name_status(raw):
@@ -174,7 +195,7 @@ def _entries(root, binding):
         if cut or budget <= 0:
             break
     else:
-        raw, cut = _bounded(root, ["ls-files", "-z", "--others", "--exclude-standard", "--"], budget)
+        raw, cut = _bounded(root, ["ls-files", "-z", "--others", "--exclude-standard", "--"], budget, pin=pin)
         truncated |= cut
         for name in _whole(raw).split(b"\0"):
             if name:
@@ -183,17 +204,13 @@ def _entries(root, binding):
         yield None, None, None, None
 
 
-def _patch(root, binding, entry):
+def _patch(root, binding, entry, pin=None):
     stage, path = entry["stage"], entry["path"]
     paths = [entry["old_path"], path] if entry.get("old_path") else [path]
     if stage == "untracked":
-        full = root / path
-        try:
-            fd = os.open(full, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
-        except OSError:
-            return b"", False
-        with os.fdopen(fd, "rb") as handle:
-            data = handle.read(MAX_FILE_BYTES + 1)
+        data = _work_bytes(root, path, MAX_FILE_BYTES)
+        if data is None:
+            return b"", True  # not read: incomplete, never an empty file
         if len(data) > MAX_FILE_BYTES:
             return data[:MAX_FILE_BYTES], True
         if b"\0" in data[:8000]:
@@ -207,7 +224,7 @@ def _patch(root, binding, entry):
         "staged": ["--cached"],
         "unstaged": [],
     }[stage]
-    return _bounded(root, ["diff", *_DIFF, "-U3", *rangearg, "--", *paths], MAX_FILE_BYTES)
+    return _bounded(root, ["diff", *_DIFF, "-U3", *rangearg, "--", *paths], MAX_FILE_BYTES, pin=pin)
 
 
 def _hunks(patch: bytes):
@@ -240,8 +257,9 @@ def collect(context: ReviewContext, include_patches=False):
     modules, total, complete = [], 0, True
     for module in sorted(context.bindings):
         root, binding, allowed = context.binding(module)
+        pinned = context.pins[module]
         files, hidden = [], {"out_of_scope": 0, "private": 0, "unsupported": 0}
-        for stage, status, old_raw, new_raw in _entries(root, binding):
+        for stage, status, old_raw, new_raw in _entries(root, binding, pinned):
             if stage is None or new_raw is None:
                 complete = False
                 continue
@@ -260,7 +278,7 @@ def collect(context: ReviewContext, include_patches=False):
                 complete = False
                 continue
             entry = {"stage": stage, "status": status, "path": path, "old_path": old_path}
-            patch, cut = _patch(root, binding, entry)
+            patch, cut = _patch(root, binding, entry, pinned)
             if total + len(patch) > MAX_TOTAL_BYTES:
                 patch, cut = patch[: max(0, MAX_TOTAL_BYTES - total)], True
             total += len(patch)
@@ -561,15 +579,15 @@ def _mask_lines(context, lines):
     return masked
 
 
-def _final_entries(root, base):
+def _final_entries(root, base, pin=None):
     """Base (or HEAD) against the working tree, then untracked files: the change's final state."""
-    raw, cut = _bounded(root, ["diff", *_DIFF, "--name-status", "-z", base, "--"], MAX_NAME_BYTES)
+    raw, cut = _bounded(root, ["diff", *_DIFF, "--name-status", "-z", base, "--"], MAX_NAME_BYTES, pin=pin)
     for status, old, new in _name_status(raw):
         yield ("A" if status == "C" else status), (None if status == "C" else old), new
     if cut:
         yield None, None, None
         return
-    raw, cut = _bounded(root, ["ls-files", "-z", "--others", "--exclude-standard", "--"], MAX_NAME_BYTES)
+    raw, cut = _bounded(root, ["ls-files", "-z", "--others", "--exclude-standard", "--"], MAX_NAME_BYTES, pin=pin)
     for name in _whole(raw).split(b"\0"):
         if name:
             yield "U", None, name
@@ -577,16 +595,13 @@ def _final_entries(root, base):
         yield None, None, None
 
 
-def _final_patch(root, base, status, path, old_path, limit):
+def _final_patch(root, base, status, path, old_path, limit, pin=None):
     """(patch, incomplete, bytes read). A cut patch loses its last, partial line, so a
     registered secret split by the cut is never shown half (masking needs whole values)."""
     if status == "U":
-        try:
-            fd = os.open(root / path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
-        except OSError:
+        data = _work_bytes(root, path, limit)
+        if data is None:
             return b"", True, 0
-        with os.fdopen(fd, "rb") as handle:
-            data = handle.read(limit + 1)
         read = len(data)
         if read > limit or b"\0" in data[:8000]:
             return b"", True, read
@@ -594,7 +609,7 @@ def _final_patch(root, base, status, path, old_path, limit):
         body = b"".join(b"+" + line if line.endswith(b"\n") else b"+" + line + b"\n" for line in lines)
         return f"@@ -0,0 +1,{len(lines)} @@\n".encode() + body, False, read
     paths = [old_path, path] if old_path else [path]
-    patch, cut = _bounded(root, ["diff", *_DIFF, "-U0", base, "--", *paths], limit)
+    patch, cut = _bounded(root, ["diff", *_DIFF, "-U0", base, "--", *paths], limit, pin=pin)
     read = len(patch)
     if b"\nBinary files " in b"\n" + patch:
         return b"", True, read
@@ -603,60 +618,99 @@ def _final_patch(root, base, status, path, old_path, limit):
     return patch, cut, read
 
 
-def weakening_signals(context: ReviewContext):
-    """Test-weakening warnings over the final state of every module (display only, no gate)."""
-    changes, unchecked, budget, read, masks = [], 0, MAX_TOTAL_BYTES, 0, {}
-    for module in sorted(context.bindings):
+class FinalFile(NamedTuple):
+    module: str
+    root: Path
+    base: str
+    pin: object
+    status: str  # git's letter; U = untracked
+    path: str
+    old_path: str | None
+    linked: bool  # a link on the way to (or in place of) a file that is still there: never read
+
+
+def final_files(context: ReviewContext, modules=None, private=False):
+    """Every changed file in scope from base to final state; None for a cut name list or a name that
+    cannot be decoded (count it as not checked). Private names only with ``private``, as ``linked``.
+    ``linked``: never read (a file behind a link). A gone or type-changed file is listed as it is."""
+    for module in sorted(context.bindings if modules is None else modules):
         root, binding, allowed = context.binding(module)
+        pinned = context.pins[module]
         base = binding.get("base_commit") or "HEAD"
-        for status, old_raw, new_raw in _final_entries(root, base):
+        for status, old_raw, new_raw in _final_entries(root, base, pinned):
             if new_raw is None:
-                unchecked += 1  # the name list itself was cut; the count is a lower bound
+                yield None
                 continue
             path, ok = _decode(new_raw)
             old_path, old_ok = _decode(old_raw) if old_raw else (None, True)
             if not ok or not old_ok or status not in {"A", "M", "D", "R", "T", "U"}:
+                if not (ok and old_ok):
+                    yield None
                 continue
             if not _in_scope(path, allowed) or old_path and not _in_scope(old_path, allowed):
                 continue
-            # A path that is gone or no longer a regular file is never read, so only private
-            # names hide it; a symlink in its place (or its folder's) must not hide the loss.
-            if any(forbidden(part) for name in (path, old_path) if name for part in PurePosixPath(name).parts):
+            if (hidden := any(forbidden(p) for n in (path, old_path) if n for p in PurePosixPath(n).parts)) and not private:
                 continue
-            if status not in {"D", "T"} and _private(root, path):
-                continue
-            kinds = {weakening.kind_of(path), weakening.kind_of(old_path)} - {None}
-            if not kinds:
-                continue
-            change = weakening.FileChange(module, path, "A" if status == "U" else status, old_path)
-            if kinds == {"asset"} or status == "T":
-                change.incomplete = status == "T" and "test" in kinds
-                changes.append(change)
-                continue
-            if budget <= 0 or read >= MAX_FILES * 3:
-                unchecked += 1
-                continue
-            patch, cut, used = _final_patch(root, base, status, path, old_path, min(MAX_FILE_BYTES, budget))
-            budget -= max(used, 1)
-            read += 1
-            for hunk in _hunks(patch):
-                for line in hunk["lines"]:
-                    if line["kind"] == "del":
-                        change.removed.append((line["old"], line["text"]))
-                    elif line["kind"] == "add":
-                        change.added.append((line["new"], line["text"]))
-            # Rules read the raw lines (masking must never hide a skip or a removed assertion);
-            # only what is shown is masked, with the whole side in view for multi-line secrets.
-            masks[(module, path)] = {
-                "old": dict(_mask_lines(context, change.removed)),
-                "new": dict(_mask_lines(context, change.added)),
-            }
-            whole = True
-            if "shared_config" in kinds:
-                change.sections, used, whole = _sections(root, base, status, path, old_path, min(MAX_FILE_BYTES, budget))
-                budget -= used
-            change.incomplete = cut or not whole
+            linked = hidden or status not in {"D", "T"} and _private(root, path)
+            yield FinalFile(module, root, base, pinned, status, path, old_path, linked)
+
+
+def base_blob(root, base, path, limit, pin=None) -> bytes | None:
+    """``path`` at the base commit (cat-file blob runs no filter), or None when bigger than ``limit``."""
+    raw, cut = _bounded(root, ["cat-file", "blob", f"{base}:{path}"], limit, pin=pin)
+    return None if cut else raw
+
+
+def work_file(root, path, limit) -> bytes | None:
+    """``path`` in the work tree as a regular file reached without links, or None (bigger than ``limit`` too)."""
+    raw = _work_bytes(root, path, limit)
+    return None if raw is None or len(raw) > limit else raw
+
+
+def weakening_signals(context: ReviewContext):
+    """Test-weakening warnings over the final state of every module (display only, no gate)."""
+    changes, unchecked, budget, read, masks = [], 0, MAX_TOTAL_BYTES, 0, {}
+    for found in final_files(context):
+        if found is None:
+            unchecked += 1  # the name list itself was cut; the count is a lower bound
+            continue
+        module, root, base, pinned, status, path, old_path, linked = found
+        if linked:
+            continue
+        kinds = {weakening.kind_of(path), weakening.kind_of(old_path)} - {None}
+        if not kinds:
+            continue
+        change = weakening.FileChange(module, path, "A" if status == "U" else status, old_path)
+        if kinds == {"asset"} or status == "T":
+            change.incomplete = status == "T" and "test" in kinds
             changes.append(change)
+            continue
+        if budget <= 0 or read >= MAX_FILES * 3:
+            unchecked += 1
+            continue
+        patch, cut, used = _final_patch(root, base, status, path, old_path, min(MAX_FILE_BYTES, budget), pinned)
+        budget -= max(used, 1)
+        read += 1
+        for hunk in _hunks(patch):
+            for line in hunk["lines"]:
+                if line["kind"] == "del":
+                    change.removed.append((line["old"], line["text"]))
+                elif line["kind"] == "add":
+                    change.added.append((line["new"], line["text"]))
+        # Rules read the raw lines (masking must never hide a skip or a removed assertion);
+        # only what is shown is masked, with the whole side in view for multi-line secrets.
+        masks[(module, path)] = {
+            "old": dict(_mask_lines(context, change.removed)),
+            "new": dict(_mask_lines(context, change.added)),
+        }
+        whole = True
+        if "shared_config" in kinds:
+            change.sections, used, whole = _sections(
+                root, base, status, path, old_path, min(MAX_FILE_BYTES, budget), pinned
+            )  # fmt: skip
+            budget -= used
+        change.incomplete = cut or not whole
+        changes.append(change)
     result = weakening.signals(changes, unchecked)
     fragments = {
         part.strip() for secret in context.secrets if secret and "\n" in secret for part in secret.splitlines() if part.strip()
@@ -687,24 +741,19 @@ def weakening_signals(context: ReviewContext):
 _SECTION = re.compile(r"^\s*\[([^\]\n]{1,200})\]")
 
 
-def _sections(root, base, status, path, old_path, limit):
+def _sections(root, base, status, path, old_path, limit, pin=None):
     """For pyproject.toml / setup.cfg: the [section] each line of the old and new file sits in,
     so a changed value inside [tool.pytest...] counts even when the line names nothing."""
     texts, used = {}, 0
     if status not in {"A", "U"} and limit > 0:
-        raw, cut = _bounded(root, ["cat-file", "blob", f"{base}:{old_path or path}"], limit)
+        raw, cut = _bounded(root, ["cat-file", "blob", f"{base}:{old_path or path}"], limit, pin=pin)
         used += len(raw)
         texts["old"] = None if cut else raw
     remaining = limit - used
     if status != "D" and remaining > 0:
-        try:
-            fd = os.open(root / path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
-            with os.fdopen(fd, "rb") as handle:
-                raw = handle.read(remaining + 1)
-            used += len(raw)
-            texts["new"] = None if len(raw) > remaining else raw
-        except OSError:
-            texts["new"] = None
+        raw = _work_bytes(root, path, remaining)
+        used += len(raw or b"")
+        texts["new"] = None if raw is None or len(raw) > remaining else raw
     sections = {}
     whole = all(raw is not None for raw in texts.values()) and len(texts) == (status not in {"A", "U"}) + (status != "D")
     for side, raw in texts.items():

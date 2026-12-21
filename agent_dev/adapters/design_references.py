@@ -333,7 +333,7 @@ class DesignReferences:
             (self.integrations.project,),
         )
         if not found:
-            raise DomainError(ErrorCode.INVALID_INPUT, "Unknown project.")
+            raise DomainError(ErrorCode.INVALID_INPUT, "알 수 없는 프로젝트입니다.")
         rows = []
         for key in json.loads(found[0]["content_json"]).get("approved_designs", [])[:MAX_APPROVALS]:
             try:

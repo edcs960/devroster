@@ -120,7 +120,8 @@
   }
   if (header) { const syncHeader = () => document.documentElement.style.setProperty('--app-header-height', header.getBoundingClientRect().height + 'px'); syncHeader(); if (typeof ResizeObserver !== 'undefined') new ResizeObserver(syncHeader).observe(header); window.addEventListener('resize', syncHeader); }
   // The running app keeps its old code after a pull or an upgrade; ask for a restart.
-  // A double-clicked app has no terminal to stop it from: offer 앱 종료 in the menu.
+  // A double-clicked app has no terminal to stop it from: offer 앱 종료 in the menu. Only on the full
+  // status (T-182 D22): a tab without this port's key gets the open answer and could not quit anyway.
   const addQuit = () => {
     if (document.getElementById('app-quit')) return;
     const quit = make('button', undefined, 'app-menu-quit'); quit.id = 'app-quit'; quit.type = 'button'; quit.setAttribute('data-tip', '앱 종료'); quit.setAttribute('data-tip-pos', 'right');
@@ -129,7 +130,14 @@
       const UI = globalThis.DevRosterUI;
       const ok = UI ? await UI.confirmAction('DevRoster를 종료할까요?', '진행 중인 AI 실행이 있으면 멈춥니다. 다시 쓰려면 앱을 다시 실행하세요.', '종료', { danger: true }) : globalThis.confirm?.('DevRoster를 종료할까요?');
       if (!ok) return;
-      try { await fetch('/api/app/quit', { method: 'POST', headers: { 'X-DevRoster-Action': 'quit' } }); } catch { /* The server is already stopping. */ }
+      // T-182 D19: the closing screen only after the server said it stops (200 comes before it does).
+      let response = null, answer = {};
+      try { response = await fetch('/api/app/quit', { method: 'POST', headers: { 'X-DevRoster-Action': 'quit' } }); answer = await response.json().catch(() => ({})); } catch { /* not reached: shown below */ }
+      if (!response?.ok) {
+        const text = answer.code === 'session_required' ? (answer.error || 'DevRoster 앱에서 화면을 다시 열어주세요.') + ' 다시 연 화면에서 종료하세요.' : response ? (answer.error || '앱을 종료하지 못했습니다.') : '서버에 연결하지 못해 종료하지 못했습니다. 앱이 이미 멈췄다면 이 탭을 닫아도 됩니다.';
+        UI?.toast(text, { type: 'error' });
+        return;
+      }
       const done = make('main', undefined, 'app-quit-done'); done.append(make('h1', 'DevRoster를 종료했습니다'), make('p', '이 탭을 닫아도 됩니다. 다시 쓰려면 DevRoster 앱을 실행하세요.'));
       document.body.replaceChildren(done);
     });
@@ -143,7 +151,125 @@
   function classifyNotice(status) { if (!status?.environment_unclassified || currentPath === '/setup' || document.getElementById('app-classify-notice')) return; const notice = make('div', undefined, 'app-restart-notice'); notice.id = 'app-classify-notice'; notice.setAttribute('role', 'status'); const link = make('a', '환경변수 분류하기'); link.href = '/setup'; notice.append('환경변수가 아직 비밀값/일반 설정으로 분류되지 않아, 이름만으로 비밀값인지 알 수 없는 값은 AI·커밋·PR로 보낼 때 가려지지 않습니다. ', link); document.body.insertBefore(notice, document.body.firstChild); }
   // Ask again after 3 s and 12 s, and every 5 s while the server says a check is still running
   // (a locked keychain can take tens of seconds), for at most 2 minutes; a failed request retries.
+  // T-182 D45: what the app's start said about an upgrade, on top of every screen until closed in this tab.
+  function upgradeNotice(status) {
+    const lines = Array.isArray(status?.notices) ? status.notices.filter(line => typeof line === 'string' && line) : [];
+    const text = lines.join('\n');
+    let closed = '';
+    try { closed = sessionStorage.getItem('devroster-upgrade-closed') || ''; } catch { /* storage off: show it */ }
+    if (!lines.length || closed === text || document.getElementById('app-upgrade-notice')) return;
+    const notice = make('div', undefined, 'app-restart-notice app-upgrade-notice'); notice.id = 'app-upgrade-notice'; notice.setAttribute('role', 'status');
+    for (const line of lines) notice.append(make('p', line));
+    const close = make('button', '안내 닫기'); close.type = 'button';
+    close.addEventListener('click', () => {
+      try { sessionStorage.setItem('devroster-upgrade-closed', text); } catch { /* storage off: closed until reload */ }
+      notice.remove();
+      document.querySelector('header a[href], header button, main a[href], main button')?.focus();
+    });
+    notice.append(close);
+    const skip = document.querySelector('body > .app-skip-link');  // the skip link stays the first Tab stop
+    document.body.insertBefore(notice, skip ? skip.nextSibling : document.body.firstChild);
+  }
   function recheckSecrets(delays, started = Date.now()) { if (document.getElementById('app-secrets-notice') || Date.now() - started > 120000) return; const [next, ...rest] = delays.length ? delays : [5000]; setTimeout(() => fetch('/api/app/status').then(r => r.ok ? r.json() : null).then(status => { secretsNotice(status); if (rest.length || !status || status.secrets_checking) recheckSecrets(rest, started); }).catch(() => recheckSecrets(rest, started)), next); }
-  if (typeof fetch === 'function') { fetch('/api/app/status').then(r => r.ok ? r.json() : null).then(status => { if (status?.can_quit) addQuit(); if (status && status.workspace_trusted === false && !document.getElementById('app-trust-notice') && currentPath !== '/setup') { const notice = make('div', undefined, 'app-restart-notice'); notice.id = 'app-trust-notice'; notice.setAttribute('role', 'status'); const link = make('a', '설정 확인 후 신뢰'); link.href = '/setup#trust'; notice.append('이 프로젝트의 DevRoster 설정은 저장소와 함께 받은 것이라, 신뢰하기 전에는 설정의 명령을 실행하지 않습니다. ', link); document.body.insertBefore(notice, document.body.firstChild); } secretsNotice(status); classifyNotice(status); recheckSecrets([3000, 12000]); if (!status?.restart_required || document.getElementById('app-restart-notice')) return; const notice = make('div', 'DevRoster 코드가 바뀌었습니다. 앱을 종료하고 다시 실행해야 새 코드가 적용됩니다.', 'app-restart-notice'); notice.id = 'app-restart-notice'; notice.setAttribute('role', 'status'); document.body.insertBefore(notice, document.body.firstChild); }).catch(() => recheckSecrets([3000, 12000])); }
+  if (typeof fetch === 'function') { fetch('/api/app/status').then(r => r.ok ? r.json() : null).then(status => { if (status?.can_quit && 'workspace_trusted' in status) addQuit(); if (status && status.workspace_trusted === false && !document.getElementById('app-trust-notice') && currentPath !== '/setup') { const notice = make('div', undefined, 'app-restart-notice'); notice.id = 'app-trust-notice'; notice.setAttribute('role', 'status'); const link = make('a', '설정 확인 후 신뢰'); link.href = '/setup#trust'; notice.append('이 프로젝트의 DevRoster 설정은 저장소와 함께 받은 것이라, 신뢰하기 전에는 설정의 명령을 실행하지 않습니다. ', link); document.body.insertBefore(notice, document.body.firstChild); } secretsNotice(status); classifyNotice(status); upgradeNotice(status); recheckSecrets([3000, 12000]); if (!status?.restart_required || document.getElementById('app-restart-notice')) return; const notice = make('div', 'DevRoster 코드가 바뀌었습니다. 앱을 종료하고 다시 실행해야 새 코드가 적용됩니다.', 'app-restart-notice'); notice.id = 'app-restart-notice'; notice.setAttribute('role', 'status'); document.body.insertBefore(notice, document.body.firstChild); }).catch(() => recheckSecrets([3000, 12000])); }
+  // T-197: launchd override notices not marked seen, asked while the page is visible (every 30 s and
+  // on coming back). A server without the route (the read-only dashboard command) answers 404: asking
+  // stops, silently; any other failed answer waits for the next round. Names come from the record
+  // (any process could have chosen them): text only.
+  function launchdNotices() {
+    const UI = globalThis.DevRosterUI;
+    let round = 0, inflight = -1, shown = '', drawn = '', stopped = false, timer = 0, posting = false;
+    const WAIT = 20000;  // an answer that never ends (headers sent, body not) is given up: the next round asks
+    const timed = (url, options = {}) => {
+      const control = new AbortController(), cut = setTimeout(() => control.abort(), WAIT);
+      return { cut, request: fetch(url, { ...options, signal: control.signal }) };
+    };
+    const more = count => count > 0 ? `확인하지 않은 알림 ${count}건이 더 있습니다(확인함을 누르면 이어서 보입니다).` : '';
+    const onShow = () => { if (document.visibilityState === 'visible') ask(); };
+    const stop = () => { stopped = true; clearInterval(timer); document.removeEventListener('visibilitychange', onShow); };
+    const item = value => value && Number.isInteger(value.seq) && typeof value.title === 'string' && Array.isArray(value.lines)
+      && value.lines.every(line => typeof line === 'string') && (value.command == null || typeof value.command === 'string');
+    const valid = data => data && typeof data.epoch === 'string' && Array.isArray(data.notices) && data.notices.every(item) && Number.isInteger(data.more) && typeof data.stamp === 'string';
+    // Focus leaves a box being removed only from inside it (or, after 확인함, from the body the disabled button left).
+    const away = (box, pressed = false) => { if (box && (box.contains(document.activeElement) || (pressed && document.activeElement === document.body))) main?.focus(); };
+    function draw(data) {
+      const key = JSON.stringify([data.epoch, data.notices, data.more]);
+      if (key === shown) return;  // the same words: not drawn again (keeps the reader's place and focus)
+      shown = key;
+      const old = document.getElementById('app-launchd-notice');
+      if (!data.notices.length) { away(old); old?.remove(); drawn = ''; return; }
+      const list = JSON.stringify([data.epoch, data.notices, data.stamp]);
+      if (old && list === drawn) {  // the same ten: only the counts change (the reader's scroll and focus stay)
+        old.querySelector('.app-launchd-summary').textContent = `확인하지 않은 사용자 서비스 설정 감시 알림이 ${data.notices.length + data.more}건 있습니다.`;
+        const rest = old.querySelector('.app-launchd-more');
+        rest.textContent = more(data.more); rest.hidden = !data.more;
+        return;
+      }
+      drawn = list;
+      const box = make('div', undefined, 'app-restart-notice app-launchd-notice'); box.id = 'app-launchd-notice';
+      box.setAttribute('role', 'region'); box.setAttribute('aria-label', '사용자 서비스 설정 변경 알림');
+      box.append(make('p', `확인하지 않은 사용자 서비스 설정 감시 알림이 ${data.notices.length + data.more}건 있습니다.`, 'app-launchd-summary'));
+      const items = make('div', undefined, 'app-launchd-list'); items.tabIndex = 0; items.setAttribute('aria-label', '확인하지 않은 변경');
+      for (const notice of data.notices) {
+        const entry = make('div', undefined, 'app-launchd-item');
+        entry.append(make('strong', notice.title));
+        for (const line of notice.lines) entry.append(make('p', line));
+        if (notice.command) { const line = make('p', '직접 바꾸지 않았고 지금 값이 그대로라면 되돌리려면: '); line.append(make('code', notice.command)); entry.append(line); }
+        items.append(entry);
+      }
+      box.append(items);
+      const rest = make('p', more(data.more), 'app-launchd-more'); rest.hidden = !data.more; box.append(rest);
+      const button = make('button', '확인함'); button.type = 'button';
+      const through = Math.max(...data.notices.map(notice => notice.seq));
+      button.addEventListener('click', () => seen(button, data.epoch, through, data.stamp));
+      box.append(button);
+      const refocus = old?.contains(document.activeElement) ? (old.querySelector('button') === document.activeElement ? button : items) : null;
+      if (old) old.replaceWith(box);
+      else { const skip = document.querySelector('body > .app-skip-link'); document.body.insertBefore(box, skip ? skip.nextSibling : document.body.firstChild); }
+      refocus?.focus();
+    }
+    function ask() {
+      if (stopped || posting || inflight === round || document.visibilityState === 'hidden') return;  // none while 확인함 is saved
+      const mine = inflight = round;
+      const { cut, request } = timed('/api/app/launchd');
+      request.then(async response => {
+        if (response.status === 404) { stop(); return null; }  // a server without the route
+        if (!response.ok || mine !== round) return null;  // failed just now, or asked before 확인함: dropped
+        const data = await response.json().catch(() => null);
+        return mine === round && valid(data) ? data : null;  // a cut or odd answer: the next round asks again
+      }).then(data => { if (data && mine === round && !stopped) draw(data); })
+        .catch(() => { /* not reached the server, or no answer in time: next round */ })
+        .finally(() => { clearTimeout(cut); if (inflight === mine) inflight = -1; });
+    }
+    function seen(button, epoch, through, stamp) {
+      button.disabled = true;
+      posting = true;
+      round += 1;  // answers to requests sent before this are dropped (they may still list these)
+      const { cut, request } = timed('/api/app/launchd-seen', { method: 'POST', headers: { 'X-DevRoster-Action': 'launchd-seen', 'Content-Type': 'application/json' }, body: JSON.stringify({ epoch, through, stamp }) });
+      request
+        .then(async response => {
+          // A body cut by the 20 s limit is no answer (not a success, nor an error without its words).
+          const answer = await response.json().catch(error => { if (error?.name === 'AbortError') throw error; return {}; });
+          posting = false;
+          if (!response.ok) throw Object.assign(new Error(typeof answer.error === 'string' && answer.error ? answer.error : '확인 표시를 저장하지 못했습니다. 잠시 뒤 다시 눌러 주세요.'), { status: response.status });
+          const box = document.getElementById('app-launchd-notice');
+          away(box, true); box?.remove(); shown = drawn = '';
+          ask();
+        })
+        .catch(error => {
+          posting = false;
+          UI?.toast(UI.errorMessage(error, '확인 표시를 저장하지 못했습니다. 잠시 뒤 다시 눌러 주세요.'), { type: 'error' });
+          if (!button.isConnected) return;
+          button.disabled = false;
+          if (document.activeElement === document.body) button.focus();  // unless the reader moved on
+          if (error?.status === 409 || error?.name === 'AbortError') { shown = drawn = ''; ask(); }  // no answer in time: it may have been saved
+        })
+        .finally(() => clearTimeout(cut));
+    }
+    timer = setInterval(ask, 30000);
+    document.addEventListener('visibilitychange', onShow);
+    ask();
+  }
+  if (typeof fetch === 'function') launchdNotices();
   sync();
 })();

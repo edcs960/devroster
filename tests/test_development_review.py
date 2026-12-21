@@ -11,6 +11,7 @@ import urllib.request
 from pathlib import Path
 
 import pytest
+from conftest import browser_timeout
 
 from agent_dev.adapters.workflow_runtime import WorkflowRuntime
 from agent_dev.domain.contracts import PhaseResult
@@ -388,6 +389,6 @@ def test_test_signals_on_the_review_screen_in_a_real_browser(review):
     result = subprocess.run(
         ["node", str(Path(__file__).with_name("test_signals_browser.cjs")), module, executable,
          f"http://127.0.0.1:{server.server_port}"],
-        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120, check=False,
+        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=browser_timeout(120), check=False,
     )  # fmt: skip
     assert result.returncode == 0, result.stdout + result.stderr

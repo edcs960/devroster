@@ -42,19 +42,21 @@ def free_block(size=2):
     pytest.skip("no free port block for the slot check")
 
 
-def test_slots_limit_concurrent_launches_and_free_on_close(tmp_path):
+# A browser test that gets no session (a child environment without DEVROSTER_TEST_SESSION, T-182)
+# waits for a slot all the same.
+@pytest.mark.parametrize("session", ["test-session", None])
+def test_slots_limit_concurrent_launches_and_free_on_close(tmp_path, session):
     if not shutil.which("node"):
         pytest.skip("node is not installed")
     (tmp_path / "fake-playwright.cjs").write_text(FAKE, encoding="utf-8")
     preload = Path(__file__).with_name("browser_session_preload.cjs")
     env = {
         "PATH": os.environ.get("PATH", ""),
-        "DEVROSTER_TEST_SESSION": "test-session",
         "DEVROSTER_TEST_BROWSER_SLOTS": "2",
         "DEVROSTER_TEST_BROWSER_SLOT_WAIT": "1",
         "DEVROSTER_TEST_BROWSER_SLOT_PORT": str(free_block()),
         "NODE_OPTIONS": f'--require "{preload.as_posix()}"',
-    }
+    } | ({"DEVROSTER_TEST_SESSION": session} if session else {})
     result = subprocess.run(
         ["node", str(Path(__file__).with_name("browser_slots_check.cjs")), str(tmp_path)],
         capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60, check=False, env=env,

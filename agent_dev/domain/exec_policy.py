@@ -10,6 +10,7 @@ Kinds:
 - check: verification gates and the checks a code role may run (basics, toolchains,
   proxy/certificates, the project's approved keys)
 - preview: a project's preview service (same as check)
+- capture: the preview capture worker and the Node asked where it is (system basics only, T-194)
 - git: git and gh, which need the user's own credentials helpers and agents; they keep
   the full environment but never prompt on a terminal
 """
@@ -27,6 +28,8 @@ SYSTEM = (
     "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE",
 )
 SYSTEM_PREFIXES = ("LC_",)
+# T-183: proxy names a command without the network is not given (any letter case; FTP_PROXY too).
+PROXY = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "FTP_PROXY")
 NETWORK = (
     "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY",
     "http_proxy", "https_proxy", "no_proxy", "all_proxy",
@@ -50,8 +53,15 @@ KINDS = {
     # A launched preview runs while it is used: no run time limit, but it ends after ``idle``
     # seconds without a preview action (capture, comment, decision; T-47).
     "preview": {"keys": SYSTEM + NETWORK + TOOLCHAINS + ISOLATION, "timeout": None, "idle": 1800},
+    # T-194 D8: no NODE_OPTIONS, NODE_PATH, PLAYWRIGHT_*, proxies or secrets; its PATH is DevRoster's own.
+    "capture": {"keys": SYSTEM, "timeout": 60},
     "git": {"keys": None, "timeout": 300},
 }
+
+
+def proxy_names(env: Mapping[str, str]) -> tuple[str, ...]:
+    """The names in ``env`` that name a proxy, in any letter case (T-183)."""
+    return tuple(name for name in env if name.upper() in PROXY)
 
 
 def timeout(kind: str) -> float | None:

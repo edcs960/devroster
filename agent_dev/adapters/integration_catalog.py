@@ -280,6 +280,13 @@ _PROVIDERS = [
 ]
 
 
+# A stdio server runs isolated with no network unless its connection allows it (T-125). These need
+# it to do their job: a browser, a database over TCP (localhost too), a service's API.
+NEEDS_NETWORK = frozenset({"playwright", "chrome-devtools", "dbhub", "snyk"})
+for _item in _PROVIDERS:
+    if _item["id"] in NEEDS_NETWORK:
+        _item["network"] = True
+
 def catalog():
     return deepcopy(_PROVIDERS)
 

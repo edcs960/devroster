@@ -10,6 +10,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from conftest import browser_timeout
 
 from agent_dev.adapters import studio_handoff as sh
 from agent_dev.adapters.workspace_locator import workspace_locations
@@ -963,6 +964,6 @@ def test_the_wording_panel_previews_confirms_and_applies(http_studio):  # noqa: 
     result = subprocess.run(
         ["node", str(Path(__file__).with_name("wording_edit_browser.cjs")), module, executable,
          f"http://127.0.0.1:{http_studio.server_port}", pid, other],
-        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180, check=False,
+        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=browser_timeout(180), check=False,
     )  # fmt: skip
     assert result.returncode == 0, result.stdout + result.stderr

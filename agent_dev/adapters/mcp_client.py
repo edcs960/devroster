@@ -15,6 +15,7 @@ from collections import OrderedDict, deque
 from typing import Any, NoReturn, cast
 from urllib.parse import urlencode, urlsplit
 
+from agent_dev.adapters import gate_sandbox, launchd_watch
 from agent_dev.adapters.stdio_transport import StdioTransport, TransportTimeout
 from agent_dev.domain.errors import DomainError, ErrorCode
 from agent_dev.domain.mcp_protocol import (
@@ -273,8 +274,17 @@ def _schema_contract(value):
 
 
 class McpClient:
-    def __init__(self, config, *, credential="", cwd=None, timeout=30):
+    """``sandbox`` (a gate_sandbox.Spec, stdio only, T-125): the server runs isolated under a
+    supervisor; ``isolation`` is what this attempt ran with (kept when starting failed)."""
+
+    def __init__(self, config, *, credential="", cwd=None, timeout=30, sandbox=None, isolation=None):
         self.config, self.timeout, self.cwd = config, timeout, cwd
+        self.sandbox, self.isolation, self.wrapped = sandbox, isolation, None
+        self.watch_run = launchd_watch.NOT_WATCHED  # the launchd override watch while it lives (T-197)
+        # Starting, closing and cancelling from another thread agree under this lock: a close
+        # during the start leaves what was made to the start, which frees it and stops (T-125).
+        self._life = threading.Lock()
+        self._starting = self._freed = False
         self.headers = {
             "Accept": "application/json, text/event-stream",
             "Content-Type": "application/json",
@@ -301,6 +311,10 @@ class McpClient:
         self.cache_key = hmac.new(_CACHE_SALT, material, hashlib.sha256).hexdigest()
 
     def __enter__(self):
+        with self._life:
+            if self.closed:
+                fail("MCP 연결이 취소되었습니다.", ErrorCode.EXTERNAL_TRANSIENT)
+            self._starting = True
         try:
             if self.config["transport"] == "stdio":
                 argv = self.config["command"]
@@ -314,14 +328,12 @@ class McpClient:
                 from agent_dev.adapters.process_launcher import environment
 
                 env = environment("mcp_stdio", extra=self.config.get("_environment", {}))
-                self.transport = StdioTransport(
-                    [binary, *argv[1:]],
-                    cwd=self.cwd,
-                    env=env,
-                    deadline=self.deadline,
-                    secrets=self.secrets,
-                )
+                self.transport = self._start([binary, *argv[1:]], env)
                 self.process = self.transport.process
+            with self._life:
+                self._starting = False
+                if self.closed:  # cancelled while it started: freed below, as a failure
+                    fail("MCP 연결이 취소되었습니다.", ErrorCode.EXTERNAL_TRANSIENT)
             cached = self._cached() if not self.process else None
             if cached:
                 self.protocol_era, self.protocol_version = cached
@@ -331,8 +343,29 @@ class McpClient:
                 self._negotiate()
             return self
         except BaseException:
-            self.close()
+            with self._life:
+                self._starting, self.closed = False, True
+            self._free()
             raise
+
+    def _start(self, argv, env):
+        supervise = None
+        if self.sandbox is not None:
+            try:
+                self.wrapped = gate_sandbox.wrap(argv, self.sandbox, env=env, cwd=self.cwd)
+            except gate_sandbox.SandboxUnavailable as exc:
+                self.isolation = {"state": "refused", "reason": str(exc)}
+                raise
+            self.isolation = self.wrapped.isolation
+            if self.closed:  # cancelled while it waited for the cache
+                fail("MCP 연결이 취소되었습니다.", ErrorCode.EXTERNAL_TRANSIENT)
+            self.watch_run = launchd_watch.begin("mcp", isolated=self.isolation.get("state") == "isolated")
+            argv = self.wrapped.argv
+            supervise = self.wrapped if self.wrapped.held is not None else None
+        if time.monotonic() >= self.deadline:
+            raise TransportTimeout()
+        return StdioTransport(argv, cwd=self.cwd, env=env, deadline=self.deadline, secrets=self.secrets,
+                              supervise=supervise)  # fmt: skip
 
     def _cached(self):
         with _CACHE_LOCK:
@@ -618,11 +651,32 @@ class McpClient:
         self.close()
 
     def close(self):
-        if self.closed:
-            return
-        self.closed = True
+        with self._life:
+            if self.closed:
+                return
+            self.closed = True
+            starting = self._starting
+        self.cancelled.set()
+        if not starting:  # else the start frees what it made once it sees the close
+            self._free()
+
+    def _free(self):
+        with self._life:
+            if self._freed:
+                return
+            self._freed = True
         self._abandoned_ids.clear()
         self.cancelled.set()
+        try:
+            self._end()
+        finally:
+            try:
+                if self.wrapped is not None:  # the server keeps its own hold while it lives (--keep-lock)
+                    self.wrapped.release()
+            finally:
+                self.watch_run.end()
+
+    def _end(self):
         if self.transport:
             self.transport.close()
         elif self.protocol_era == "legacy" and self.headers.get("Mcp-Session-Id"):

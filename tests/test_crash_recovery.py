@@ -67,14 +67,16 @@ def test_a_point_never_reached_fails_the_test(tmp_path):
 def test_the_child_gets_the_allow_list_only(tmp_path, monkeypatch):
     monkeypatch.setenv("DEVROSTER_TEST_SESSION", "not-for-children")
     monkeypatch.setenv("SOME_TOKEN", "x")
+    monkeypatch.setenv("DEVROSTER_TEST_TAB_ROOT", "not-for-children")
     with Child(tmp_path, {"root": str(tmp_path), "entry": "env"}) as child:
         child.wait(0)
     names = set((child.dir / "env-names").read_text(encoding="utf-8").split())
-    assert not names & {"DEVROSTER_TEST_SESSION", "SOME_TOKEN", "NODE_OPTIONS"}
+    assert not names & {"DEVROSTER_TEST_SESSION", "DEVROSTER_TEST_TAB_ROOT", "SOME_TOKEN", "NODE_OPTIONS"}
     assert {"PATH", "HOME", "TMPDIR", "PYTHONPATH", "DEVROSTER_HOME"} <= names
     from crash_harness import PASSED_ENV
 
-    given = {"PATH", "HOME", "USERPROFILE", "TMPDIR", "TEMP", "TMP", "PYTHONPATH", "PYTHONDONTWRITEBYTECODE", "PYTHONUTF8", *PASSED_ENV}
+    given = {"PATH", "HOME", "USERPROFILE", "TMPDIR", "TEMP", "TMP", "PYTHONPATH", "PYTHONDONTWRITEBYTECODE", "PYTHONUTF8",
+             "DEVROSTER_TEST_ACCOUNT_HOME", "DEVROSTER_TEST_LAUNCHD_WATCH", *PASSED_ENV}  # fmt: skip
     assert {name for name in names if not name.startswith("__CF")} <= given  # macOS adds __CF_USER_TEXT_ENCODING
 
 
@@ -468,7 +470,7 @@ def test_an_interrupted_attempt_cannot_write_its_output(tmp_path):
     later.store.recover_attempts("T", new)
     with pytest.raises(DomainError) as refused:
         runtime.artifacts.write("T", "developer", attempt["id"], "late output")
-    assert refused.value.code == ErrorCode.POLICY_VIOLATION and "running owner attempt" in str(refused.value)
+    assert refused.value.code == ErrorCode.POLICY_VIOLATION and "실행 중 시도만" in str(refused.value)
 
 
 # -- C: publishing -------------------------------------------------------------------------------------
@@ -488,6 +490,7 @@ def publish_ready(tmp_path, github=False):
         row = runtime.store.db.rows("SELECT content_json FROM project_profile_versions ORDER BY version DESC LIMIT 1")[0]
         profile = json.loads(row["content_json"])
         profile["repositories"]["source"]["required_ci_checks"] = ["unit"]
+        profile["repositories"]["source"]["github_repository"] = "github.com/o/r"  # T-161: a local remote
         runtime.store.revise_profile("P", profile, 0)
         runtime.store.create_plan("P", "PUBLISH", "D", 1, [{"id": "PUB", "title": "Publish"}])
         runtime.store.approve("plan", "PUBLISH", 1, "user")
@@ -502,6 +505,9 @@ def publish_ready(tmp_path, github=False):
         bare = tmp_path / "remote.git"
         git(tmp_path, "init", "--bare", "-q", str(bare))
         git(source, "remote", "add", "origin", str(bare))
+        from test_workflow_runtime import trust_git_settings
+
+        trust_git_settings(source)
     for remote in git(source, "remote", "-v").stdout.split("\n"):  # D22: local remotes only
         assert not remote or str(tmp_path) in remote, remote
     writes = {"developer": {"source.txt": "implemented"}}
@@ -942,3 +948,212 @@ def test_a_crashed_run_reads_as_stopped_once_its_lease_ends(tmp_path):
     assert any(row.get("code") == "EXECUTION_STOPPED" for row in view["next_actions"])
     assert restarted(runtime.root).execute("T", "run-1", runner=Runner(child.dir))["state"] == "verifying"
     assert "EXECUTION_STOPPED" not in [r["code"] for r in TaskQueries(runtime.root).explain("T")["reasons"]]
+
+
+# -- T-172: a ready run stopped mid-way and carried on with the same request (plan 6.4) ----------------
+
+
+def ready_scenario(runtime, point, at=2, drift=False, **keys):
+    from test_ready_runs import REQUIREMENT
+
+    from agent_dev.adapters import ready_run_view
+
+    view = ready_run_view.preview(runtime, "PLAN")
+    return {"root": str(runtime.root), "entry": "ready-run", "point": point, "at": at, "action": "exit", "plan": "PLAN",
+            "digest": view["digest"], "limit": view["run_limit"]["amount"], "request": "R1",
+            "writes": {phase: {"source.txt": "changed"} for phase in ("d1", "developer")},
+            **({"drift": REQUIREMENT} if drift else {}), **keys}  # fmt: skip
+
+
+def drift_here(monkeypatch, child_dir):
+    """The child's drift fakes in this process, counting into the same file."""
+    from test_ready_runs import REQUIREMENT
+
+    import agent_dev.adapters.studio_generation as generation
+    from agent_dev.adapters import drift_check, ready_run_spend
+
+    def reviewer(kind, data, provider, model, workdir, grant):
+        with (child_dir / "drift-calls.log").open("a", encoding="utf-8") as log:
+            log.write(provider + "\n")
+        grant["usage_sink"](provider, model or "reviewer-model", {"input_tokens": 5, "output_tokens": 5})
+        return {"findings": []}
+
+    monkeypatch.setattr(drift_check, "requirements", lambda db, task_id: [REQUIREMENT])
+    monkeypatch.setattr(drift_check, "reviewer", lambda config_root, developer, trust=None: ("claude_cli", "", {}))
+    monkeypatch.setattr(generation, "cli_generate", reviewer)
+    monkeypatch.setattr(ready_run_spend, "drift_candidates", lambda root: [{"provider": "claude_cli", "model": ""}])
+
+
+def drift_calls(child_dir) -> int:
+    path = child_dir / "drift-calls.log"
+    return len(path.read_text(encoding="utf-8").split()) if path.exists() else 0
+
+
+def carry_on(runtime, child_dir, offset):
+    from crash_harness import PASS
+    from test_ready_runs import OK
+
+    from agent_dev.adapters import ready_run_loop, ready_run_view
+    from agent_dev.domain.contracts import PhaseResult
+
+    class Priced(Runner):
+        def execute(self, request):
+            super().execute(request)
+            return PhaseResult(PASS, provider="codex_cli", usage={"input_tokens": 600_000, "output_tokens": 400_000},
+                               selection={"model": "gpt-x", "effort": "medium", "reason": "test"})  # fmt: skip
+
+    if not offset:  # the drift check keeps the real clock: end the dead child's leases by it instead
+        with sqlite3.connect(runtime.store.db.path) as connection:
+            connection.execute("UPDATE leases SET expires_at=? WHERE expires_at>?", (time.time() - 1, time.time() - 1))
+        connection.close()
+    again = restarted(runtime.root, offset)
+    clock = again.store.clock
+    moved = []
+
+    def wait(seconds):  # the restart's waits move its clocks instead of sleeping
+        moved.append(seconds)
+        now = clock() + seconds
+        again.store.clock = again.safety.clock = lambda: now + (time.time() - started)
+        return False
+
+    started = time.time()
+    view = ready_run_view.preview(again, "PLAN")
+    digest = json.loads(again.store.db.rows("SELECT payload_json FROM events WHERE kind='ReadyRunStarted'")[0]["payload_json"])["digest"]
+    with pytest.raises(DomainError) as other:
+        ready_run_loop.run(again, "PLAN", "another", None, actor="t", request_id="R1", runner=Priced(child_dir))
+    assert other.value.code == ErrorCode.STALE_VERSION
+    writes = {phase: {"source.txt": "changed"} for phase in ("d1", "developer")}
+    result = ready_run_loop.run(again, "PLAN", digest, None, actor="t", request_id="R1", runner=Priced(child_dir, writes),
+                                memory=lambda: OK, clock=lambda: again.store.clock(), wait=wait)  # fmt: skip
+    return again, view, result, moved
+
+
+def test_a_ready_run_killed_between_tasks_carries_on_from_the_next(tmp_path):
+    """32: killed at the second task's memory check; past the loop's lease it shows interrupted, and
+    the same request runs the rest without calling the runner for the first task again."""
+    from test_ready_runs import plan_runtime
+
+    runtime = plan_runtime(tmp_path)
+    with Child(tmp_path, ready_scenario(runtime, "ready_memory")) as child:
+        child.crashed("ready_memory")
+    assert len(calls(child.dir)) == 1
+    _again, view, result, _moved = carry_on(runtime, child.dir, TTL)
+    assert view["running"]["state"] == "interrupted"
+    assert result["stop"] == "DONE" and [row["state"] for row in result["rows"]] == ["pr_ready"] * 3, result
+    assert len(calls(child.dir)) == 3
+
+
+def test_a_ready_run_killed_in_a_runner_carries_on_inside_the_task(tmp_path):
+    """33: killed inside the second task's runner; the same request carries the task on."""
+    from test_ready_runs import plan_runtime
+
+    runtime = plan_runtime(tmp_path)
+    with Child(tmp_path, ready_scenario(runtime, "ready_runner")) as child:
+        child.crashed("ready_runner")
+    again, _view, result, _moved = carry_on(runtime, child.dir, TTL)
+    assert result["stop"] == "DONE" and [row["state"] for row in result["rows"]] == ["pr_ready"] * 3, result
+    assert "interrupted" in [state for _phase, state, _token in attempts(again, "B")]
+
+
+def test_a_ready_run_restarted_while_its_task_lease_lives_waits_for_it(tmp_path):
+    """33, new test 1: restarted after the loop's lease ran out but before the task's did; the loop
+    waits for the task's lease (⑨) and the task is carried on, not recorded busy."""
+    from test_ready_runs import plan_runtime
+
+    from agent_dev.adapters.ready_run_loop import LOOP_TTL
+
+    runtime = plan_runtime(tmp_path)
+    with Child(tmp_path, ready_scenario(runtime, "ready_runner")) as child:
+        child.crashed("ready_runner")
+    _again, _view, result, moved = carry_on(runtime, child.dir, LOOP_TTL + 1)
+    assert moved, "the loop never waited for the task's lease"
+    assert [row["state"] for row in result["rows"]] == ["pr_ready"] * 3, result
+
+
+def drift_runtime(tmp_path, monkeypatch, tasks=("A", "B")):
+    from test_ready_runs import plan_runtime
+
+    runtime = plan_runtime(tmp_path, tasks=tasks, extra={"drift": {"gate": "advise"}})
+    drift_here(monkeypatch, tmp_path / "crash")
+    (tmp_path / "crash").mkdir(exist_ok=True)
+    return runtime
+
+
+def test_a_ready_run_killed_after_verification_checks_drift_only(tmp_path, monkeypatch):
+    """34-1: killed with the verification stored and no drift check yet; the same request does
+    not verify again and checks drift once."""
+    runtime = drift_runtime(tmp_path, monkeypatch, tasks=("A",))
+    with Child(tmp_path, ready_scenario(runtime, "ready_drift_before", at=1, drift=True)) as child:
+        child.crashed("ready_drift_before")
+    assert drift_calls(child.dir) == 0
+    again, _view, result, _moved = carry_on(runtime, child.dir, 0)
+    assert result["stop"] == "DONE" and result["rows"][0]["state"] == "pr_ready", result
+    assert drift_calls(child.dir) == 1 and len(calls(child.dir)) == 1
+    assert len(again.store.db.rows("SELECT 1 FROM verification_runs WHERE task_id='A'")) == 1
+
+
+def test_a_ready_run_killed_after_the_drift_check_never_checks_again(tmp_path, monkeypatch):
+    """34-2: killed after the drift check and its usage were stored, before TaskFinished."""
+    runtime = drift_runtime(tmp_path, monkeypatch)
+    with Child(tmp_path, ready_scenario(runtime, "ready_drift_after", at=1, drift=True)) as child:
+        child.crashed("ready_drift_after")
+    _again, _view, result, _moved = carry_on(runtime, child.dir, 0)
+    assert result["stop"] == "DONE" and [row["state"] for row in result["rows"]] == ["pr_ready", "pr_ready"], result
+    assert drift_calls(child.dir) == 2 and len(calls(child.dir)) == 2  # A's once (in the child), B's once
+
+
+def test_a_ready_run_killed_before_the_drift_usage_stops_on_it(tmp_path, monkeypatch):
+    """34-4, 34-6: killed with DriftChecked stored and its usage not; a new request (of this plan
+    or another) is refused, the same request classifies the task without sending and stops with
+    USAGE_UNRECORDED."""
+    from agent_dev.adapters import ready_run_view
+
+
+    runtime = drift_runtime(tmp_path, monkeypatch)
+    with Child(tmp_path, ready_scenario(runtime, "ready_drift_usage", at=1, drift=True)) as child:
+        child.crashed("ready_drift_usage")
+    _again, view, result, _moved = carry_on(runtime, child.dir, 0)
+    assert view["refusal"]["code"] == "PRICE_UNKNOWN"  # a new request is refused
+    other = restarted(runtime.root, 0)  # 34-6: and so is another plan's, A not among its targets
+    other.store.create_plan("P", "PLAN-2", "D", 1, [{"id": "X", "title": "Other"}])
+    other.store.approve("plan", "PLAN-2", 1, "user")
+    other.store.create_snapshot("X", other.resolve_snapshot("X"))
+    refused = ready_run_view.preview(other, "PLAN-2")["refusal"]
+    assert refused["code"] == "PRICE_UNKNOWN" and "A" in refused["message"]
+    assert result["stop"] == "USAGE_UNRECORDED", result
+    assert [row["state"] for row in result["rows"]] == ["pr_ready", "not_started"]
+    assert drift_calls(child.dir) == 1 and len(calls(child.dir)) == 1
+
+
+def test_a_ready_run_never_carries_on_a_task_a_person_left_blocked(tmp_path):
+    """35: killed in the second task's runner; a person resumes it and it stops on the daily cap.
+    The same request then classifies it as blocked: no runner call, no approval of anything."""
+    from test_daily_cap import set_cap
+    from test_ready_runs import plan_runtime
+
+    runtime = plan_runtime(tmp_path)
+    with Child(tmp_path, ready_scenario(runtime, "ready_runner")) as child:
+        child.crashed("ready_runner")
+    person = restarted(runtime.root, TTL)
+    set_cap(person, 0.5)  # A already spent 1.0 today
+    assert person.execute("B", "by-hand", runner=Runner(child.dir))["state"] == "blocked"
+    set_cap(person, 50.0)
+    before = len(calls(child.dir))
+    _again, _view, result, _moved = carry_on(runtime, child.dir, TTL)
+    assert result["rows"][1]["state"] == "blocked" and result["rows"][1]["code"] == "DAILY_CAP", result
+    assert result["stop"] == "DAILY_CAP" and len(calls(child.dir)) == before
+    assert person.store.db.rows("SELECT 1 FROM events WHERE kind='BudgetPauseApproved'") == []
+
+
+def test_a_ready_run_killed_after_a_failed_drift_check_never_checks_again(tmp_path, monkeypatch):
+    """34-3: the drift check failed (its usage stored) and the process died before TaskFinished;
+    the same request does not call the reviewer again."""
+    runtime = drift_runtime(tmp_path, monkeypatch)
+    with Child(tmp_path, ready_scenario(runtime, "ready_drift_after", at=1, drift=True, drift_fails=True)) as child:
+        child.crashed("ready_drift_after")
+    from agent_dev.adapters import drift_check
+
+    assert drift_check.status(restarted(runtime.root, 0).store.db, "A")["gate"]["state"] == "failed"
+    _again, _view, result, _moved = carry_on(runtime, child.dir, 0)
+    assert result["stop"] == "DONE" and result["rows"][0]["state"] == "pr_ready", result
+    assert drift_calls(child.dir) == 2  # A's failed one in the child, B's in the restart; A's never again

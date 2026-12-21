@@ -10,13 +10,25 @@ from urllib.parse import urlsplit
 
 from agent_dev.adapters.workspace import configuration_root
 from agent_dev.domain.errors import DomainError, ErrorCode
+from agent_dev.ui import launchd_routes
 from agent_dev.ui.dashboard_queries import read_view
 from agent_dev.ui.local_server import LocalHTTPServer
+from agent_dev.ui.responses import CSP
+from agent_dev.ui.shared_assets import with_integrity
+from agent_dev.ui.terminal_reopen import Reopener
+
+# Its own page and assets; every other screen comes through the setup routes it mounts.
+ASSETS = {
+    "/": ("dashboard.html", "text/html"),
+    "/dashboard": ("dashboard.html", "text/html"),
+    "/dashboard.js": ("dashboard.js", "text/javascript"),
+    "/dashboard.css": ("dashboard.css", "text/css"),
+}
 
 
 def make_server(root: Path, port=8766):
     if not isinstance(port, int) or not 0 <= port <= 65535:
-        raise DomainError(ErrorCode.INVALID_INPUT, "Invalid dashboard port.")
+        raise DomainError(ErrorCode.INVALID_INPUT, "대시보드 포트가 올바르지 않습니다. 0~65535 사이의 숫자를 넣으세요.")
     root = configuration_root(root)
     from agent_dev.ui.studio_server import StudioWeb
 
@@ -49,16 +61,14 @@ def make_server(root: Path, port=8766):
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("Referrer-Policy", "no-referrer")
-            self.send_header(
-                "Content-Security-Policy",
-                "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
-            )
+            self.send_header("Content-Security-Policy", CSP)
+            self.send_header("Cross-Origin-Opener-Policy", "same-origin")  # T-182 D20 ②
             self.end_headers()
             self.wfile.write(body)
 
         def do_GET(self):
             if not self.local_request():
-                return self.response(403, {"error": "Local same-origin requests only."})
+                return self.response(403, {"error": "같은 컴퓨터의 같은 주소에서 연 화면만 요청할 수 있습니다. 대시보드 주소를 직접 여세요."})
             parsed = urlsplit(self.path)
             from agent_dev.adapters.secrets import (
                 environment_unclassified,
@@ -78,28 +88,22 @@ def make_server(root: Path, port=8766):
                         "environment_unclassified": environment_unclassified(root),
                     },
                 )
+            if parsed.path in launchd_routes.PATHS:  # the app's notices: not served here (the page stops asking)
+                return self.response(404, json.dumps({"error": "요청한 페이지를 찾을 수 없습니다."}, ensure_ascii=False).encode("utf-8"), "application/json")
             if parsed.path.startswith("/api/") and parsed.path not in OPEN_GETS:
                 unreadable_status(root)  # a session-checked request: refresh in the background
             if setup.matches(parsed.path):
                 return setup.handle(self)
             if parsed.path == "/favicon.ico":
                 return self.response(204, b"", "image/x-icon")
-            assets = {
-                "/": ("dashboard.html", "text/html"),
-                "/dashboard": ("dashboard.html", "text/html"),
-                "/dashboard.js": ("dashboard.js", "text/javascript"),
-                "/dashboard.css": ("dashboard.css", "text/css"),
-            }
-            if parsed.path in assets:
-                name, content_type = assets[parsed.path]
-                return self.response(
-                    200,
-                    files("agent_dev.ui").joinpath("assets", name).read_bytes(),
-                    content_type + "; charset=utf-8",
-                )
+            if parsed.path in ASSETS:
+                name, content_type = ASSETS[parsed.path]
+                body = files("agent_dev.ui").joinpath("assets", name).read_bytes()
+                body = with_integrity(body) if content_type == "text/html" else body
+                return self.response(200, body, content_type + "; charset=utf-8")
             try:
                 if parsed.path not in {"/api/tasks", "/api/task", "/api/doctor"}:
-                    return self.response(404, {"error": "Unknown view."})
+                    return self.response(404, {"error": "없는 화면입니다. 대시보드 첫 화면에서 다시 고르세요."})
                 return self.response(200, read_view(root, parsed))
             except (DomainError, OSError, ValueError, TypeError, KeyError, sqlite3.Error):
                 return self.response(
@@ -112,7 +116,7 @@ def make_server(root: Path, port=8766):
         def do_POST(self):
             if self.command == "POST" and setup.matches(urlsplit(self.path).path):
                 return setup.handle(self)
-            self.response(405, {"error": "Dashboard is read-only; use approved CLI commands."})
+            self.response(405, {"error": "대시보드는 읽기 전용입니다. 바꾸려면 승인된 CLI 명령을 쓰세요."})
 
         do_PUT = do_POST
         do_DELETE = do_POST
@@ -123,14 +127,15 @@ def make_server(root: Path, port=8766):
 
 def serve(root, port=8766):
     server = make_server(root, port)
-    from agent_dev.ui.session import launch_url
 
-    # The page only answers a browser that came through this one-time address.
-    print(f"Agent Dev dashboard: {launch_url(f'http://127.0.0.1:{server.server_address[1]}', '/dashboard')}", flush=True)
+    # The page only answers a browser that came through a one-time address (printed to a terminal only).
+    reopen = Reopener("Agent Dev dashboard", f"http://127.0.0.1:{server.server_address[1]}", "/dashboard")
     try:
+        reopen.start()
         server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
+        reopen.close()
         server.server_close()
     return {"stopped": True}

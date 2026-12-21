@@ -35,6 +35,7 @@ DEFINITION_KEYS = (
     "token_mode",
     "oauth_client_id",
     "supported_client",
+    "network",
 )
 
 
@@ -71,11 +72,14 @@ class SharedIntegrations:
 
     def register(self, connection_id, config, expected_version=0) -> dict:
         """Add a new immutable version of a shared definition (no secret values)."""
-        from agent_dev.adapters.integrations import Integrations
+        from agent_dev.adapters.integrations import Integrations, network_default
 
         _identifier(connection_id, "공통 연결 ID")
         if not isinstance(config, dict) or "id" in config:
             invalid("공통 연결 정의 형식을 확인해주세요.")
+        if "network" not in config:  # T-125: a new version that does not say keeps the last one's
+            last = next((d for d in self.definitions() if d["connection_id"] == connection_id), None)
+            config = dict(config, network=last["definition"].get("network") is True if last else network_default(config))
         row = Integrations.connection_row(dict(config, id=connection_id), "")
         definition = {key: row[key] for key in DEFINITION_KEYS if key in row}
         definition_digest = digest(definition)

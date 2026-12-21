@@ -26,6 +26,10 @@ def verify(wheel: Path):
         env["GIT_CONFIG_GLOBAL"] = os.devnull
         # Keep the smoke's workspaces out of the user's app.json (92 stale roots).
         env["DEVROSTER_HOME"] = str(root / "devroster-home")
+        # Launch keys and running-app records go to a temporary account home, never the real one.
+        env["DEVROSTER_TEST_ACCOUNT_HOME"] = str(root / "account-home")
+        if os.name == "nt":
+            env["APPDATA"] = str(root / "appdata")
 
         def run(command, cwd=root):
             result = subprocess.run(
@@ -156,6 +160,8 @@ def verify(wheel: Path):
 import json,threading,urllib.request
 from pathlib import Path
 from agent_dev.ui.setup_server import make_server
+from agent_dev.core import ui_ports
+ui_ports.TEST_BLOCK=tuple(range(19000,20000))  # never a real app's screen ports (T-182 D2)
 from agent_dev.adapters.project_setup import ProjectSetup
 root=Path.cwd();server=make_server(root,0)
 thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
@@ -169,8 +175,30 @@ for path in ('/api/setup/bootstrap','/api/studio/bootstrap'):
     except urllib.error.HTTPError as refused:
         assert refused.code==403 and json.loads(refused.read())['code']=='session_required'
 browser=urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
-with browser.open(session.launch_url(url)) as response:
-    assert response.status==200
+# What the start page's script does (T-182 D36): the page itself uses no key; its POST does, once.
+address,_,key=session.launch_url(url).partition('#k=')
+with browser.open(address) as response:
+    assert response.status==200 and response.headers.get('Set-Cookie') is None
+    start_page=response.read().decode('utf-8')
+import base64,hashlib,re
+from agent_dev.ui.shared_assets import LAUNCH_SCRIPT
+script_path,pin=re.search(r'<script src="(/launch-[0-9a-f]{16}[.]js)" integrity="sha256-([^"]+)"',start_page).groups()
+assert script_path==LAUNCH_SCRIPT
+with urllib.request.urlopen(url+script_path) as response:  # no cookie: the first tab has none
+    script=response.read()
+assert hashlib.sha256(script).hexdigest().startswith(script_path[8:24]) and base64.b64encode(hashlib.sha256(script).digest()).decode()==pin
+same_origin={'Content-Type':'application/json','Origin':url,'Sec-Fetch-Site':'same-origin','Sec-Fetch-Dest':'empty'}
+with browser.open(urllib.request.Request(url+'/launch/redeem',data=json.dumps({'key':key}).encode(),headers=same_origin)) as response:
+    tab=json.loads(response.read())['tab']
+try:  # T-182 D22: the cookie alone opens no data; the tab's key is needed too
+    browser.open(url+'/api/tasks');raise SystemExit('the cookie alone opened data')
+except urllib.error.HTTPError as refused:
+    assert refused.code==403
+browser.addheaders=[('X-DevRoster-Tab',tab)]
+try:
+    browser.open(urllib.request.Request(url+'/launch/redeem',data=json.dumps({'key':key}).encode(),headers=same_origin));raise SystemExit('a start key worked twice')
+except urllib.error.HTTPError as refused:
+    assert refused.code==403
 try:
     with browser.open(url+'/setup') as response:
         assert '프로젝트 폴더' in response.read().decode('utf-8')
@@ -193,6 +221,8 @@ print('Installed setup HTTP/profile persistence passed')
 import json,threading,urllib.request
 from pathlib import Path
 from agent_dev.ui.studio_server import make_server
+from agent_dev.core import ui_ports
+ui_ports.TEST_BLOCK=tuple(range(19000,20000))  # never a real app's screen ports (T-182 D2)
 server=make_server(Path.cwd(),0)
 thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
 url='http://127.0.0.1:'+str(server.server_port)
@@ -205,8 +235,30 @@ for path in ('/api/setup/bootstrap','/api/studio/bootstrap'):
     except urllib.error.HTTPError as refused:
         assert refused.code==403 and json.loads(refused.read())['code']=='session_required'
 browser=urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
-with browser.open(session.launch_url(url)) as response:
-    assert response.status==200
+# What the start page's script does (T-182 D36): the page itself uses no key; its POST does, once.
+address,_,key=session.launch_url(url).partition('#k=')
+with browser.open(address) as response:
+    assert response.status==200 and response.headers.get('Set-Cookie') is None
+    start_page=response.read().decode('utf-8')
+import base64,hashlib,re
+from agent_dev.ui.shared_assets import LAUNCH_SCRIPT
+script_path,pin=re.search(r'<script src="(/launch-[0-9a-f]{16}[.]js)" integrity="sha256-([^"]+)"',start_page).groups()
+assert script_path==LAUNCH_SCRIPT
+with urllib.request.urlopen(url+script_path) as response:  # no cookie: the first tab has none
+    script=response.read()
+assert hashlib.sha256(script).hexdigest().startswith(script_path[8:24]) and base64.b64encode(hashlib.sha256(script).digest()).decode()==pin
+same_origin={'Content-Type':'application/json','Origin':url,'Sec-Fetch-Site':'same-origin','Sec-Fetch-Dest':'empty'}
+with browser.open(urllib.request.Request(url+'/launch/redeem',data=json.dumps({'key':key}).encode(),headers=same_origin)) as response:
+    tab=json.loads(response.read())['tab']
+try:  # T-182 D22: the cookie alone opens no data; the tab's key is needed too
+    browser.open(url+'/api/tasks');raise SystemExit('the cookie alone opened data')
+except urllib.error.HTTPError as refused:
+    assert refused.code==403
+browser.addheaders=[('X-DevRoster-Tab',tab)]
+try:
+    browser.open(urllib.request.Request(url+'/launch/redeem',data=json.dumps({'key':key}).encode(),headers=same_origin));raise SystemExit('a start key worked twice')
+except urllib.error.HTTPError as refused:
+    assert refused.code==403
 try:
     with browser.open(url+'/studio') as response:
         assert '기획서 작성' in response.read().decode('utf-8')

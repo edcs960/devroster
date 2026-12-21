@@ -3,14 +3,32 @@
 import argparse
 import json
 import sqlite3
-import sys
 import uuid
 from dataclasses import asdict
 from pathlib import Path
 
+from agent_dev.adapters import (
+    approval_checks,
+    approval_isolation,
+    approval_prices,
+    failure_log,
+    git_trust,
+    honeytoken_command,
+    quick_fix,
+    ready_runs,
+    repository_trust,
+    resume_notes,
+    workspace_trust,
+)
 from agent_dev.adapters.cli_registry import WEB_SERVERS, register_web_servers, web_server
+from agent_dev.adapters.secrets import merged, registered_secrets, require_readable
 from agent_dev.adapters.state.sqlite.database import Database
 from agent_dev.adapters.workflow_runtime import WorkflowRuntime
+from agent_dev.application.design import DesignAssessment
+from agent_dev.core import cli_korean, ui_ports
+from agent_dev.core.cli_home import run_folder
+from agent_dev.domain import design_criteria
+from agent_dev.domain.content import content_digest, redact
 from agent_dev.domain.errors import DomainError, ErrorCode
 from agent_dev.domain.usage_policy import normalize_policy
 from agent_dev.migration.legacy import collect_sources, compare, import_sources
@@ -28,6 +46,7 @@ NAMESPACES = {
     "notification",
     "init",
     "doctor",
+    "honeytoken",
     "backup",
     "dashboard",
     "studio",
@@ -65,6 +84,7 @@ SUMMARIES = {
     "setup": "프로젝트 설정 (폴더 · AI 도구 · 검증 명령), --web으로 설정 화면",
     "init": "폴더를 DevRoster 작업 공간으로 초기화",
     "doctor": "설치 · 로그인 · 저장소 준비 상태 진단",
+    "honeytoken": "출력 미끼 확인 상태 · 켜기 · 끄기 · 미끼 값 바꾸기",
     "ai": "공통 AI 도구 설정 보기 · 저장 · 프로젝트 설정 가져오기",
     "skills": "역할별 스킬 묶음 제안 · 설치 · 동기화",
     "rules": "프로젝트 AI 규칙·스킬·훅(.ai/) 보기 · 동기화 · 훅 승인",
@@ -95,19 +115,7 @@ SUMMARIES = {
 }
 
 
-class _Parser(argparse.ArgumentParser):
-    """Korean section title and help line; subcommands inherit the class."""
-
-    def __init__(self, *args, **kwargs):
-        kwargs.setdefault("add_help", False)
-        super().__init__(*args, **kwargs)
-        self._optionals.title = "옵션"
-        self._positionals.title = "인수"
-        self.add_argument("-h", "--help", action="help", help="이 도움말 보기")
-
-    def error(self, message):
-        self.print_usage(sys.stderr)
-        self.exit(2, f"{self.prog}: {message}\n`{self.prog} --help`로 사용할 수 있는 명령을 확인하세요.\n")
+_Parser = cli_korean.Parser  # Korean titles, help line and argparse messages (T-107 D16).
 
 
 # Web screens and the messenger command are registered by the entry point (cli_registry);
@@ -215,6 +223,7 @@ def parser():
             "cancel": ["task_id"],
             "checkpoint": ["task_id"],
             "quick": ["module", "title", "source"],
+            "run-ready": ["plan_id", "digest?", "limit?"], "run-ready-stop": ["plan_id"], "run-ready-drift-checked": ["check_id"],
         },
         "feedback": {
             "add": ["task_id", "source"],
@@ -248,6 +257,7 @@ def parser():
         "upgrade": {"": []},
         "init": {"": []},
         "doctor": {"": []},
+        "honeytoken": {"status": [], "on": [], "off": [], "rotate": []},
         "dashboard": {"": []},
         "studio": {"": []},
         "setup": {"": []},
@@ -255,7 +265,7 @@ def parser():
         "messenger": {"listen": [], "status": [], "test": []},
         "skills": {"catalog": [], "suggest": [], "status": [], "sync": []},
         "rules": {"show": [], "sync": [], "check": [], "init": [], "hooks": [], "approve-hooks": ["digest"]},
-        "worktree": {"list": [], "prune": [], "cache-clear": []},
+        "worktree": {"list": [], "prune": [], "cache-clear": [], "git-check": [], "git-trust": ["digest"]},
         "ai": {"show": [], "set": ["source"], "import": []},
         "changes": {
             "bootstrap": [],
@@ -295,10 +305,15 @@ def parser():
                 )
             if (name, action) == ("skills", "sync"):
                 command.add_argument("--replace-modified", action="store_true")  # T-68 U1
+            if (name, action) == ("task", "run-ready-stop"):
+                command.add_argument("--now", action="store_true")  # before the next AI call (T-172 D41)
+            if (name, action) == ("task", "resume"):
+                command.add_argument("--note", type=Path)  # a person's note for the retry (T-176)
             command.add_argument("--root", type=Path)
             if name not in {
                 "init",
                 "doctor",
+                "honeytoken",
                 "backup",
                 "dashboard",
                 "studio",
@@ -317,6 +332,7 @@ def parser():
             if name not in {
                 "init",
                 "doctor",
+                "honeytoken",
                 "backup",
                 "dashboard",
                 "studio",
@@ -390,44 +406,44 @@ def parser():
                 mode.add_argument("--check", action="store_true")
                 mode.add_argument("--from", dest="source", type=Path)
                 mode.add_argument(
-                    "--preview-task", help="Preview model/effort selection without calling AI"
+                    "--preview-task", help="AI를 부르지 않고, 이 제목의 작업에 고를 모델·추론 강도만 미리 봅니다(작업 제목이나 설명)"
                 )
                 command.add_argument("--preview-phase", default="developer")
                 command.add_argument("--check-auth", action="store_true")
-                command.add_argument("--port", type=int)
+                command.add_argument("--port", type=int, help=PORT_HELP)
                 command.add_argument(
                     "--copy",
                     action="store_true",
-                    help="Copy imported settings to the target project without copying credentials",
+                    help="가져온 설정을 대상 프로젝트에 복사합니다. 인증 정보는 복사하지 않습니다.",
                 )
             if name in {"dashboard", "studio"}:
-                command.add_argument("--port", type=int)
+                command.add_argument("--port", type=int, help=PORT_HELP)
             if name == "ai" and action == "set":
                 command.add_argument(
                     "--expected-revision",
                     type=int,
-                    help="AI tools revision this file was based on (default: the latest)",
+                    help="이 파일이 바탕으로 한 AI 도구 설정 리비전(기본: 최신)",
                 )
             if name == "settings":
                 command.add_argument(
                     "--scope",
                     choices=["workspace", "management"],
-                    help="plan: move this workspace's settings or the whole management folder",
+                    help="plan: 이 작업 공간의 설정만 옮길지, 관리 폴더 전체를 옮길지",
                 )
                 command.add_argument(
                     "--action",
                     dest="recover_action",
                     choices=["resume", "rollback"],
-                    help="recover: finish an interrupted move or reverse it when still safe",
+                    help="recover: 중단된 이동을 마저 끝내거나(resume), 아직 안전하면 되돌림(rollback)",
                 )
                 command.add_argument(
                     "--expected-revision",
                     type=int,
-                    help="apply: registry revision seen by the plan (default: the plan's)",
+                    help="apply: 계획이 본 등록 정보 리비전(기본: 계획의 값)",
                 )
             if name == "changes":
                 if action in {"preview", "propose"}:
-                    command.add_argument("--selection", type=Path, help="Structured preview selection JSON, including handoff tasks and impact decisions")
+                    command.add_argument("--selection", type=Path, help="미리보기 선택 JSON 파일(넘길 작업과 영향 판단 포함)")
                     command.add_argument("--new-studio-id", default="")
                 if action in {"bootstrap", "query", "detail", "apply", "reject"}:
                     command.add_argument("--project-id", default="")
@@ -456,9 +472,9 @@ def read_json(path):
 
 
 def rollback_drill(runtime):
-    import tempfile
-
-    with tempfile.TemporaryDirectory() as folder:
+    # The export and restored copy hold the whole workspace: in DevRoster's CLI folder, not the
+    # temporary one a role may read or write (T-159).
+    with run_folder("rollback-drill") as folder:
         export = Path(folder) / "backup.db"
         restored = Path(folder) / "restore.db"
         operations = Operations(runtime.store)
@@ -477,6 +493,7 @@ def rollback_drill(runtime):
         return {"passed": equal, "tables": len(tables)}
 
 
+PORT_HELP = f"화면 서버 포트({ui_ports.RANGE} 중, 기본: 저장된 포트)"
 WIKI_ACTIONS = {"propose", "revise", "approve", "reject", "retire", "list", "render"}
 
 
@@ -487,7 +504,10 @@ def wiki_knowledge(wiki, args, workspace):
         try:
             entries = json.loads((workspace / args.source).read_text(encoding="utf-8"))
         except (OSError, ValueError) as error:
-            raise DomainError(ErrorCode.INVALID_INPUT, f"Unreadable knowledge file: {error}")
+            raise DomainError(
+                ErrorCode.INVALID_INPUT,
+                failure_log.public_text(error, subject=f"지식 파일({args.source})", what="wiki knowledge file", root=workspace),
+            ) from error
         if action == "propose":
             return {"proposed": wiki.propose(args.project_id, entries)}
         return wiki.revise(args.project_id, args.item_id, entries)
@@ -495,7 +515,7 @@ def wiki_knowledge(wiki, args, workspace):
         try:
             revision = int(args.revision)
         except ValueError:
-            raise DomainError(ErrorCode.INVALID_INPUT, "Revision must be a number.")
+            raise DomainError(ErrorCode.INVALID_INPUT, "리비전은 숫자여야 합니다(revision). 위키 항목의 리비전 번호를 넣으세요(예: knowledge approve P L01 1).")
         method = wiki.approve if action == "approve" else wiki.reject
         return method(args.project_id, args.item_id, revision, args.actor)
     if action == "retire":
@@ -520,7 +540,8 @@ def _rules(root, action, args=None):
         if action == "approve-hooks":
             # The digest printed by `rules hooks`: approving means "exactly what I reviewed".
             ai_hooks.approve(config, target, getattr(args, "digest", ""))
-        return ai_hooks.overview(target, config)
+        shown = ai_hooks.overview(target, config)
+        return {**shown, "reason": shown["error"]} if shown["error"] else shown
     if action == "show":
         return ai_rules.overview(target)
     result = ai_rules.sync(target, check=action == "check")
@@ -536,14 +557,14 @@ def _rules(root, action, args=None):
 
 # Commands that actually preview with --dry-run. Every other command would run for real.
 DRY_RUN_COMMANDS = frozenset(
-    {("refactor", "migrate"), ("refactor", "retention"), ("task", "publish"), ("skills", "sync")}
+    {("refactor", "migrate"), ("refactor", "retention"), ("task", "publish"), ("skills", "sync"), ("task", "run-ready")}
 )
 
 
 def dispatch(args):
+    if args.namespace == "honeytoken":  # app-wide: no project settings, secrets or database
+        return honeytoken_command.run(args)
     root = args.root.resolve()
-    from agent_dev.adapters.secrets import registered_secrets
-
     secrets = registered_secrets(root)
     data = args.data or root / "data"
     from agent_dev.adapters.workflow_runtime import project_root
@@ -602,7 +623,7 @@ def dispatch(args):
         from agent_dev.adapters.upgrades import recover, upgrade
 
         if args.recover and args.apply:
-            raise DomainError(ErrorCode.INVALID_INPUT, "Choose --recover or --apply.")
+            raise DomainError(ErrorCode.INVALID_INPUT, "--recover와 --apply는 함께 쓸 수 없습니다. 둘 중 하나만 고르세요.")
         return (
             recover(root) if args.recover else upgrade(root, apply=args.apply, backup=args.backup)
         )
@@ -631,17 +652,11 @@ def dispatch(args):
     if namespace == "studio":
         from agent_dev.adapters.project_setup import ProjectSetup
 
-        return web_server("studio")(
-            root,
-            args.port if args.port is not None else ProjectSetup(root).read()["ports"]["studio"],
-        )
+        return ui_ports.open_screen(web_server("studio"), root, args.port, ProjectSetup(root).read, "studio")
     if namespace == "dashboard":
         from agent_dev.adapters.project_setup import ProjectSetup
 
-        return web_server("dashboard")(
-            root,
-            args.port if args.port is not None else ProjectSetup(root).read()["ports"]["dashboard"],
-        )
+        return ui_ports.open_screen(web_server("dashboard"), root, args.port, ProjectSetup(root).read, "dashboard")
     if namespace == "task" and action in {"list", "explain", "show", "usage"}:
         from agent_dev.adapters.task_queries import TaskQueries
 
@@ -676,12 +691,14 @@ def dispatch(args):
         # No connection, schema migration, output directory or backup in dry-run.
         return import_sources(None, sources, dry_run=True)
     if namespace == "refactor" and action == "compare" and not db.exists():
-        raise DomainError(ErrorCode.INVALID_INPUT, "No shadow database. Run migrate first.")
+        raise DomainError(ErrorCode.INVALID_INPUT, "비교할 새 저장소(shadow DB)가 없습니다. refactor migrate를 먼저 실행하세요.")
     runtime = WorkflowRuntime(root, db)
     store, governance = runtime.store, runtime.governance
     if namespace == "worktree":
         from agent_dev.adapters.worktrees import cleanup, clear_sandbox_cache
 
+        if action in ("git-check", "git-trust"):  # T-160 D2: the shared Git settings DevRoster trusts
+            return git_trust.show() if action == "git-check" else git_trust.trust(args.digest)
         if action == "cache-clear":  # the isolation cache (T-108): previews unless --apply is given
             return clear_sandbox_cache(store, runtime.root, apply=args.apply)  # the commands' own key (legacy layouts)
         # list never changes anything; prune previews unless --apply is given.
@@ -726,15 +743,15 @@ def dispatch(args):
         if action == "configure":
             modes = {"off", "shadow", "dual-write", "read", "execute", "publish", "legacy-readonly"}
             if args.mode not in modes:
-                raise DomainError(ErrorCode.INVALID_INPUT, "Unknown migration mode.")
+                raise DomainError(ErrorCode.INVALID_INPUT, "알 수 없는 이전 모드입니다. off·shadow·dual-write·read·execute·publish·legacy-readonly 중에서 고르세요.")
             if args.mode not in {"off", "shadow"} and not compare(store, sources)["zero_diff"]:
                 raise DomainError(
-                    ErrorCode.POLICY_VIOLATION, "Migration comparison must be zero-diff."
+                    ErrorCode.POLICY_VIOLATION, "옛 저장소와 새 저장소의 비교 결과가 다릅니다. refactor compare로 차이를 확인하고 원인을 고친 뒤 다시 시도하세요."
                 )
             if args.mode == "legacy-readonly" and not operations.retirement_ready():
                 raise DomainError(
                     ErrorCode.APPROVAL_REQUIRED,
-                    "Two distinct tagged releases and rollback drills required.",
+                    "옛 저장소를 읽기 전용으로 돌리려면 서로 다른 커밋을 가리키는 릴리스 태그 두 개에서 비교와 되돌리기가 성공한 기록이 필요합니다. 두 태그에서 refactor observe-release를 실행한 뒤 다시 시도하세요.",
                 )
             flags = {
                 "read": args.mode in {"read", "execute", "publish", "legacy-readonly"},
@@ -780,7 +797,7 @@ def dispatch(args):
         if action == "profile":
             row = store.db.rows("SELECT version FROM projects WHERE id=?", (args.project_id,))
             if not row:
-                raise DomainError(ErrorCode.INVALID_INPUT, "Unknown project; register it first.")
+                raise DomainError(ErrorCode.INVALID_INPUT, "등록되지 않은 프로젝트입니다. project register로 먼저 등록하세요.")
             version = store.revise_profile(args.project_id, profile, row[0]["version"])
             return {
                 "project_id": args.project_id,
@@ -790,10 +807,11 @@ def dispatch(args):
         return store.db.rows("SELECT * FROM projects WHERE id=?", (args.project_id,))
     if namespace == "design":
         if action == "refine":
-            from agent_dev.application.design import DesignAssessment
-
-            content = Path(args.source).read_text(encoding="utf-8")
-            assessment = DesignAssessment().assess(content)
+            # T-173: criteria are cut, so mask the whole text first with the complete list.
+            store.secrets = merged(store.secrets, require_readable(root))
+            with open(args.source, encoding="utf-8", newline="") as source:  # line ends as written
+                content = design_criteria.masked(source.read(), tuple(store.secrets))
+            assessment = DesignAssessment().assess(content, store.secrets)
             version = store.design(args.project_id, args.design_id, content)
             return {
                 "design_id": args.design_id,
@@ -802,6 +820,7 @@ def dispatch(args):
                 "sufficient": assessment.sufficient,
                 "missing": assessment.missing,
                 "question": assessment.question,
+                "criteria": list(assessment.criteria),
             }
         return {
             "approval_id": store.approve("design", args.design_id, int(args.version), args.actor)
@@ -818,27 +837,26 @@ def dispatch(args):
             return {"plan_id": args.plan_id, "state": "approval_pending"}
         plan = store.db.rows("SELECT * FROM task_plans WHERE id=?", (args.plan_id,))
         if not plan:
-            raise DomainError(ErrorCode.INVALID_INPUT, "Unknown plan.")
-        store.approve("plan", args.plan_id, plan[0]["version"], args.actor)
-        ids = [
-            r["id"] for r in store.db.rows("SELECT id FROM tasks WHERE plan_id=?", (args.plan_id,))
-        ]
-        snapshots = {
-            task_id: store.create_snapshot(task_id, runtime.resolve_snapshot(task_id))
-            for task_id in ids
-        }
+            raise DomainError(ErrorCode.INVALID_INPUT, "없는 계획입니다. 계획 ID를 확인하세요.")
+        # T-173: refuse before the approval is stored, whether or not snapshots exist; checked in the snapshot's settings folder.
+        workspace_trust.require(runtime.root, "작업 승인")
+        with runtime.safety.lease("plan-approval:" + args.plan_id):  # T-201 D3: one approval of a plan at a time
+            pinned = approval_isolation.confirmed(store, runtime.root, args)  # web: its basis read again, one mask list
+            masks = approval_checks.snapshot_masks(store, runtime.root, args.plan_id, None if pinned is None else store.secrets)  # T-192
+            store.approve("plan", args.plan_id, plan[0]["version"], args.actor)
+            rows = store.db.rows("SELECT id, snapshot_id FROM tasks WHERE plan_id=?", (args.plan_id,))  # after: a handoff draft's tasks are made by the approval
+            ids = [r["id"] for r in rows]
+            snapshots = approval_isolation.snapshots(store, runtime, rows, pinned, masks)
         # D-03: approval goes ahead; an API model without a price is only reported.
-        from agent_dev.adapters import approval_prices, repository_trust
-
         return approval_prices.with_sandbox(repository_trust.annotate(approval_prices.annotate(
             {"plan_id": args.plan_id, "snapshots": snapshots}, approval_prices.approved(store, ids)
         ), repository_trust.approved_warning(store, ids)), store, ids)  # fmt: skip
     if namespace == "task":
+        if (ready := ready_runs.dispatch(runtime, args, root)) is not None:  # T-172, and D16's refusal
+            return ready
         if action == "show":
             return asdict(store.task(args.task_id))
         if action == "quick":
-            from agent_dev.adapters import quick_fix
-
             description = Path(args.source).read_text(encoding="utf-8")
             if args.dry_run:
                 plan = quick_fix.preview(store, args.module, args.title, description, args.project)
@@ -846,16 +864,13 @@ def dispatch(args):
             from agent_dev.adapters.preparation import require_ai
 
             require_ai(root)  # Refuse before anything is created when AI runs are not allowed.
-            from agent_dev.adapters.secrets import require_readable
-
-            require_readable(root)  # D-20: refuse before the task (and its masked text) is created
-            created = quick_fix.create(runtime, args.module, args.title, description, args.actor, args.project)
-            from agent_dev.adapters import approval_prices
-
+            # Trust, then the complete list (D-20): both before the task (and its masked text) is created.
+            created = quick_fix.create(
+                runtime, args.module, args.title, description, args.actor, args.project,
+                confirmed=getattr(args, "_confirmed_basis", None),
+            )  # fmt: skip
             # D-03: reported, never blocking.
             created = approval_prices.annotate(created, approval_prices.approved(store, [created["task_id"]]))
-            from agent_dev.adapters import repository_trust
-
             created = repository_trust.annotate(created, repository_trust.approved_warning(store, [created["task_id"]]))
             created = approval_prices.with_sandbox(created, store, [created["task_id"]])  # T-103: reported only
             request_id = args.request_id or uuid.uuid4().hex
@@ -868,14 +883,15 @@ def dispatch(args):
             )
             return dict(created, run=run)
         if action in {"run", "resume", "verify"}:
-            return runtime.execute(
+            note = resume_notes.apply_from_cli(runtime, args) if action == "resume" else {}
+            return dict(runtime.execute(
                 args.task_id,
                 args.request_id or uuid.uuid4().hex,
                 verify=action == "verify",
                 tools=__import__("agent_dev.adapters.integrations", fromlist=["Integrations"])
                 .Integrations(root)
                 .call,
-            )
+            ), **note)
         if action == "checkpoint":
             with runtime.safety.lease(f"task:{args.task_id}") as lease:
                 return {"path": runtime.artifacts.checkpoint(args.task_id, lease)}
@@ -953,7 +969,7 @@ def dispatch(args):
             (args.project_id,),
         )
         if not rows:
-            raise DomainError(ErrorCode.INVALID_INPUT, "Unknown notification project.")
+            raise DomainError(ErrorCode.INVALID_INPUT, "알림을 보낼 프로젝트가 등록되지 않았습니다. 프로젝트 ID를 확인하세요.")
         policy = json.loads(rows[0]["content_json"]).get("notification", {})
         if not args.apply:
             return {
@@ -962,7 +978,6 @@ def dispatch(args):
                     "SELECT COUNT(*) AS n FROM notification_outbox WHERE state='pending'"
                 )[0]["n"],
             }
-        from agent_dev.adapters import workspace_trust
         from agent_dev.adapters.notifications import DiscordOutboxSender
         from agent_dev.adapters.tool_gateway import ToolGateway
 
@@ -980,10 +995,8 @@ def dispatch(args):
             or channel not in connection.allowlist
         ):
             raise DomainError(
-                ErrorCode.POLICY_VIOLATION, "Notification connection and channel grant required."
+                ErrorCode.POLICY_VIOLATION, "알림 연결이나 채널 허용이 없습니다. 외부 도구 연결에서 알림 발송 권한과 이 채널을 허용하고, 연결 상태를 확인하세요."
             )
-        from agent_dev.adapters.secrets import require_readable
-
         # D-20: events recorded while a value was unreadable were masked with a short list;
         # mask again with the complete one, or send nothing.
         sender = DiscordOutboxSender(channel, connection.credential_ref, masks=require_readable(root))
@@ -994,6 +1007,7 @@ def dispatch(args):
                 "ToolCall",
                 "ToolRegistered",
                 "ToolGrantIssued",
+                "ResumeNoteApplied",  # outbox keeps no note either (T-176)
             }:
                 sender(key, payload)
 
@@ -1045,7 +1059,7 @@ def dispatch(args):
             return rc.reject(cdb, {"project_id": args.project_id, "change_id": args.change_id, "expected_version": int(args.expected_version), "reason": args.reason, "actor": args.actor})
         if action == "guard":
             return rc.execution_guard(cdb, args.task_id)
-    raise DomainError(ErrorCode.INVALID_INPUT, "Unknown command.")
+    raise DomainError(ErrorCode.INVALID_INPUT, "알 수 없는 명령입니다. devroster --help로 명령 목록을 확인하세요.")
 
 
 def main(arguments):
@@ -1070,9 +1084,9 @@ def execute(arguments):
         ):
             raise DomainError(
                 ErrorCode.INVALID_INPUT,
-                f"`{args.namespace} {args.action}` cannot preview with --dry-run"
-                + (" together with --apply" if getattr(args, "apply", False) else "")
-                + "; nothing was changed.",
+                f"`{args.namespace} {args.action}`은(는) --dry-run"
+                + ("을 --apply와 함께" if getattr(args, "apply", False) else "으로")
+                + " 미리 볼 수 없어 아무것도 바꾸지 않았습니다. --dry-run을 빼고 다시 실행하세요.",
             )
         from agent_dev.adapters.workspace import configuration_root, default_root, discover
 
@@ -1080,12 +1094,12 @@ def execute(arguments):
             discover() or Path.cwd()
             if args.namespace == "setup"
             else Path.cwd()
-            if args.namespace == "init"
+            if args.namespace in {"init", "honeytoken"}  # honeytoken: app-wide, no project read
             else default_root()
         )
 
         args.root = Path(args.root or selected_root).expanduser().resolve()
-        if args.namespace != "init":
+        if args.namespace not in {"init", "honeytoken"}:
             args.root = configuration_root(args.root)
         mutating = (
             args.namespace in {"project", "design", "plan", "task", "feedback", "tool", "knowledge"}
@@ -1093,8 +1107,6 @@ def execute(arguments):
             and not args.dry_run
         )
         if mutating:
-            from agent_dev.domain.content import content_digest
-
             request = {
                 key: str(value) if isinstance(value, Path) else value
                 for key, value in vars(args).items()
@@ -1104,6 +1116,9 @@ def execute(arguments):
                 value = getattr(args, field, None)
                 if value and Path(value).is_file():
                     request[field + "_digest"] = content_digest(Path(value).read_bytes())
+            request = ready_runs.outer_request(args, request)  # T-172: the resume command's key
+            if getattr(args, "note", None):  # read once, checked as opened (not whole, T-176)
+                args.note_text, request["note_digest"] = resume_notes.read_note_file(args.note)
             runtime = WorkflowRuntime(args.root, args.db)
             result = runtime.safety.command(
                 f"{args.namespace}:{args.action}:{request_id}", request, lambda: dispatch(args)
@@ -1161,10 +1176,9 @@ def execute(arguments):
             },
         }
         rejected = True
-    from agent_dev.adapters.secrets import registered_secrets
     from agent_dev.adapters.workspace import default_root
-    from agent_dev.domain.content import redact
 
     # A rejection before root resolution (e.g. --dry-run on run/resume) has no root yet.
-    envelope = redact(envelope, registered_secrets(args.root or default_root()))
+    app_wide = args.namespace == "honeytoken"  # shows no project value; needs no project to read
+    envelope = redact(envelope, () if app_wide else registered_secrets(args.root or default_root()))
     return args, envelope, rejected

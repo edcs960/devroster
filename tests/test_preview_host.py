@@ -8,20 +8,33 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from pathlib import Path
 
 import pytest
-from process_helpers import marked, namespaced, wait_gone, wait_unmarked
+from conftest import NodeSession, browser_timeout
+from process_helpers import (
+    marked,
+    namespaced,
+    wait_gone,
+    wait_unmarked,
+)
+from screen_port_checks import refuses_screens
 
-from agent_dev.adapters import preview_host
+from agent_dev.adapters import preview_capture, preview_host
 from agent_dev.adapters.workflow_runtime import WorkflowRuntime
-from agent_dev.domain.errors import DomainError
+from agent_dev.domain.errors import DomainError, ErrorCode
 from agent_dev.ui.local_web import make_server
 from agent_dev.ui.review_server import ReviewWeb
 
 APP = r'''
 import http.server, os, subprocess, sys
 port, pidfile = int(sys.argv[1]), sys.argv[2]
-child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)", pidfile])  # pidfile: a marker
+# The child is a 600 s sleep, or with argv[3] "--follow" it waits on a pipe from this app and so
+# ends as soon as the app does (a test that starts the app itself has nothing that owns the child).
+if sys.argv[3:] == ["--follow"]:
+    child = subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()", pidfile], stdin=subprocess.PIPE)
+else:
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)", pidfile])  # pidfile: a marker
 open(pidfile, "w").write(f"{os.getpid()} {child.pid}")
 PAGE = b"""<!doctype html><html><body><h1 data-testid="title">Preview fixture</h1>
 <button data-testid="save">Save</button><input type="password" value="hunter2-value" aria-label="pw">
@@ -77,7 +90,12 @@ def git(root, *args):
 
 
 @pytest.fixture
-def preview(tmp_path, tmp_path_factory):
+def extra_services():
+    return []  # registered as they are (a snapshot approved before a rule existed)
+
+
+@pytest.fixture
+def preview(tmp_path, tmp_path_factory, extra_services):
     source = tmp_path / "source"
     (source / "src").mkdir(parents=True)
     (source / "src/app.py").write_text("x = 1\n", encoding="utf-8")
@@ -91,6 +109,7 @@ def preview(tmp_path, tmp_path_factory):
     services = [
         {"id": "web", "module": "source", "argv": [sys.executable, str(app), str(port), str(pidfile)], "port": port, "readiness_path": "/health", "startup_timeout": 20},
         {"id": "moved", "module": "source", "argv": [sys.executable, str(app), str(port), str(pidfile)], "port": port, "readiness_path": "/redirect", "startup_timeout": 5},
+        *extra_services,
     ]
     root = tmp_path / "app"
     (root / "config").mkdir(parents=True)
@@ -195,18 +214,25 @@ def test_lease_expiry_ends_owned_process(preview):
 
 def test_connect_never_owns_and_occupied_port_blocks_launch(preview):
     p = preview
-    own = subprocess.Popen([sys.executable, str(p["app"]), str(p["port"]), str(p["pidfile"])])
+    # Started here, not by the preview: nothing owns the app's child, so it follows the app (T-106).
+    own = subprocess.Popen([sys.executable, str(p["app"]), str(p["port"]), str(p["pidfile"]), "--follow"])
     p["started"].append(own)
-    deadline = time.time() + 10
-    while time.time() < deadline and not p["pidfile"].exists():
-        time.sleep(0.1)
-    time.sleep(0.5)
-    status, result = prepare_and_start(p, "launch")
-    assert status == 400 and "사용 중" in result["error"]
-    status, session = prepare_and_start(p, "connect")
-    assert status == 200 and session["owned"] is False
-    call(p["server"], "/api/review/preview-stop", {"task": "T", "session_id": session["session_id"]}, p["web"].token)
-    assert own.poll() is None
+    try:
+        deadline = time.time() + 10
+        while time.time() < deadline and not p["pidfile"].exists():
+            time.sleep(0.1)
+        time.sleep(0.5)
+        status, result = prepare_and_start(p, "launch")
+        assert status == 400 and "사용 중" in result["error"]
+        status, session = prepare_and_start(p, "connect")
+        assert status == 200 and session["owned"] is False
+        call(p["server"], "/api/review/preview-stop", {"task": "T", "session_id": session["session_id"]}, p["web"].token)
+        assert own.poll() is None
+    finally:
+        own.kill()
+        own.wait()
+        if p["pidfile"].exists():
+            assert wait_gone([pids(p)[1]]), "시험 앱의 자식 프로세스가 앱이 끝난 뒤에도 남음"
 
 
 def test_redirecting_readiness_and_stale_confirmation_are_rejected(preview):
@@ -233,6 +259,25 @@ def test_capture_without_browser_reports_unavailable(preview, monkeypatch):
     _, session = prepare_and_start(p, "launch")
     status, result = call(p["server"], "/api/review/preview-capture", {"task": "T", "session_id": session["session_id"], "generation": session["generation"]}, p["web"].token)
     assert status == 200 and result["available"] is False and "자동 설치" in result["reason"]
+
+
+def test_capture_tools_in_the_worktree_are_refused_with_the_reason(preview, monkeypatch):
+    """T-194 U6: through the real verdict, a Playwright module in the task's worktree (written by the
+    isolated code) is refused; the screen and the capture give the same reason."""
+    p = preview
+    worktree = Path(p["runtime"].store.snapshot("T")["resolved"]["repositories"]["source"]["worktree"])
+    module = worktree / "node_modules" / "playwright"
+    module.mkdir(parents=True)
+    browser = p["app"].parent / "chrome"
+    browser.write_text("", encoding="utf-8")
+    monkeypatch.setenv("DEVROSTER_PLAYWRIGHT_MODULE", str(module))
+    monkeypatch.setenv("DEVROSTER_BROWSER_EXECUTABLE", str(browser))
+    _, session = prepare_and_start(p, "launch")
+    status, result = call(p["server"], "/api/review/preview-capture", {"task": "T", "session_id": session["session_id"], "generation": session["generation"]}, p["web"].token)
+    assert status == 200 and result["available"] is False and result["reason"] == preview_capture.TEXT["module_place"]
+    _, data = call(p["server"], "/api/review/preview?task=T")
+    assert data["browser_available"] is False and data["browser_reason"] == preview_capture.TEXT["module_place"]
+    call(p["server"], "/api/review/preview-stop", {"task": "T", "session_id": session["session_id"]}, p["web"].token)
 
 
 def test_get_routes_do_not_write_and_posts_need_token(preview):
@@ -438,7 +483,7 @@ def test_the_review_screen_shows_console_errors_as_text(preview):
         result = subprocess.run(
             ["node", str(Path(__file__).with_name("preview_console_browser.cjs")), module, executable,
              f"http://127.0.0.1:{p['server'].server_port}"],
-            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120, check=False,
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=browser_timeout(120), check=False,
         )  # fmt: skip
         assert result.returncode == 0, result.stdout + result.stderr
     finally:
@@ -616,27 +661,22 @@ def test_the_review_screen_offers_a_restart_after_an_idle_end(preview, monkeypat
     status, session = prepare_and_start(p, "launch")
     assert status == 200
     script = Path(__file__).with_name("preview_idle_browser.cjs")
-    node = subprocess.Popen(["node", str(script), module, executable, f"http://127.0.0.1:{p['server'].server_port}"],
-                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                            text=True, encoding="utf-8", errors="replace")  # fmt: skip
+    node = NodeSession(["node", str(script), module, executable, f"http://127.0.0.1:{p['server'].server_port}"])
     try:
-        assert node.stdout.readline().strip() == "ready", node.stderr.read()
+        node.expect("ready")
         clock[0] += 1800
         owned = preview_host._claim(session["session_id"], idle_only=True)  # an idle end, held mid-way
         assert owned is not None
-        node.stdin.write("go\n")
-        node.stdin.flush()
+        node.send("go")
         try:
-            assert node.stdout.readline().strip() == "ending", node.stderr.read()
+            node.expect("ending")
         finally:
             preview_host._end(session["session_id"], owned, record=True, reason="idle")
-        node.stdin.write("done\n")
-        node.stdin.flush()
-        out, err = node.communicate(timeout=120)
-        assert node.returncode == 0, out + err
+        node.send("done")
+        code, out, err = node.finish()
+        assert code == 0, out + err
     finally:
-        if node.poll() is None:
-            node.kill()
+        node.close()
         call(p["server"], "/api/review/preview-stop", {"task": "T", "session_id": session["session_id"]}, p["web"].token)
 
 
@@ -649,8 +689,10 @@ def test_a_launched_service_says_what_its_isolation_left_out_masked(preview, mon
     real = gate_sandbox.wrap
     note = NOTE_WIDE_LINK.format(name="~/.ssh/hidden-key-name")
     many = [note] + [f"참고 {i}" for i in range(11)]  # every note kept when read back (no cut at ten)
+    specs = []
 
     def wrap(command, spec, *, env, cwd):
+        specs.append(spec)
         made = real(command, spec, env=env, cwd=cwd)
         return gate_sandbox.Wrapped(made.argv, dict(made.isolation, notes=many))
 
@@ -660,11 +702,117 @@ def test_a_launched_service_says_what_its_isolation_left_out_masked(preview, mon
     status, session = prepare_and_start(p, "launch")
     masked = [n.replace("hidden-key-name", "[가림]") for n in many]
     assert status == 200 and session["isolation_notes"] == masked, session
+    assert len(specs) == 1 and specs[0].network
+    refuses_screens(specs[0])  # T-182 D24
     rows = p["runtime"].store.db.rows("SELECT payload_json FROM events WHERE aggregate_id='T' AND kind='PreviewStarted'")
     assert json.loads(rows[-1]["payload_json"])["isolation_notes"]
     status, data = call(p["server"], "/api/review/preview?task=T", None, p["web"].token)
     shown = next(s for s in data["sessions"] if s["id"] == session["session_id"])
     assert status == 200 and shown["isolation_notes"] == masked and "hidden-key-name" not in json.dumps(data)
+    call(p["server"], "/api/review/preview-stop", {"task": "T", "session_id": session["session_id"]}, p["web"].token)
+
+
+def test_a_service_refused_for_a_file_linked_outside_starts_once_it_is_gone(preview):
+    """T-206: nothing starts, and the lease is let go: the next start is not told one is running."""
+    from agent_dev.adapters import gate_sandbox
+
+    if gate_sandbox.available()[0] is None:
+        pytest.skip("this machine runs the preview without isolation")
+    p = preview
+    worktree = Path(p["runtime"].store.snapshot("T")["resolved"]["repositories"]["source"]["worktree"])
+    original = p["app"].parent / "original"
+    original.write_text("ORIGINAL", encoding="utf-8")
+    os.link(original, worktree / "linked")
+    status, refused = prepare_and_start(p, "launch")
+    assert status != 200 and "밖에도 이름이 있는 파일 1개" in json.dumps(refused, ensure_ascii=False), refused
+    assert not p["pidfile"].exists()
+    (worktree / "linked").unlink()
+    status, session = prepare_and_start(p, "launch")
+    assert status == 200, session
+    call(p["server"], "/api/review/preview-stop", {"task": "T", "session_id": session["session_id"]}, p["web"].token)
+
+
+def test_the_lease_is_kept_while_the_isolation_is_prepared(preview, monkeypatch):
+    """T-206: looking through a large worktree can take longer than the lease lives."""
+    from agent_dev.adapters import gate_sandbox
+    from agent_dev.adapters.state.sqlite.safety import ExecutionSafety
+
+    p, real, conflicts = preview, gate_sandbox.wrap, []
+    monkeypatch.setattr(preview_host, "LEASE_TTL", 1.5)
+
+    def slow(*args, **more):
+        until = time.monotonic() + 3
+        while time.monotonic() < until:
+            with pytest.raises(DomainError) as taken:
+                ExecutionSafety(p["runtime"].store).acquire("preview:T:web", "another", 30)
+            conflicts.append(taken.value.code)
+            time.sleep(0.1)
+        return real(*args, **more)
+
+    monkeypatch.setattr(gate_sandbox, "wrap", slow)
+    status, session = prepare_and_start(p, "launch")
+    assert status == 200 and set(conflicts) == {ErrorCode.LEASE_CONFLICT}, session
+    call(p["server"], "/api/review/preview-stop", {"task": "T", "session_id": session["session_id"]}, p["web"].token)
+
+
+def test_whatever_stops_a_start_lets_the_cache_and_the_lease_go(preview, monkeypatch):
+    """T-206: the state DB failing just before the process starts leaves nothing held."""
+    import sqlite3
+
+    from agent_dev.adapters import gate_sandbox
+    from agent_dev.adapters.state.sqlite.safety import ExecutionSafety
+
+    p, real, released = preview, gate_sandbox.wrap, []
+
+    class Held:
+        fds, fd = (), -1
+
+        def release(self):
+            released.append("cache")
+
+        def __getattr__(self, name):
+            return getattr(self.made, name)
+
+    def wrap(*args, **more):
+        held = Held()
+        held.made = real(*args, **more)
+        held.made.release()
+        monkeypatch.setattr(ExecutionSafety, "heartbeat", fail)
+        monkeypatch.setattr(ExecutionSafety, "release", fail)
+        return held
+
+    def fail(self, *args):
+        released.append("asked")
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(gate_sandbox, "wrap", wrap)
+    status, _ = prepare_and_start(p, "launch")
+    assert status != 200 and released == ["asked", "asked", "cache"]
+    assert not p["pidfile"].exists()
+
+
+def test_a_lease_thread_that_cannot_start_lets_the_lease_go(preview, monkeypatch):
+    """T-206: it starts before the isolation is prepared; the next start goes through."""
+    import http.client
+    import threading
+
+    from agent_dev.adapters import gate_sandbox
+
+    p, real, start, made = preview, gate_sandbox.wrap, threading.Thread.start, []
+    monkeypatch.setattr(gate_sandbox, "wrap", lambda *a, **k: made.append(real(*a, **k)) or made[-1])
+
+    def refuse(thread):
+        if getattr(getattr(thread, "_target", None), "__name__", "") == "_heartbeat":
+            raise RuntimeError("can't start new thread")
+        start(thread)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(threading.Thread, "start", refuse)
+        with pytest.raises(http.client.RemoteDisconnected):  # not an error the screen server answers
+            prepare_and_start(p, "launch")
+        assert not made and not p["pidfile"].exists()
+    status, session = prepare_and_start(p, "launch")
+    assert status == 200, session
     call(p["server"], "/api/review/preview-stop", {"task": "T", "session_id": session["session_id"]}, p["web"].token)
 
 
@@ -687,3 +835,24 @@ def test_a_launched_service_holds_the_project_cache_until_it_is_gone(preview, mo
     while held.fd >= 0:
         assert time.time() < deadline, "the cache stayed held after the service ended"
         time.sleep(0.05)
+
+
+OLD_SCREEN = [{"id": "old", "module": "source", "argv": [sys.executable, "-c", "pass"], "port": 11761,
+               "readiness_path": "/", "startup_timeout": 5}]  # fmt: skip
+
+
+@pytest.mark.parametrize("extra_services", [OLD_SCREEN])
+def test_an_old_snapshot_with_a_screen_port_still_reads_and_stops_but_never_starts_it(preview, extra_services):
+    """T-182 D11: approved before the screen ports were reserved, the snapshot is still read and its
+    other sessions stop; the service on a screen port is refused before anything connects."""
+    p = preview
+    status, data = call(p["server"], "/api/review/preview?task=T", None, p["web"].token)
+    assert status == 200 and [s["id"] for s in data["services"]] == ["web", "moved", "old"], data
+    for path, payload in (("preview-prepare", {"task": "T", "service": "old"}),
+                          ("preview-start", {"task": "T", "service": "old", "mode": "connect", "confirm_digest": "x"})):  # fmt: skip
+        status, body = call(p["server"], f"/api/review/{path}", payload, p["web"].token)
+        assert status == 400 and "DevRoster 화면" in json.dumps(body, ensure_ascii=False), (path, body)
+    status, session = prepare_and_start(p, "launch")
+    assert status == 200, session
+    status, _ = call(p["server"], "/api/review/preview-stop", {"task": "T", "session_id": session["session_id"]}, p["web"].token)
+    assert status == 200

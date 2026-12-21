@@ -25,6 +25,9 @@ import sys
 import time
 from pathlib import Path
 
+if sys.platform != "win32":
+    import resource
+
 try:
     from agent_dev.adapters import sandbox_cache_use
     from agent_dev.adapters.process_group import (
@@ -120,12 +123,22 @@ def _drop_record(path):
             Path(path).unlink()
 
 
+def _detach_stdio():
+    null = os.open(os.devnull, os.O_RDWR)
+    try:
+        for fd in (0, 1, 2):
+            os.dup2(null, fd)
+    finally:
+        os.close(null)
+
+
 def cpu_limit(seconds):
     """preexec_fn setting RLIMIT_CPU for the command (inherited by its children; T-60, D-10).
 
     Kept within an existing hard limit so a parent that already limits CPU time never makes the
     command fail to start. This supervisor is single-threaded, so preexec_fn is safe here."""
-    import resource
+    if sys.platform == "win32":
+        raise OSError("RLIMIT_CPU is not available on Windows")
 
     def apply():
         _, hard = resource.getrlimit(resource.RLIMIT_CPU)
@@ -146,6 +159,9 @@ def main():
     parser.add_argument("--record")
     parser.add_argument("--cpu-seconds", type=int)
     parser.add_argument("--keep-lock")  # the isolation cache's use lock, taken again for the command (T-111)
+    # An MCP server talks over the pipes it inherits (T-125): the supervisor lets its own copies go
+    # once the server has them, so the client sees the server's EOF and a closed stdin at once.
+    parser.add_argument("--detach-stdio", action="store_true")
     parser.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     lease = [args.db, args.resource, args.holder, args.token]
@@ -194,6 +210,8 @@ def main():
         return 127
     _write_status(args.status_fd, "ok")
     try:
+        if args.detach_stdio:  # inside: a failure here still ends the command group below
+            _detach_stdio()
         while not _exited(child):
             if stop["signal"] is not None or parent_gone(args.parent):
                 break

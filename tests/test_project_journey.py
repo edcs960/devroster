@@ -525,3 +525,23 @@ def test_commit_changed_after_verification_before_link_cannot_be_verified(worksp
         },
     )
     assert link["state"] != "verified"
+
+
+@pytest.mark.parametrize("ref", ["HEAD", "abc1234", "--output=written-by-git", "a" * 40 + "\n"])
+def test_a_commit_link_is_a_full_id_when_saved_and_when_listed(workspace, ref):
+    """T-184: saving refuses anything but a full SHA; a row stored before the check without a
+    repository binding (no evidence digest) keeps its "mapped" state in the list but explains that
+    its evidence cannot be checked, instead of the plain manual-link text."""
+    _root, repo, source, _target = workspace
+    first, result = prepared(workspace)
+    head = subprocess.run(["git", "-C", str(source), "rev-parse", "HEAD"], capture_output=True, text=True, encoding="utf-8", check=True).stdout.strip()
+    params = {"import_id": result["import_id"], "requirement_id": "REQ-001", "kind": "commit", "expected_version": 0}
+    params.update(task_id=first["selection"]["tasks"][0]["id"], module_id="backend")
+    with pytest.raises(DomainError, match="전체 Git SHA"):
+        traceability.create_link(repo.db, dict(params, target_ref=ref, request_id="COMMIT-BAD"))
+    link = traceability.create_link(repo.db, dict(params, target_ref=head, request_id="COMMIT-OK"))
+    assert link["state"] == "mapped"
+    with repo.db.transaction() as conn:  # an older row, saved before the check with no repository binding
+        conn.execute("UPDATE requirement_links SET target_ref=?, evidence_digest='' WHERE id=?", (ref, link["id"]))
+    (listed,) = [row for row in traceability.query(repo.db, {"import_id": result["import_id"]})["links"] if row["id"] == link["id"]]
+    assert listed["explanation"] == "현재 근거를 검증할 수 없습니다. 등록 범위와 원본을 확인해주세요."

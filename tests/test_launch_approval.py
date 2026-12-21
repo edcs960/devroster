@@ -61,10 +61,10 @@ def test_install_on_run_shells_and_wrappers_are_refused(argv):
     ["python3", "server.py"], ["/opt/mcp/server"], ["node", "dist/index.js"],
     ["docker", "run", "--rm", "-i", "-e", "TOKEN", f"ghcr.io/x/y@sha256:{SHA}", "--flag"],
     ["docker", "mcp", "gateway", "run"], ["python", "-c", "print(1)"],
-    ["bun", "./server.ts", "x"], ["uv", "run", "--no-sync", "server.py"], ["node", "--enable-source-maps", "dist/index.js"],
+    ["bun", "--no-install", "./server.ts", "x"], ["uv", "run", "--no-sync", "server.py"], ["node", "--enable-source-maps", "dist/index.js"],
     ["python", "-u", "server.py"], ["node", "--title", "npm", "server.js"], ["node", "server.js", "--log-dir=/var/log/npm"],
     ["node", "server.js", "npx"], ["deno", "run", "server.ts", "https://api.example.com"],
-    ["bun", "--loader", ".js:jsx", "./server.js"], ["server", "git+https://example.com/x"], ["node", "server.js", "--repo", "github:o/r"],
+    ["bun", "--no-install", "--loader", ".js:jsx", "./server.js"], ["server", "git+https://example.com/x"], ["node", "server.js", "--repo", "github:o/r"],
     ["uv", "run", "--no-sync", "server.py", "--with", "x"], ["uv", "run", "--no-sync", "server.py", "-w"], ["deno", "serve", "./main.ts"],
     ["node", "server.js", "--run", "x"], ["node", "server.js", "--run=x"], ["deno", "run", "--lock", "server.ts"],
     ["uv", "--directory", "/srv/mcp", "run", "--no-sync", "server.py"], ["uv", "run", "--no-sync", "--directory=/srv", "s.py"],
@@ -172,6 +172,23 @@ def test_file_urls_and_folders_are_measured_like_the_runtime_loads_them(tmp_path
     assert not app.launch("local", fresh=True)["approved"]
 
 
+@pytest.mark.parametrize("form", ["relative", "absolute", "file"])
+def test_a_node_import_with_korean_letters_and_inner_spaces_is_measured(tmp_path, form):
+    """node percent-encodes other letters and inner spaces and decodes them back (measured, T-136)."""
+    node = node_in(tmp_path)
+    (tmp_path / "server.js").write_text("main", encoding="utf-8")
+    (tmp_path / "한 글").mkdir()
+    pre = tmp_path / "한 글" / "미리 불러오기.mjs"
+    pre.write_text("one", encoding="utf-8")
+    value = {"relative": "./한 글/미리 불러오기.mjs", "absolute": str(pre.resolve()), "file": "file://" + str(pre.resolve())}[form]
+    app = app_with(tmp_path, [str(node), "--import", value, "server.js"])
+    launch = app.launch("local", fresh=True)
+    assert not launch["blocked"] and not launch["problem"] and value in [row[0] for row in launch["scripts"]]
+    app.approve_launch("local", launch["digest"])
+    pre.write_text("changed", encoding="utf-8")
+    assert not app.launch("local", fresh=True)["approved"]
+
+
 def test_a_script_is_measured_in_the_folder_the_runner_switches_to(tmp_path):
     exe = program(tmp_path)
     uv = tmp_path / "bin" / "uv"
@@ -275,7 +292,7 @@ def test_a_preload_in_the_config_bun_is_given_is_measured(tmp_path):
     (tmp_path / "server.ts").write_text("main", encoding="utf-8")
     (tmp_path / "pre.ts").write_text("one", encoding="utf-8")
     (tmp_path / "other.toml").write_text('preload = ["./pre.ts"]', encoding="utf-8")
-    app = app_with(tmp_path, [str(bun), "--config=other.toml", "run", "./server.ts"])
+    app = app_with(tmp_path, [str(bun), "--no-install", "--config=other.toml", "run", "./server.ts"])
     app.approve_launch("local", app.launch("local", fresh=True)["digest"])
     (tmp_path / "pre.ts").write_text("two", encoding="utf-8")
     assert not app.launch("local", fresh=True)["approved"]
@@ -305,7 +322,7 @@ def test_bun_config_preloads_in_every_form_are_measured(tmp_path, name, text):
         (tmp_path / "pre].ts").write_text("decoy", encoding="utf-8")  # what a comma-blind parser would read
         (tmp_path / "pre.ts").rename(target)
     (tmp_path / name).write_text(text.replace("{url}", (tmp_path / "pre.ts").resolve().as_uri()), encoding="utf-8")
-    command = [str(bun), *(["--config", name] if name != "bunfig.toml" else []), "run", "./server.ts"]
+    command = [str(bun), "--no-install", *(["--config", name] if name != "bunfig.toml" else []), "run", "./server.ts"]
     app = app_with(tmp_path, command)
     launch = app.launch("local", fresh=True)
     assert not launch["problem"]
@@ -319,7 +336,7 @@ def test_bun_moves_to_its_cwd_whatever_options_come_first(tmp_path):
     (tmp_path / "sub").mkdir()
     for name in ("server.ts", "pre.ts"):
         (tmp_path / "sub" / name).write_text("real", encoding="utf-8")
-    app = app_with(tmp_path, [str(bun), "--preload", "./pre.ts", "--cwd", "sub", "./server.ts"])
+    app = app_with(tmp_path, [str(bun), "--no-install", "--preload", "./pre.ts", "--cwd", "sub", "./server.ts"])
     app.approve_launch("local", app.launch("local", fresh=True)["digest"])
     (tmp_path / "sub" / "pre.ts").write_text("changed", encoding="utf-8")
     assert not app.launch("local", fresh=True)["approved"]
@@ -330,7 +347,7 @@ def test_a_chosen_bun_config_replaces_the_default(tmp_path):
     (tmp_path / "bunfig.toml").write_text("preload = ['./missing.ts']", encoding="utf-8")
     (tmp_path / "custom.toml").write_text("preload = ['./pre.ts']", encoding="utf-8")
     (tmp_path / ".env").write_text("A=1", encoding="utf-8")
-    app = app_with(tmp_path, [str(bun), "--env-file", ".env", "-c", "custom.toml", "run", "./server.ts"])
+    app = app_with(tmp_path, [str(bun), "--no-install", "--env-file", ".env", "-c", "custom.toml", "run", "./server.ts"])
     launch = app.launch("local", fresh=True)
     assert not launch["problem"] and "bunfig.toml" not in [row[0] for row in launch["scripts"]]
     app.approve_launch("local", launch["digest"])
@@ -372,7 +389,7 @@ def test_a_bun_loader_mapping_is_not_a_file(tmp_path):
     bun.write_bytes(exe.read_bytes())
     bun.chmod(0o755)
     (tmp_path / "server.js").write_text("main", encoding="utf-8")
-    assert not app_with(tmp_path, [str(bun), "--loader", ".js:jsx", "./server.js"]).launch("local", fresh=True)["problem"]
+    assert not app_with(tmp_path, [str(bun), "--no-install", "--loader", ".js:jsx", "./server.js"]).launch("local", fresh=True)["problem"]
 
 
 def test_a_relative_file_url_cannot_be_confirmed(tmp_path):
@@ -400,7 +417,7 @@ def test_a_file_bunfig_preloads_is_measured(tmp_path):
     (tmp_path / "server.ts").write_text("main", encoding="utf-8")
     (tmp_path / "pre.ts").write_text("one", encoding="utf-8")
     (tmp_path / "bunfig.toml").write_text('preload = ["./pre.ts", "some-package"]', encoding="utf-8")
-    app = app_with(tmp_path, [str(bun), "run", "./server.ts"])
+    app = app_with(tmp_path, [str(bun), "--no-install", "run", "./server.ts"])
     app.approve_launch("local", app.launch("local", fresh=True)["digest"])
     (tmp_path / "pre.ts").write_text("two", encoding="utf-8")
     assert not app.launch("local", fresh=True)["approved"]
@@ -457,7 +474,7 @@ def test_a_bun_config_bun_may_read_differently_cannot_be_confirmed(tmp_path, tex
     for name in ("a.ts", "b.ts"):
         (tmp_path / name).write_text("x", encoding="utf-8")
     (tmp_path / "cfg.json").write_text(text, encoding="utf-8")
-    assert app_with(tmp_path, [str(bun), "--config=./cfg.json", "./server.ts"]).launch("local", fresh=True)["problem"]
+    assert app_with(tmp_path, [str(bun), "--no-install", "--config=./cfg.json", "./server.ts"]).launch("local", fresh=True)["problem"]
 
 
 def test_an_entry_node_cannot_resolve_is_not_confirmed(tmp_path):
@@ -474,7 +491,7 @@ def test_bunfig_read_without_an_option_is_measured(tmp_path):
     for name in ("a.ts", "b.ts"):
         (tmp_path / name).write_text("x", encoding="utf-8")
     (tmp_path / "bunfig.toml").write_text('preload = ["./a.ts"]', encoding="utf-8")
-    app = app_with(tmp_path, [str(bun), "run", "./server.ts"])
+    app = app_with(tmp_path, [str(bun), "--no-install", "run", "./server.ts"])
     app.approve_launch("local", app.launch("local", fresh=True)["digest"])
     (tmp_path / "bunfig.toml").write_text('preload = ["./b.ts"]', encoding="utf-8")
     assert not app.launch("local", fresh=True)["approved"]

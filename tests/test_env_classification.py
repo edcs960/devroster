@@ -3,6 +3,7 @@
 import json
 
 import pytest
+from conftest import browser_timeout
 from test_os_vault import Memory
 
 from agent_dev.adapters import environment, os_vault, secrets
@@ -154,7 +155,7 @@ def test_setup_screen_offers_classification_in_a_real_browser(tmp_path, memory):
         result = subprocess.run(
             ["node", str(Path(__file__).with_name("env_classification_browser.cjs")), module, executable,
              f"http://127.0.0.1:{server.server_port}"],
-            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120, check=False,
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=browser_timeout(120), check=False,
         )  # fmt: skip
     finally:
         server.shutdown()

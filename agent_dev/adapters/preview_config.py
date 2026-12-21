@@ -9,6 +9,7 @@ import re
 from pathlib import PurePosixPath
 from typing import NoReturn
 
+from agent_dev.core import ui_ports
 from agent_dev.domain.errors import DomainError, ErrorCode
 
 SERVICE_KEYS = {
@@ -24,6 +25,14 @@ SERVICE_KEYS = {
     "allowed_origins",
 }
 LOOPBACK = {"127.0.0.1", "localhost"}
+BOUND_PORT = (
+    "미리보기 서비스 '{service}'의 {what} 포트 {port}은(는) 이 작업의 검증 명령·훅이 접속하도록 허용한 로컬 포트라 "
+    "이 작업에서 서버로 열 수 없습니다. 미리보기 포트를 바꾸거나 그 포트를 허용 목록에서 빼고 작업을 새로 승인하세요."
+)
+SCREEN_PORT = (
+    "'{service}' 서비스의 {what} 포트 {port}은(는) DevRoster 화면이 쓰는 포트라 미리보기에 쓸 수 없습니다"
+    f"({ui_ports.RANGE} 제외). 서비스를 다른 포트로 옮겨주세요."
+)
 
 
 def fail(message, code=ErrorCode.INVALID_INPUT) -> NoReturn:
@@ -94,3 +103,36 @@ def normalize_services(value, repositories, secrets=()) -> list[dict]:
             }
         )
     return result
+
+
+def registered_services(value, repositories, secrets=(), kept=()) -> list[dict]:
+    """Preview services as saved in the profile: validated, and none on a DevRoster screen port. A row
+    kept exactly as it was saved before is not refused again, so an unrelated save (another setting,
+    an AI tool switch) goes on; it is still refused wherever it would connect."""
+    services = normalize_services(value, repositories, secrets)
+    for service in services:
+        if service not in list(kept or ()):
+            refuse_screen_ports(service)
+    return services
+
+
+def _ports(service) -> tuple:
+    origins = (("허용 origin", int(o.rsplit(":", 1)[1])) for o in service.get("allowed_origins", ()))
+    return (("서비스", service.get("port")), *origins)
+
+
+def refuse_bound_ports(service, bound) -> None:
+    """A service, or one of its extra origins, on a port this task approved for reaching is stopped before it
+    starts (T-199 S1): the isolation refuses serving it (D15), so it would only fail later, less clearly."""
+    for what, port in _ports(service):
+        if port in bound:
+            fail(BOUND_PORT.format(service=service.get("id"), what=what, port=port))
+
+
+def refuse_screen_ports(service, agent_port=None) -> None:
+    """A service, or one of its extra origins, on a DevRoster screen port (this screen's included) is refused
+    on save and wherever a connection starts (T-182 D11). Snapshots approved before are still read: their
+    captures, design data and stop go on (normalize_services does not refuse them)."""
+    for what, port in _ports(service):
+        if port == agent_port or ui_ports.allowed(port):
+            fail(SCREEN_PORT.format(service=service.get("id"), what=what, port=port))

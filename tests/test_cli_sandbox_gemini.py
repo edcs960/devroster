@@ -11,6 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 from process_helpers import GONE_WAIT, alive, cleanup_record, recorded_pid, wait_gone
+from screen_port_checks import refuses_screens
 
 from agent_dev.adapters import cli_sandbox, gate_sandbox
 from agent_dev.adapters import sandbox_cli_home as H
@@ -98,6 +99,7 @@ def test_the_final_isolation_reads_the_call_s_files_and_turns_gemini_s_own_sandb
     assert str(p.home / ".gemini" / "oauth_creds.json") in spec.app_read
     assert p.made[0]["app_tool"] == "gemini" and "app_own" not in p.made[0]
     assert p.runner.cli_home == str(p.home) and p.runner.cli_tool == "gemini"
+    refuses_screens(spec)  # T-182 D24
     probe = ["/bin/gemini", "--help"]  # the check names no policy: the settings file must still be this call's
     assert cli_sandbox.wrapper(p.maker, p.runner, "gemini_cli")(probe, p.env)[0] == ["SANDBOX", *probe]
 

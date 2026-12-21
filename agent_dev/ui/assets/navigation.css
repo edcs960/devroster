@@ -45,6 +45,14 @@ body.app-shell > .app-header { position: sticky; top: 0; z-index: 1001; display:
 .app-skip-link { position: fixed; top: 12px; left: 12px; z-index: 1100; transform: translateY(-180%); padding: 10px 14px; border-radius: var(--r-md); background: var(--c-surface); border: 2px solid var(--c-focus); color: var(--c-accent); }
 .app-skip-link:focus { transform: none; }
 .app-restart-notice { position: relative; z-index: 30; padding: 10px 16px; background: var(--c-warning-bg); color: var(--c-warning); font-weight: var(--fw-semibold); text-align: center; border-bottom: 1px solid var(--c-warning-border); }
+.app-upgrade-notice p { margin: 0 auto var(--sp-2); max-width: var(--content-max); overflow-wrap: anywhere; }
+.app-launchd-notice { text-align: start; }
+.app-launchd-notice > p, .app-launchd-list { margin: 0 auto var(--sp-2); max-width: var(--content-max); overflow-wrap: anywhere; }
+.app-launchd-list { max-height: 40vh; overflow-y: auto; font-weight: var(--fw-regular); }
+.app-launchd-item { padding-block: var(--sp-2); border-top: 1px solid var(--c-warning-border); }
+.app-launchd-item p { margin: var(--sp-1) 0 0; }
+.app-launchd-item code { overflow-wrap: anywhere; white-space: pre-wrap; }
+.app-launchd-notice > button { display: block; margin-inline: auto; }
 
 /* Page content rhythm shared by routes (header → intro → main) */
 body.app-shell > main { padding: 20px var(--gutter) 40px; max-width: var(--content-max); }

@@ -11,7 +11,7 @@ from agent_dev.adapters import backup
 from agent_dev.adapters.studio_store import StudioStore
 from agent_dev.adapters.workspace import initialize
 from agent_dev.domain.content import content_digest, digest
-from agent_dev.domain.errors import DomainError
+from agent_dev.domain.errors import DomainError, ErrorCode
 
 
 @pytest.fixture
@@ -105,7 +105,7 @@ def test_studio_activity_rejected(workspace, tmp_path, kind):
             sql.execute("INSERT INTO leases VALUES('preview','other',1,?)", (time.time() + 100,))
         else:
             sql.execute("INSERT INTO jobs VALUES('J','P','mock',?,1,'',?)", (kind, time.time()))
-    with pytest.raises(DomainError, match="active|idle|execution"):
+    with pytest.raises(DomainError, match="실행 중인 작업"):
         backup.create_bundle(workspace, tmp_path / "bundle.zip")
     assert not (tmp_path / "bundle.zip").exists()
 
@@ -341,9 +341,37 @@ def test_busy_writer_timeout_is_clear_and_leaves_no_archive(workspace, tmp_path,
 
     with contextlib.closing(sqlite3.connect(path)) as sql:
         sql.execute("BEGIN IMMEDIATE")
-        with pytest.raises(DomainError, match="busy.*retry"):
+        with pytest.raises(DomainError, match="사용 중.*다시 시도") as refused:
             backup.create_bundle(workspace, tmp_path / "busy.zip")
+        assert refused.value.code == ErrorCode.POLICY_VIOLATION
     assert not (tmp_path / "busy.zip").exists()
+
+
+def test_a_standard_failure_during_capture_keeps_its_cause_out_of_the_message(workspace, tmp_path, monkeypatch, caplog):
+    """sqlite3 and value errors hold table names, paths and values: the refusal says what kind
+    of failure it was in Korean, and the two causes stay apart in the (masked) log."""
+    import logging
+
+    secret_path = str(tmp_path / "private-input-7731.json")
+    causes = [
+        sqlite3.OperationalError("no such table: private_table_7731"),
+        ValueError(f"Expecting value: {secret_path}"),
+    ]
+    answers = []
+    for cause in causes:
+        def fail(*args, cause=cause, **kwargs):
+            raise cause
+
+        monkeypatch.setattr(backup, "_quiescent", fail)
+        with caplog.at_level(logging.WARNING, logger="agent_dev.adapters.failure_log"), pytest.raises(DomainError) as refused:
+            backup.create_bundle(workspace, tmp_path / f"x{len(answers)}.zip")
+        answers.append(str(refused.value))
+    assert answers[0].startswith("백업: 작업 데이터를 읽지 못했습니다") and answers[1] == "백업: 내용이 올바르지 않습니다."
+    assert all("7731" not in a and "Expecting" not in a and "no such table" not in a for a in answers)
+    written = [r.getMessage() for r in caplog.records if r.getMessage().startswith("backup input failed")]
+    assert len(written) == 2
+    assert "OperationalError" in written[0] and "no such table: private_table_7731" in written[0]
+    assert "ValueError" in written[1] and "Expecting value" in written[1] and "Traceback" in written[1]
 
 
 @pytest.mark.parametrize(
@@ -396,7 +424,7 @@ def test_canonical_schema3_requires_installed_schema(workspace, tmp_path):
         assert sql.execute("SELECT MAX(version) FROM schema_versions").fetchone()[0] == 4
         sql.execute("DROP TABLE requirement_change_impacts")
     archive = tmp_path / "v3.zip"
-    with pytest.raises(DomainError, match="schema"):
+    with pytest.raises(DomainError, match="스키마"):
         backup.create_bundle(workspace, archive)
     assert not archive.exists()
 
@@ -423,7 +451,7 @@ def test_changed_artifact_during_capture_rejected(workspace, tmp_path, monkeypat
         return result
 
     monkeypatch.setattr(backup, "_portable_artifacts", capture)
-    with pytest.raises(DomainError, match="changed"):
+    with pytest.raises(DomainError, match="바뀌었습니다"):
         backup.create_bundle(workspace, tmp_path / "bad.zip")
 
 
@@ -560,7 +588,7 @@ def test_atomic_install_never_overwrites_racing_destination(workspace, tmp_path,
         return real_install(stage, target)
 
     monkeypatch.setattr(backup, "_atomic_install", raced_install)
-    with pytest.raises(DomainError, match="exists|overwritten"):
+    with pytest.raises(DomainError, match="덮어쓰지 않"):
         backup.restore_bundle(source, destination)
     if kind == "nonempty":
         assert (destination / "owned-by-other").read_text(encoding="utf-8") == "preserve"
@@ -644,7 +672,7 @@ def test_web_backup_rejects_ownership_loss_during_capture(workspace, tmp_path, m
         return original(sql, kind, self_request)
 
     monkeypatch.setattr(backup, "_quiescent", lose_ownership)
-    with pytest.raises(DomainError, match="identity|owned"):
+    with pytest.raises(DomainError, match="식별 정보"):
         backup.create_bundle(workspace, tmp_path / "lost.zip", self_request=identity)
     assert not (tmp_path / "lost.zip").exists()
 
@@ -741,7 +769,7 @@ def test_capture_watchdog_rejects_stalled_progress(workspace, monkeypatch):
     monkeypatch.setattr(backup_capture.time, "monotonic", lambda: clock[0])
     with guard.hold():
         clock[0] = 31
-        with pytest.raises(DomainError, match="progress|stalled"):
+        with pytest.raises(DomainError, match="진행 없이 멈췄"):
             guard.heartbeat()
 
 

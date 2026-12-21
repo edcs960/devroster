@@ -2,7 +2,9 @@ import json
 import subprocess
 from pathlib import Path
 
+from agent_dev.adapters import git_store, honeytoken_checks, launchd_watch, safe_write
 from agent_dev.domain.errors import DomainError, ErrorCode
+from agent_dev.domain.test_evidence import EVIDENCE_TEXT, LEGACY_EVIDENCE
 
 
 class SnapshotPhaseCatalog:
@@ -22,9 +24,9 @@ class SnapshotPhaseCatalog:
             or any(not isinstance(c, str) for c in p.get("capabilities", []))
             for p in phases
         ):
-            raise DomainError(ErrorCode.INVALID_INPUT, "Approved phase catalog required.")
+            raise DomainError(ErrorCode.INVALID_INPUT, "승인된 단계 목록이 필요합니다.")
         if len({phase["id"] for phase in phases}) != len(phases):
-            raise DomainError(ErrorCode.INVALID_INPUT, "Duplicate phase identifier.")
+            raise DomainError(ErrorCode.INVALID_INPUT, "단계 ID가 중복됩니다.")
         from agent_dev.domain.role_policy import legacy_role, policy
 
         result = []
@@ -76,6 +78,9 @@ class SnapshotPhaseCatalog:
             {"gate": name, "passed": False, "exit_code": None, "evidence": "Required gate missing."}
             for name in sorted(missing)
         ]
+        # Row index -> what its repeat key is computed from: DevRoster's own fixed evidence as the pre-T-107
+        # English, masked as it was then (D18); a gate's {"text", "cut"} (T-200). Returned, never recorded.
+        basis = {}
         bindings = resolved.get("repositories", {})
         from agent_dev.adapters import gate_sandbox
 
@@ -93,7 +98,7 @@ class SnapshotPhaseCatalog:
             binding = bindings.get(item.get("repository"))
             if not binding:
                 raise DomainError(
-                    ErrorCode.POLICY_VIOLATION, "Verification repository must be registered."
+                    ErrorCode.POLICY_VIOLATION, "검증할 저장소를 먼저 등록하세요."
                 )
             if changed is not None and item["repository"] not in changed:
                 results.append(
@@ -115,24 +120,26 @@ class SnapshotPhaseCatalog:
                 or not args
                 or any(not isinstance(a, str) for a in args)
             ):
-                raise DomainError(ErrorCode.INVALID_INPUT, "Unsafe registered gate command.")
-            isolation = None
+                raise DomainError(ErrorCode.INVALID_INPUT, "등록된 검사 명령이 안전하지 않습니다.")
+            isolation, fixed = None, ""
             try:
                 from agent_dev.adapters.guarded_verification import run_gate
                 timeout = min(900, max(1, int(item.get("timeout_seconds", 900))))
-                spec = sandbox(item.get("network") is True, timeout)
+                spec = sandbox(item.get("network") is True, timeout, **gate_sandbox.local_ports_of(item))
                 wrapped = gate_sandbox.wrap(args, spec, env=process_env, cwd=cwd)
                 isolation = wrapped.isolation
-                try:
-                    code, text = run_gate(wrapped.argv, cwd, process_env, timeout, self.repository.db.path, lease,
-                                          cpu_seconds=spec.cpu_seconds, keep=wrapped.held)  # fmt: skip
-                finally:
-                    wrapped.release()  # the project cache, held while the gate ran (T-111)
-                text = gate_sandbox.with_evidence(text, isolation, code != 0)  # output it produced only
+                with launchd_watch.watched(wrapped, "phase"):  # releases the cache (T-111), then the watch ends
+                    code, raw, cut = run_gate(wrapped.argv, cwd, process_env, timeout, self.repository.db.path, lease,
+                                              cpu_seconds=spec.cpu_seconds, keep=wrapped.held)  # fmt: skip
+                text = gate_sandbox.with_evidence(raw, isolation, code != 0)  # output it produced only
+                basis[len(results)] = {"text": redact(raw, self.repository.secrets), "cut": cut}  # T-200: before DevRoster's lines
             except subprocess.TimeoutExpired:
-                code, text = 124, "Verification timeout."
+                code, fixed, text = 124, "timeout", gate_sandbox.with_evidence(EVIDENCE_TEXT["timeout"], isolation, False)
             except OSError:
-                code, text = 127, "Verification executable unavailable."
+                code, fixed, text = 127, "unavailable", gate_sandbox.with_evidence(EVIDENCE_TEXT["unavailable"], isolation, False)
+            if fixed:
+                basis[len(results)] = redact(LEGACY_EVIDENCE[fixed], self.repository.secrets)
+            honeytoken_checks.note(text, "gate_output")  # T-143 D16: recorded, then masked below
             results.append(
                 {
                     "gate": item["name"],
@@ -160,23 +167,25 @@ class SnapshotPhaseCatalog:
                 }
             )
         if len({c["name"] for c in commands}) != len(commands):
-            raise DomainError(ErrorCode.INVALID_INPUT, "Duplicate verification gate name.")
+            raise DomainError(ErrorCode.INVALID_INPUT, "검사 이름이 중복됩니다.")
         if evidence_digest(bindings) != before:
+            basis[len(results)] = LEGACY_EVIDENCE["source_modified"]
             results.append(
                 {
                     "gate": "source_unchanged",
                     "passed": False,
                     "required": True,
-                    "evidence": "Verification modified executable source.",
+                    "evidence": EVIDENCE_TEXT["source_modified"],
                 }
             )
         if commit_fingerprint(bindings) != commits_before:
+            basis[len(results)] = LEGACY_EVIDENCE["commit_changed"]
             results.append(
                 {
                     "gate": "commit_unchanged",
                     "passed": False,
                     "required": True,
-                    "evidence": "Verification changed Git revision.",
+                    "evidence": EVIDENCE_TEXT["commit_changed"],
                 }
             )
         passed = bool(results) and all(r["passed"] for r in results if r.get("required", True))
@@ -189,7 +198,7 @@ class SnapshotPhaseCatalog:
             )
         # Where the work folder stood when the gates ran: a failure with the same value as the
         # previous one means nothing changed in between (T-45).
-        return {"passed": passed, "gates": results, "source_state": before}
+        return {"passed": passed, "gates": results, "source_state": before, "repeat_basis": basis}
 
     def source_state(self, task_id):
         """What verification sees of the work folders (T-45: did a retry change anything)."""
@@ -231,7 +240,8 @@ class SnapshotPhaseCatalog:
         # Its order among the task's baselines (event versions survive restarts, T-31 part 2).
         self.repository.event(
             task_id, "AttemptBaselineSaved",
-            {"baseline": key, "attempt_id": attempt_id, "node_id": node_id, "parent": attempt_id if repair else None},
+            {"baseline": key, "attempt_id": attempt_id, "node_id": node_id, "parent": attempt_id if repair else None,
+             **({"members": list(node_ids or [node_id])} if session else {})},  # its stop report owner (T-170)
         )  # fmt: skip
 
     def direct_policy(self, resolved, node_ids, session=False, repair=False):
@@ -312,7 +322,7 @@ class SnapshotPhaseCatalog:
             events = self._hold_events(node_ids[0], attempt_id, key if reverts else None, before, refused)
             self.record_events(task_id, events + self._checked_events(key, before, {}))  # judged: the holds undo it
             raise
-        self.record_events(task_id, self._checked_events(key, before, report.get("removed", {})))
+        self.record_events(task_id, self._checked_events(key, before, report.get("removed", {}), after))
         return after, reverts
 
     def _hold_events(self, node_id, attempt_id, baseline, before, refused):
@@ -323,9 +333,10 @@ class SnapshotPhaseCatalog:
     def _checked(self, task_id, key, before, removed):
         self.record_events(task_id, self._checked_events(key, before, removed))
 
-    def _checked_events(self, key, before, removed):
-        """This baseline (and its format repair's) was judged; what was removed (first 50)."""
-        from agent_dev.adapters.role_execution import IGNORED
+    def _checked_events(self, key, before, removed, after=None):
+        """This baseline (and its format repair's) was judged; what was removed (first 50) and,
+        when the whole check passed (``after``), what the role changed (first 50, T-170)."""
+        from agent_dev.adapters.role_execution import IGNORED, changed_names
 
         if not isinstance(before, dict) or IGNORED not in before:
             return []
@@ -336,10 +347,12 @@ class SnapshotPhaseCatalog:
         ]  # fmt: skip
         # The node's check covers its whole start: the attempt and a format repair's stretch (the
         # repair was refused right away when it changed files).
+        changed = changed_names(before, after) if after is not None else None
         return [
-            ("AttemptChangesChecked", {"baseline": baseline, "removed": items[:50], "removed_count": len(items)})
+            ("AttemptChangesChecked", {"baseline": baseline, "removed": items[:50], "removed_count": len(items),
+                                       **({"changed": changed[:50], "changed_count": len(changed)} if changed is not None and baseline == key else {})})
             for baseline in [key] + ([f"{key}-repair"] if key and not key.endswith(("-session", "-repair")) else [])
-        ]
+        ]  # fmt: skip
 
     def _baseline_key(self, task_id, node_ids, session=False):
         """(attempt id, baseline name) of the attempt that is running one of ``node_ids``."""
@@ -388,6 +401,7 @@ class SnapshotPhaseCatalog:
             capture,
             load_baseline,
             restore_paths,
+            unrestored_why,
         )
         from agent_dev.domain.role_policy import listed
 
@@ -437,10 +451,11 @@ class SnapshotPhaseCatalog:
             backup = backup_dir(bindings, f"{payload.get('baseline') or payload.get('attempt_id') or version}-refused")
             try:
                 restore_paths(bindings, baseline, left, backup)
-            except (OSError, KeyError, subprocess.SubprocessError):
+            except (OSError, KeyError, subprocess.SubprocessError) as error:
                 raise DomainError(
                     ErrorCode.POLICY_VIOLATION,
                     f"이전 실행이 바꾸면 안 되는 파일을 바꾼 것을 되돌리지 못했습니다: {names}. "
+                    f"되돌리는 중에 {unrestored_why(error)} 멈췄습니다. "  # the cause, as resuming says it (T-157)
                     "작업 폴더에서 그 변경을 직접 되돌린 뒤 이어서 실행하세요.",
                 ) from None
             self.repository.event(task_id, "RefusedChangesDiscarded", dict(record, backup=str(backup)))
@@ -461,7 +476,9 @@ class SnapshotPhaseCatalog:
             capture,
             changed_since,
             refused_between,
+            restorable,
             restore_paths,
+            unrestored_reason,
         )
 
         rows = self.repository.db.rows(
@@ -514,20 +531,24 @@ class SnapshotPhaseCatalog:
             # latest stretch first, each back to where that stretch started. The copy made at the
             # stop stays as it was: each stretch keeps what it replaces in its own folder.
             backup = Path(handled["InterruptedChangesHeld"]["backup"])
-            for key, baseline, refused in reversed(stretches):
-                restore_paths(bindings, baseline, refused, backup / "replaced" / key)
+            try:
+                for _key, baseline, refused in stretches:  # nothing written unless every stretch can be
+                    restorable(bindings, baseline, refused)
+                for key, baseline, refused in reversed(stretches):
+                    restore_paths(bindings, baseline, refused, backup / "replaced" / key)
+            except (OSError, KeyError, subprocess.SubprocessError) as error:  # named as what it is (T-157)
+                raise DomainError(ErrorCode.POLICY_VIOLATION, unrestored_reason(error)) from None
             self.repository.event(task_id, "InterruptedChangesDiscarded", record)
             return
         if stretches:
             backup = Path(next(iter(bindings.values()))["worktree"]).resolve().parent / ".attempts" / (attempt_id + "-interrupted")
             for name, paths in changed.items():
                 root = Path(bindings[name]["worktree"]).resolve()
-                for relative in paths:
-                    source = root / relative
-                    if source.is_file() and not source.is_symlink():  # what was there at the stop
-                        target = backup / name / relative
-                        target.parent.mkdir(parents=True, exist_ok=True)
-                        target.write_bytes(source.read_bytes())
+                for relative in paths:  # what was there at the stop, never through a link (T-154)
+                    try:
+                        safe_write.copy_regular(root, relative, backup / name / relative)
+                    except OSError as error:
+                        raise DomainError(ErrorCode.POLICY_VIOLATION, unrestored_reason(error)) from None
             self.repository.event(task_id, "InterruptedChangesHeld", dict(record, backup=str(backup)))
             raise DomainError(ErrorCode.POLICY_VIOLATION, "INTERRUPTED_CHANGES")
         self.repository.event(task_id, "InterruptedChangesKept", record)
@@ -620,6 +641,22 @@ class SnapshotPhaseCatalog:
         attributed = {path for paths in declared.values() for path in paths}
         return {"changed": changed, "unattributed": [p for p in changed if p not in attributed]}
 
+    def _current_run(self, sql, task_id, lease, generation):
+        """Inside the transaction that writes a role's result: the run still holds the task, in
+        the same generation, running and approved. A run that lost it writes nothing."""
+        if lease is None or generation is None:
+            raise DomainError(ErrorCode.LEASE_CONFLICT, "구조화 편집은 지금 작업을 실행할 권한이 있어야 합니다.")
+        self.repository._task_lease(task_id, lease)
+        self.repository.assert_lease(sql, lease)
+        current = sql.execute("SELECT generation,state FROM tasks WHERE id=?", (task_id,)).fetchone()
+        if (
+            current is None
+            or current["generation"] != generation
+            or current["state"] != "running"
+            or not self.repository._approved(sql, task_id)
+        ):
+            raise DomainError(ErrorCode.POLICY_VIOLATION, "구조화 편집이 늦었거나 작업 승인이 올바르지 않습니다.")
+
     def apply_role_result(self, task_id, node_id, output, before=None, lease=None, generation=None):
         import re
 
@@ -641,20 +678,24 @@ class SnapshotPhaseCatalog:
         proposal = next((p for p in parsed if isinstance(p, dict) and "edits" in p), None)
         if proposal is None and re.search(r'```json\s*\{\s*"edits"', output):
             # A proposal we cannot read must not pass as if the documents were updated.
-            raise DomainError(ErrorCode.INVALID_INPUT, "Structured edits could not be parsed.")
+            raise DomainError(ErrorCode.INVALID_INPUT, "구조화 편집을 해석하지 못했습니다.")
         named = (proposal or {}).get("criteria_tests")
-        if isinstance(named, dict) and named:
-            # Read after verification passes to link requirements to their tests.
-            self.repository.event(
-                task_id,
-                "CriteriaTestsNamed",
-                {
-                    "node_id": node_id,
-                    "criteria_tests": {
-                        str(k)[:80]: str(v)[:300] for k, v in list(named.items())[:200]
-                    },
-                },
-            )
+        # Read after verification passes to link requirements to their tests. Only the role
+        # asked to name them (Test Automation): a writer's map must not replace its choice.
+        # A test names its file ("tests/a.py" or "tests/a.py::name"); one in a handoff note
+        # DevRoster keeps out of the project is none.
+        # Kept as written (ends trimmed) or not at all: a name cut short names another test.
+        tests = {
+            str(k)[:80]: test
+            for k, v in list(named.items() if isinstance(named, dict) else ())[:200]
+            if isinstance(v, str) and len(test := v.strip()) <= 300
+            and (file := test.split("::", 1)[0].strip()) and not handoff_note(file)
+        }
+        mapping = (
+            {"node_id": node_id, "criteria_tests": tests}
+            if tests and role_policy.get("structured_kind") == "tests"
+            else None
+        )
         # `{"edits": []}` is a readable answer: the role proposes no change.
         edits = [
             edit
@@ -663,6 +704,10 @@ class SnapshotPhaseCatalog:
             if not handoff_note(str(edit.get("path", "")) if isinstance(edit, dict) else "")
         ]
         if not edits:
+            if mapping:  # tests already in the project: nothing to apply first, but only the run still holding the task names them
+                with self.repository.db.transaction() as sql:
+                    self._current_run(sql, task_id, lease, generation)
+                    self.repository._event(sql, task_id, "CriteriaTestsNamed", mapping)
             return
         # Without these profile keys every proposal falls outside the role scope.
         missing = {"tests": "test_paths", "documents": "document_paths"}.get(
@@ -679,46 +724,35 @@ class SnapshotPhaseCatalog:
         if not module and len(bindings) != 1:
             raise DomainError(
                 ErrorCode.POLICY_VIOLATION,
-                "Structured role requires an explicit repository module.",
+                "구조화 역할에는 저장소 모듈을 직접 지정하세요.",
             )
         binding = bindings[module] if module else next(iter(bindings.values()))
         narrowed = dict(
             role_policy, scopes=role_policy["scopes"] + [binding.get("allowed_paths", [])]
         )
-        from agent_dev.adapters.role_execution import ignored_paths
+        from agent_dev.adapters.role_execution import ignored_paths, unrestored_why
         from agent_dev.domain.role_policy import listed
 
         proposed = [e["path"] for e in edits if isinstance(e, dict) and isinstance(e.get("path"), str)]
         # An ignore rule in the same batch would hide another proposed file from this check.
         hidden = [p for p in proposed if Path(p).name.lower() == ".gitignore"]
-        hidden += ignored_paths(Path(binding["worktree"]), proposed)
+        hidden += ignored_paths(Path(binding["worktree"]), proposed, git_store.pin(binding))
         if hidden:
             raise DomainError(
                 ErrorCode.POLICY_VIOLATION,
                 f"{node_id} 수정안이 Git이 무시하는 경로를 바꾸려 해 적용하지 않았습니다: {listed(hidden)}. "
                 "무시되는 파일은 검토·게시되지 않으므로 수정안은 추적되는 파일만 바꿀 수 있습니다.",
             )
-        if lease is None or generation is None:
-            raise DomainError(
-                ErrorCode.LEASE_CONFLICT,
-                "Structured edit requires current task execution authority.",
-            )
         with self.repository.db.transaction() as sql:
-            self.repository._task_lease(task_id, lease)
-            self.repository.assert_lease(sql, lease)
-            current = sql.execute(
-                "SELECT generation,state FROM tasks WHERE id=?", (task_id,)
-            ).fetchone()
-            if (
-                current is None
-                or current["generation"] != generation
-                or current["state"] != "running"
-                or not self.repository._approved(sql, task_id)
-            ):
+            self._current_run(sql, task_id, lease, generation)
+            try:
+                apply_structured(Path(binding["worktree"]).resolve(), edits, narrowed, write=safe_write.write)
+            except OSError as error:
                 raise DomainError(
-                    ErrorCode.POLICY_VIOLATION, "Late structured edit or invalid task approval."
-                )
-            apply_structured(Path(binding["worktree"]), edits, narrowed)
+                    ErrorCode.POLICY_VIOLATION,
+                    f"{node_id} 수정안을 쓰는 중에 {unrestored_why(error)} 멈췄습니다. "
+                    "앞쪽 파일은 이미 쓰였을 수 있으니 작업 폴더를 확인한 뒤 다시 실행하세요.",
+                ) from error
             # (refused above when a path is Git-ignored: written after the check, never reviewed)
             self.repository._event(
                 sql,
@@ -730,6 +764,8 @@ class SnapshotPhaseCatalog:
                     "paths": [edit["path"] for edit in edits],
                 },
             )
+            if mapping:  # only once its tests are written: a refused proposal names none
+                self.repository._event(sql, task_id, "CriteriaTestsNamed", mapping)
 
 
 def handoff_note(path):

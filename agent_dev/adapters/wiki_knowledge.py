@@ -14,6 +14,7 @@ import tempfile
 from pathlib import Path
 from typing import NoReturn
 
+from agent_dev.adapters import git_guard
 from agent_dev.adapters.state.sqlite.store import identifier
 from agent_dev.core.io import replace_file
 from agent_dev.core.output_paths import slugify
@@ -59,21 +60,21 @@ def _invalid(message) -> NoReturn:
 def _git(top, *arguments, text=False):
     # Replacement refs could swap the bytes a pinned commit shows; never honour them.
     return subprocess.run(
-        ["git", "--no-replace-objects", "-C", str(top), *arguments],
+        ["git", *git_guard.INTERNAL, "--no-replace-objects", "-C", str(top), *arguments],
         capture_output=True,
         text=text,
         timeout=30,
-        check=False,
+        check=False, env=git_guard.env(),
     )
 
 
 def _repository(path):
     process = subprocess.run(
-        ["git", "-C", str(path.parent), "rev-parse", "--show-toplevel"],
+        ["git", *git_guard.INTERNAL, "-C", str(path.parent), "rev-parse", "--show-toplevel"],
         capture_output=True,
         text=True, encoding="utf-8", errors="replace",
         timeout=30,
-        check=False,
+        check=False, env=git_guard.env(),
     )
     return Path(process.stdout.strip()) if process.returncode == 0 else None
 
@@ -90,12 +91,12 @@ def _committed(path):
     """The commit whose tree holds exactly these bytes; uncommitted edits are refused."""
     top = _repository(path)
     if top is None:
-        _invalid(f"File evidence must be inside a git repository: {path.name}")
+        _invalid(f"파일 근거는 git 저장소 안에 있어야 합니다: {path.name}")
     relative = path.resolve().relative_to(top.resolve()).as_posix()
     process = _git(top, "log", "-1", "--format=%H", "--", relative, text=True)
     commit = process.stdout.strip()
     if process.returncode or not commit or _show(top, commit, relative) != path.read_bytes():
-        _invalid(f"File evidence has uncommitted changes: {relative}")
+        _invalid(f"파일 근거에 커밋하지 않은 변경이 있습니다: {relative}. 먼저 커밋하세요.")
     return commit
 
 
@@ -201,14 +202,14 @@ class WikiKnowledge:
 
     def _content(self, entry):
         if not isinstance(entry, dict):
-            _invalid("Knowledge entry must be an object.")
+            _invalid("지식 항목은 객체여야 합니다.")
         content = {}
         for key, limit in LIMITS.items():
             value = entry.get(key, "")
             if not isinstance(value, str) or (key != "condition" and not value.strip()):
-                _invalid(f"Knowledge '{key}' is required text.")
+                _invalid(f"지식의 '{key}' 값은 필수 글자입니다.")
             if len(value) > limit:
-                _invalid(f"Knowledge '{key}' exceeds {limit} characters.")
+                _invalid(f"지식의 '{key}' 값이 {limit}자를 넘습니다.")
             content[key] = redact(value.strip(), self.repository.secrets)
         roles = entry.get("roles")
         if (
@@ -216,24 +217,24 @@ class WikiKnowledge:
             or not roles
             or any(role not in ROLES and not is_custom(role) for role in roles)
         ):
-            _invalid("Knowledge roles must be catalog role ids, custom role ids or 'all'.")
+            _invalid("지식의 roles에는 카탈로그 역할 ID, 직접 만든 역할 ID 또는 'all'만 쓸 수 있습니다.")
         modules = entry.get("modules", [])
         if (
             not isinstance(modules, list)
             or len(modules) > 10
             or not all(isinstance(module, str) and MODULE.match(module) for module in modules)
         ):
-            _invalid("Knowledge modules must be up to 10 repository ids.")
+            _invalid("지식의 modules에는 저장소 ID를 10개까지 쓸 수 있습니다.")
         importance = entry.get("importance", "normal")
         if importance not in IMPORTANCE:
-            _invalid(f"Knowledge importance must be one of {list(IMPORTANCE)}.")
+            _invalid(f"지식의 importance는 {list(IMPORTANCE)} 중 하나여야 합니다.")
         tags = entry.get("tags", [])
         if (
             not isinstance(tags, list)
             or len(tags) > 10
             or not all(isinstance(tag, str) and TAG.match(tag) for tag in tags)
         ):
-            _invalid("Knowledge tags must be up to 10 lowercase slugs.")
+            _invalid("지식의 tags에는 소문자 슬러그를 10개까지 쓸 수 있습니다.")
         content["roles"] = [role for role in ("all", *CATALOG) if role in roles] + sorted(
             {role for role in roles if is_custom(role)}
         )
@@ -244,18 +245,18 @@ class WikiKnowledge:
 
     def _source(self, value):
         if not isinstance(value, str) or not value or Path(value).is_absolute():
-            _invalid("Knowledge sources are project-relative paths.")
+            _invalid("지식의 출처는 프로젝트 기준 상대 경로여야 합니다.")
         path = self.root / value
         current = self.root
         for part in Path(value).parts:
             current = current / part
             if current.is_symlink():
-                _invalid("Knowledge sources cannot pass through symlinks.")
+                _invalid("지식의 출처 경로에 심볼릭 링크가 있으면 안 됩니다.")
         path = path.resolve()
         if not path.is_relative_to(self.root) or not path.is_file():
-            _invalid(f"Knowledge source is missing: {value}")
+            _invalid(f"지식의 출처 파일이 없습니다: {value}")
         if path.stat().st_size > MAX_SOURCE_BYTES:
-            _invalid(f"Knowledge source is too large: {value}")
+            _invalid(f"지식의 출처 파일이 너무 큽니다: {value}")
         return path
 
     def _sources(self, entry, project_id):
@@ -268,15 +269,15 @@ class WikiKnowledge:
         """
         sources, evidence = entry.get("sources"), entry.get("evidence", [])
         if not isinstance(sources, list) or not isinstance(evidence, list):
-            _invalid("Knowledge sources and evidence must be lists.")
+            _invalid("지식의 sources와 evidence는 목록이어야 합니다.")
         if not 0 < len(sources) <= MAX_SOURCES or len(evidence) > MAX_SOURCES:
             _invalid(
-                f"Knowledge needs 1 to {MAX_SOURCES} sources and at most {MAX_SOURCES} evidence."
+                f"지식에는 출처가 1~{MAX_SOURCES}개, 근거가 {MAX_SOURCES}개 이하여야 합니다."
             )
         requested = [("source", value) for value in sources]
         for value in evidence:
             if not isinstance(value, dict) or value.get("kind") not in EVIDENCE_KINDS:
-                _invalid(f"Evidence kind must be one of {sorted(EVIDENCE_KINDS)}.")
+                _invalid(f"근거 종류는 {sorted(EVIDENCE_KINDS)} 중 하나여야 합니다.")
             target = value.get("id") if value["kind"] == "verification_run" else value.get("path")
             requested.append((value["kind"], target))
         recorded, seen = [], set()
@@ -286,12 +287,12 @@ class WikiKnowledge:
             seen.add((kind, value))
             if kind == "verification_run":
                 if self._passed_run(value, project_id) is None:
-                    _invalid(f"Verification run {value!r} is not a passed run of this project.")
+                    _invalid(f"검증 실행 {value!r}은 이 프로젝트에서 통과한 실행이 아닙니다.")
                 recorded.append({"kind": kind, "id": value})
                 continue
             path = self._source(value)
             if any(ch in value for ch in "`|") or any(ord(ch) < 32 for ch in value):
-                _invalid("Knowledge paths cannot contain backticks, '|' or control characters.")
+                _invalid("지식 경로에는 백틱, '|', 제어 문자를 쓸 수 없습니다.")
             record = {"kind": kind, "path": value, "digest": content_digest(path.read_bytes())}
             if kind == "file":
                 record["commit"] = _committed(path)
@@ -402,7 +403,7 @@ class WikiKnowledge:
 
     def _project(self, project_id):
         if not self.repository.db.rows("SELECT id FROM projects WHERE id=?", (project_id,)):
-            _invalid("Unknown project.")
+            _invalid("알 수 없는 프로젝트입니다.")
 
     def _revisions(self, sql, project_id, item_id):
         return sql.execute(
@@ -444,17 +445,17 @@ class WikiKnowledge:
         for entry in entries:
             item_id, page = entry.get("item_id", ""), entry.get("page", "")
             if not isinstance(item_id, str) or not ITEM_ID.match(item_id):
-                _invalid("Knowledge item_id must look like 'L01' or 'T-PLAYWRIGHT'.")
+                _invalid("지식의 item_id는 'L01'이나 'T-PLAYWRIGHT' 같은 형식이어야 합니다.")
             if page not in PAGES:
-                _invalid(f"Knowledge page must be one of {sorted(PAGES)}.")
+                _invalid(f"지식의 page는 {sorted(PAGES)} 중 하나여야 합니다.")
             prepared.append((item_id, page, self._content(entry), self._sources(entry, project_id)))
         if len({item[0] for item in prepared}) != len(prepared):
-            _invalid("Duplicate item_id in one proposal.")
+            _invalid("한 제안 안에 같은 item_id가 두 번 있습니다.")
         with self.repository.db.transaction() as sql:
             results = []
             for item_id, page, content, sources in prepared:
                 if self._revisions(sql, project_id, item_id):
-                    _invalid(f"Knowledge item {item_id} exists; revise it instead.")
+                    _invalid(f"지식 {item_id}이 이미 있습니다. 새로 만들지 말고 수정하세요.")
                 results.append(self._insert(sql, project_id, item_id, 1, page, content, sources))
             return results
 
@@ -465,10 +466,10 @@ class WikiKnowledge:
         with self.repository.db.transaction() as sql:
             rows = self._revisions(sql, project_id, item_id)
             if not rows:
-                _invalid(f"Unknown knowledge item {item_id}.")
+                _invalid(f"알 수 없는 지식입니다: {item_id}.")
             page = entry.get("page") or rows[-1]["page"]
             if page not in PAGES:
-                _invalid(f"Knowledge page must be one of {sorted(PAGES)}.")
+                _invalid(f"지식의 page는 {sorted(PAGES)} 중 하나여야 합니다.")
             sql.execute(
                 "UPDATE knowledge_revisions SET state='superseded' WHERE project_id=? AND item_id=? AND state='candidate'",
                 (project_id, item_id),
@@ -483,23 +484,23 @@ class WikiKnowledge:
             (project_id, item_id, revision),
         ).fetchone()
         if row is None:
-            _invalid(f"Unknown knowledge revision {item_id} r{revision}.")
+            _invalid(f"알 수 없는 지식 판입니다: {item_id} r{revision}.")
         if row["state"] != "candidate":
             raise DomainError(
                 ErrorCode.STALE_VERSION,
-                f"{item_id} r{revision} is {row['state']}, not a candidate.",
+                f"{item_id} r{revision}은 후보가 아니라 {row['state']} 상태입니다.",
             )
         return row
 
     def approve(self, project_id, item_id, revision, actor):
         if not actor:
-            raise DomainError(ErrorCode.APPROVAL_REQUIRED, "Explicit approver required.")
+            raise DomainError(ErrorCode.APPROVAL_REQUIRED, "승인한 사람을 명시해야 합니다.")
         with self.repository.db.transaction() as sql:
             row = self._candidate(sql, project_id, item_id, revision)
             if _body_mismatch(row):
                 raise DomainError(
                     ErrorCode.STALE_VERSION,
-                    f"{item_id} r{revision} stored body differs from its digest; revise it.",
+                    f"{item_id} r{revision}의 저장된 본문이 해시와 다릅니다. 지식을 수정하세요.",
                 )
             verification = dict(
                 self.verify(json.loads(row["sources_json"]), project_id),
@@ -508,13 +509,13 @@ class WikiKnowledge:
             if verification["state"] == "source_changed":
                 raise DomainError(
                     ErrorCode.STALE_VERSION,
-                    f"{item_id} r{revision} sources changed since proposal; revise it.",
+                    f"{item_id} r{revision}의 출처가 제안 뒤에 바뀌었습니다. 지식을 수정하세요.",
                 )
             if verification["state"] != "verified":
                 raise DomainError(
                     ErrorCode.VERIFICATION_FAILED,
-                    f"{item_id} r{revision} has no final resolution evidence (resolved issue, "
-                    "passing phase output or committed file); revise it with evidence.",
+                    f"{item_id} r{revision}에 최종 해결 근거(해결한 이슈, 통과한 단계 출력, 커밋한 파일)가 "
+                    "없습니다. 근거를 넣어 수정하세요.",
                 )
             approval = {
                 "state": "approved",
@@ -557,14 +558,14 @@ class WikiKnowledge:
 
     def retire(self, project_id, item_id, reason, actor):
         if not reason or not reason.strip():
-            _invalid("A retirement reason is required.")
+            _invalid("지식을 내리는 이유가 필요합니다.")
         with self.repository.db.transaction() as sql:
             row = sql.execute(
                 "SELECT * FROM knowledge_revisions WHERE project_id=? AND item_id=? AND state='active'",
                 (project_id, item_id),
             ).fetchone()
             if row is None:
-                _invalid(f"Knowledge item {item_id} has no active revision.")
+                _invalid(f"지식 {item_id}에 활성 판이 없습니다.")
             approval = dict(
                 json.loads(row["approval_json"]),
                 retired_by=actor,
@@ -786,7 +787,7 @@ class WikiKnowledge:
         if project_id != owner:
             raise DomainError(
                 ErrorCode.POLICY_VIOLATION,
-                f"docs/wiki belongs to project '{owner}'; render another project from its own workspace.",
+                f"docs/wiki는 '{owner}' 프로젝트의 것입니다. 다른 프로젝트는 그 프로젝트의 작업 공간에서 만드세요.",
             )
         relative = self.render_dir(project_id)
         target = self.root / relative
@@ -794,7 +795,7 @@ class WikiKnowledge:
         for part in relative.parts:
             current = current / part
             if current.is_symlink():
-                raise DomainError(ErrorCode.POLICY_VIOLATION, "Wiki directory cannot be a symlink.")
+                raise DomainError(ErrorCode.POLICY_VIOLATION, "위키 폴더는 심볼릭 링크일 수 없습니다.")
         active = self.items(project_id, states={"active"})
         served = [item for item in active if item["verification"]["state"] == "verified"]
         stale = [item for item in active if item["verification"]["state"] != "verified"]

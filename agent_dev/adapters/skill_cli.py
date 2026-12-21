@@ -2,6 +2,7 @@
 
 from pathlib import Path
 
+from agent_dev.adapters import git_guard
 from agent_dev.adapters.project_setup import ProjectSetup
 from agent_dev.adapters.skill_store import SkillStore, cache_root, catalog, detect
 from agent_dev.domain.errors import DomainError, ErrorCode
@@ -35,11 +36,11 @@ def install_root(path: Path) -> Path:
 
     try:
         top = subprocess.run(
-            ["git", "-C", str(path), "rev-parse", "--show-toplevel"],
+            ["git", *git_guard.INTERNAL, "-C", str(path), "rev-parse", "--show-toplevel"],
             capture_output=True,
             text=True, encoding="utf-8", errors="replace",
             timeout=30,
-            check=False,
+            check=False, env=git_guard.env(),
         ).stdout.strip()
     except (OSError, subprocess.TimeoutExpired):
         top = ""

@@ -1,6 +1,7 @@
 """Running a task again puts back what an earlier attempt changed outside its role's scope."""
 
 import json
+import os
 import stat
 import subprocess
 import sys
@@ -9,6 +10,7 @@ from pathlib import Path
 import pytest
 from test_budget_pause import runtime_with
 
+from agent_dev.adapters import git_store
 from agent_dev.adapters.role_execution import (
     capture,
     load_baseline,
@@ -166,6 +168,7 @@ def test_when_putting_back_fails_the_task_stays_stopped_and_the_file_is_untouche
         baseline.write_text(json.dumps(data), encoding="utf-8")
     still = runtime.execute("T", "run-2", runner=runner)
     assert still["state"] == "blocked" and "되돌리지 못했습니다: source.txt." in still["reason"]
+    assert "되돌리는 중에 기준점의 Git 기록을 찾지 못했거나" in still["reason"]  # the cause is said (T-157)
     assert (worktree(runtime) / "source.txt").read_text(encoding="utf-8") == "reviewer edit"
     assert runner.calls.count("reviewer") == 1
     (worktree(runtime) / "source.txt").write_text("developer work", encoding="utf-8")
@@ -305,3 +308,239 @@ def test_put_back_never_writes_through_a_folder_replaced_by_a_link(tmp_path):
     with pytest.raises(OSError):
         restore_paths(bindings, load_baseline(bindings, "attempt-1"), {"frontend": ["src/app.js"]}, tmp_path / "copies")
     assert not (outside / "app.js").exists()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="symbolic links need extra rights on Windows")
+def test_a_new_path_under_a_folder_swapped_for_a_link_is_neither_copied_nor_deleted(tmp_path):
+    """T-154: the new file's folder became a link to a folder outside; the backup copy and the
+    removal both refuse to go through it."""
+    import shutil
+
+    root, bindings = _repo_with(tmp_path, {"src/app.js": b"app\n"})
+    save_baseline(bindings, "attempt-1", capture(bindings))
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "new.txt").write_bytes(b"outside file")
+    shutil.rmtree(root / "src")
+    (root / "src").symlink_to(outside, target_is_directory=True)
+    with pytest.raises(OSError):
+        restore_paths(bindings, load_baseline(bindings, "attempt-1"), {"frontend": ["src/new.txt"]}, tmp_path / "copies")
+    assert (outside / "new.txt").read_bytes() == b"outside file"
+    assert not (tmp_path / "copies" / "frontend" / "src" / "new.txt").exists()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="symbolic links need extra rights on Windows")
+def test_a_folder_swapped_between_the_backup_and_the_removal_is_not_gone_through(tmp_path, monkeypatch):
+    """T-154: Git is asked which paths are new after the backup; a folder swapped for a link in
+    that time is never gone through by the removal."""
+    import shutil
+
+    from agent_dev.adapters import role_execution
+
+    root, bindings = _repo_with(tmp_path, {"src/app.js": b"app\n"})
+    save_baseline(bindings, "attempt-1", capture(bindings))
+    (root / "src" / "new.txt").write_bytes(b"new")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "new.txt").write_bytes(b"outside file")
+    asked = role_execution._git
+
+    swapped = []
+
+    def ask_then_swap(where, *arguments, **keywords):
+        if arguments[:2] == ("cat-file", "-e") and ":" in arguments[2] and not (root / "src").is_symlink():
+            shutil.rmtree(root / "src")
+            (root / "src").symlink_to(outside, target_is_directory=True)
+            swapped.append(arguments[2])
+        return asked(where, *arguments, **keywords)
+
+    monkeypatch.setattr(role_execution, "_git", ask_then_swap)
+    with pytest.raises(OSError):
+        restore_paths(bindings, load_baseline(bindings, "attempt-1"), {"frontend": ["src/new.txt"]}, tmp_path / "copies")
+    assert swapped and (outside / "new.txt").read_bytes() == b"outside file"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="symbolic links need extra rights on Windows")
+def test_put_back_alone_never_writes_through_a_folder_swapped_after_the_backup(tmp_path, monkeypatch):
+    """T-156 (T-154 review): the backup has run; Git is asked for the blob to put back and in that
+    time the folder becomes a link outside. The put-back itself refuses to go through it."""
+    import shutil
+
+    from agent_dev.adapters import role_execution
+
+    root, bindings = _repo_with(tmp_path, {"src/app.js": b"app\n"})
+    save_baseline(bindings, "attempt-1", capture(bindings))
+    (root / "src" / "app.js").write_bytes(b"changed\n")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "app.js").write_bytes(b"outside file")
+    asked = role_execution._git
+    swapped = []
+
+    def ask_then_swap(where, *arguments, **keywords):
+        if arguments[:1] == ("rev-parse",) and not swapped:
+            shutil.rmtree(root / "src")
+            (root / "src").symlink_to(outside, target_is_directory=True)
+            swapped.append(arguments)
+        return asked(where, *arguments, **keywords)
+
+    monkeypatch.setattr(role_execution, "_git", ask_then_swap)
+    with pytest.raises(OSError):
+        restore_paths(bindings, load_baseline(bindings, "attempt-1"), {"frontend": ["src/app.js"]}, tmp_path / "copies")
+    assert swapped and (outside / "app.js").read_bytes() == b"outside file"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="symbolic links need extra rights on Windows")
+def test_the_check_after_put_back_never_reads_through_a_link(tmp_path, monkeypatch):
+    """T-156 (T-154 review): the put-back file is swapped for a link to an outside file with the
+    same bytes; the check refuses it instead of reading the outside file and agreeing."""
+    from agent_dev.adapters import role_execution, safe_write
+
+    root, bindings = _repo_with(tmp_path, {"src/app.js": b"app\n"})
+    save_baseline(bindings, "attempt-1", capture(bindings))
+    (root / "src" / "app.js").write_bytes(b"changed\n")
+    twin = tmp_path / "twin.js"
+    twin.write_bytes(b"app\n")
+    written = safe_write.write
+
+    def write_then_link(base, relative, data, mode=None):
+        written(base, relative, data, mode)
+        (base / relative).unlink()
+        (base / relative).symlink_to(twin)
+
+    monkeypatch.setattr(role_execution.safe_write, "write", write_then_link)
+    with pytest.raises(OSError, match="differs"):
+        restore_paths(bindings, load_baseline(bindings, "attempt-1"), {"frontend": ["src/app.js"]}, tmp_path / "copies")
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the executable bit is POSIX")
+def test_put_back_without_recorded_modes_keeps_the_executable_bit(tmp_path):
+    from agent_dev.adapters import role_execution
+
+    root, _bindings = _repo_with(tmp_path, {"src/run.sh": b"#!/bin/sh\n"})
+    git(root, "update-index", "--chmod=+x", "src/run.sh")
+    git(root, "-c", "user.name=T", "-c", "user.email=t@example.test", "commit", "-qm", "x")
+    tree = subprocess.run(["git", "-C", str(root), "rev-parse", "HEAD^{tree}"], check=True, capture_output=True, text=True).stdout.strip()
+    (root / "src" / "run.sh").write_bytes(b"changed\n")
+    (root / "src" / "run.sh").chmod(0o644)
+    role_execution._put_back(root, tree, "src/run.sh", None, git_store.pin({"worktree": str(root)}))
+    assert (root / "src" / "run.sh").read_bytes() == b"#!/bin/sh\n"
+    assert (root / "src" / "run.sh").stat().st_mode & 0o111
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="symbolic links need extra rights on Windows")
+def test_capture_never_reads_through_a_folder_swapped_after_its_check(tmp_path, monkeypatch):
+    """T-156: capture checks each path is no link inside the worktree, then reads it; a folder
+    swapped for a link outside in between is refused instead of read."""
+    import pathlib
+    import shutil
+
+    root, bindings = _repo_with(tmp_path, {"src/app.js": b"app\n"})
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "app.js").write_bytes(b"outside file")
+    target = root.resolve() / "src" / "app.js"
+    resolve = pathlib.Path.resolve
+    swapped = []
+
+    def resolve_then_swap(self, *arguments, **keywords):
+        result = resolve(self, *arguments, **keywords)
+        if self == target and not swapped:
+            shutil.rmtree(root / "src")
+            (root / "src").symlink_to(outside, target_is_directory=True)
+            swapped.append(self)
+        return result
+
+    monkeypatch.setattr(pathlib.Path, "resolve", resolve_then_swap)
+    from agent_dev.domain.errors import DomainError
+
+    with pytest.raises(DomainError, match="링크"):
+        capture(bindings)
+    assert swapped
+
+
+
+def test_each_reason_a_put_back_stops_is_said_as_what_it_is():
+    """T-157 1-8a: a pruned baseline, a missing permission or a full disk was said to be a link."""
+    import errno
+
+    from agent_dev.adapters import role_execution, safe_write
+
+    said = {
+        "link": role_execution.unrestored_reason(safe_write.LinkInPath("x")),
+        "differs": role_execution.unrestored_reason(role_execution.PutBackDiffers("x")),
+        "git": role_execution.unrestored_reason(subprocess.CalledProcessError(128, ["git"])),
+        "key": role_execution.unrestored_reason(KeyError("frontend")),
+        "timeout": role_execution.unrestored_reason(subprocess.TimeoutExpired(["git"], 30)),
+        "permission": role_execution.unrestored_reason(PermissionError(errno.EACCES, "x")),
+        "disk": role_execution.unrestored_reason(OSError(errno.ENOSPC, "x")),
+    }
+    assert "링크" in said["link"] and all("링크" not in text for kind, text in said.items() if kind != "link")
+    assert "내용이 달라" in said["differs"] and "Git 기록" in said["git"] and "Git 기록" in said["key"]
+    assert "권한" in said["permission"] and "쓰지 못해" in said["disk"] and "제때 답하지" in said["timeout"]
+    assert len(set(said.values())) == 6  # git and key are the same cause
+
+
+def test_a_put_back_that_reads_back_different_raises_its_own_kind(tmp_path, monkeypatch):
+    from agent_dev.adapters import role_execution, safe_write
+
+    root, bindings = _repo_with(tmp_path, {"src/app.js": b"app\n"})
+    save_baseline(bindings, "attempt-1", capture(bindings))
+    (root / "src" / "app.js").write_bytes(b"changed\n")
+    monkeypatch.setattr(safe_write, "read_regular", lambda *_a: b"not what was there\n")
+    with pytest.raises(role_execution.PutBackDiffers):
+        restore_paths(bindings, load_baseline(bindings, "attempt-1"), {"frontend": ["src/app.js"]}, tmp_path / "copies")
+
+
+def _as_earlier_version(tmp_path):
+    path = tmp_path / ".attempts" / "attempt-1.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data.pop("format"), data.pop("modes")  # what 0.5.0 wrote
+    path.write_text(json.dumps(data), encoding="utf-8")
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="symbolic links need extra rights on Windows")
+def test_an_earlier_version_baseline_never_writes_through_a_folder_swapped_for_a_link(tmp_path, monkeypatch):
+    """T-157 1-7: 0.5.0's baselines were put back by git restore, writing in the worktree itself;
+    the folder is swapped while the bytes are read, so git's own link check came too early."""
+    import shutil
+
+    from agent_dev.adapters import role_execution
+
+    root, bindings = _repo_with(tmp_path, {"src/app.js": b"app\n"})
+    save_baseline(bindings, "attempt-1", capture(bindings))
+    _as_earlier_version(tmp_path)
+    (root / "src" / "app.js").write_bytes(b"changed\n")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    real_run, swapped, commands = role_execution.subprocess.run, [], []
+
+    def run(command, *args, **kwargs):
+        commands.append(list(command))
+        if not swapped and ("restore" in command or "--filters" in command or "blob" in command):
+            swapped.append(1)  # swapped right before the bytes are read (or git writes them)
+            shutil.rmtree(root / "src")
+            (root / "src").symlink_to(outside, target_is_directory=True)
+        return real_run(command, *args, **kwargs)
+
+    monkeypatch.setattr(role_execution.subprocess, "run", run)
+    try:
+        restore_paths(bindings, load_baseline(bindings, "attempt-1"), {"frontend": ["src/app.js"]}, tmp_path / "copies")
+    except OSError:
+        pass
+    monkeypatch.undo()
+    assert swapped and not (outside / "app.js").exists()
+    assert not [c for c in commands if "restore" in c]  # git never writes in the worktree itself
+
+
+def test_an_earlier_version_baseline_is_put_back_as_git_restore_would_under_autocrlf(tmp_path):
+    root, bindings = _repo_with(tmp_path, {"notes.txt": b"one\ntwo\n"}, ("core.autocrlf", "true"))
+    save_baseline(bindings, "attempt-1", capture(bindings))
+    _as_earlier_version(tmp_path)
+    (root / "notes.txt").write_bytes(b"changed\n")
+    restore_paths(bindings, load_baseline(bindings, "attempt-1"), {"frontend": ["notes.txt"]}, tmp_path / "copies")
+    ours = (root / "notes.txt").read_bytes()
+    (root / "notes.txt").write_bytes(b"changed\n")
+    env = {"PATH": os.environ.get("PATH", ""), "HOME": str(tmp_path), "GIT_CONFIG_NOSYSTEM": "1"}
+    subprocess.run(["git", "-C", str(root), "restore", "--worktree", "--", "notes.txt"], check=True, env=env)
+    assert ours == (root / "notes.txt").read_bytes() == b"one\r\ntwo\r\n"

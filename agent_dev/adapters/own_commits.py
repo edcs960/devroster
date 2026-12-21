@@ -17,7 +17,7 @@ import json
 import sqlite3
 
 from agent_dev.adapters.worktrees import OWN_TRAILER, git
-from agent_dev.domain.errors import DomainError
+from agent_dev.domain.errors import DomainError, ErrorCode
 
 STARTED = "PublishCommitStarted"
 CREATED = "PublishCommitCreated"
@@ -68,44 +68,83 @@ def _open_parent(db, task_id, repository):
     return parent
 
 
-def _is_own_commit_on(worktree, task_id, parent):
+def _is_own_commit_on(worktree, task_id, parent, pin=None):
     try:
-        head = git(worktree, "rev-parse", "HEAD")
-        line = git(worktree, "rev-list", "--parents", "-n", "1", "HEAD").split()
-        trailers = git(worktree, "log", "-1", f"--format=%(trailers:key={OWN_TRAILER},valueonly,separator=%x1d)", "HEAD")
+        head = git(worktree, "rev-parse", "HEAD", pin=pin)
+        line = git(worktree, "rev-list", "--parents", "-n", "1", "HEAD", pin=pin).split()
+        trailers = git(worktree, "log", "-1", f"--format=%(trailers:key={OWN_TRAILER},valueonly,separator=%x1d)", "HEAD",
+                       pin=pin)  # fmt: skip
     except DomainError:
         return None
     single_parent_on = line == [head, parent] and head != parent  # no merge, no root, no reuse
     return head if single_parent_on and task_id in [value.strip() for value in trailers.split("\x1d")] else None
 
 
-def recover(store, lease, task_id, repository, worktree):
-    """Close a start left open by a crash between DevRoster's commit and its record."""
+def recover(store, lease, task_id, repository, worktree, pin=None):
+    """Close a start left open by a crash between DevRoster's commit and its record. ``pin``
+    (git_store.Pin): the worktree's own Git folders, never its ``.git`` (T-160 PR-3c)."""
     parent = _open_parent(store.db, task_id, repository)
     if parent is None:
         return
-    head = _is_own_commit_on(worktree, task_id, parent)
+    head = _is_own_commit_on(worktree, task_id, parent, pin)
     payload = {"repository": repository, "sha": head}
     if head:
         payload["recovered"] = True
     _record(store, lease, task_id, CREATED, payload)
 
 
-def commit(store, lease, task_id, repository, worktree, step):
+def commit(store, lease, task_id, repository, worktree, step, pin=None):
     """Run DevRoster's commit ``step`` (returns a PublishResult) between its two records."""
-    recover(store, lease, task_id, repository, worktree)
-    parent = git(worktree, "rev-parse", "HEAD")
+    recover(store, lease, task_id, repository, worktree, pin)
+    parent = git(worktree, "rev-parse", "HEAD", pin=pin)
     _record(store, lease, task_id, STARTED, {"repository": repository, "parent": parent})
     try:
         result = step()
     except BaseException:
         try:
-            unchanged = git(worktree, "rev-parse", "HEAD") == parent
+            unchanged = git(worktree, "rev-parse", "HEAD", pin=pin) == parent
         except DomainError:
             unchanged = False
         if unchanged:  # nothing was committed: close the start so no later commit can claim it
             _record(store, lease, task_id, CREATED, {"repository": repository, "sha": None})
         raise
-    sha = git(worktree, "rev-parse", "HEAD") if result.committed else None
+    sha = git(worktree, "rev-parse", "HEAD", pin=pin) if result.committed else None
     _record(store, lease, task_id, CREATED, {"repository": repository, "sha": sha})
     return result
+
+
+# T-161: the GitHub repository a publish's gh calls name, recorded before the first of them.
+TARGET = "PublishTargetChosen"
+TARGET_CHANGED = (
+    "처음 게시할 때 정한 GitHub 저장소({chosen})와 지금 push 주소의 저장소({found})가 달라 게시하지 않았습니다. "
+    "원격 주소를 처음대로 돌리거나 작업을 다시 승인해 주세요."
+)
+TARGET_UNKNOWN = (
+    "이 PR은 어느 GitHub 저장소에 만들었는지 기록이 없는 이전 게시라 확인하지 않았습니다. "
+    "GitHub에서 PR을 직접 확인해 처리하고, DevRoster에서는 작업을 취소한 뒤 다시 진행해 주세요."
+)
+
+
+def chosen_target(db, task_id, key):
+    """The repository the publish with idempotency ``key`` chose, or None (none recorded)."""
+    for _, _, payload in _events(db, task_id, (TARGET,)):
+        if isinstance(payload, dict) and payload.get("key") == key and isinstance(payload.get("github_repository"), str):
+            return payload["github_repository"]
+    return None
+
+
+def same_target(db, task_id, key, found):
+    """The recorded repository of this publish (None: none recorded), refused when ``found`` differs."""
+    chosen = chosen_target(db, task_id, key)
+    if chosen is not None and chosen.lower() != found.lower():
+        raise DomainError(ErrorCode.POLICY_VIOLATION, TARGET_CHANGED.format(chosen=chosen, found=found))
+    return chosen
+
+
+def keep_target(store, lease, task_id, key, repository, found):
+    """Record ``found`` for this publish the first time; a retry must find the same one."""
+    chosen = same_target(store.db, task_id, key, found)
+    if chosen is None:
+        _record(store, lease, task_id, TARGET, {"key": key, "repository": repository, "github_repository": found})
+        return found
+    return chosen

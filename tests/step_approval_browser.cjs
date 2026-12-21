@@ -50,7 +50,9 @@ const {chromium}=require(process.argv[2]);
    marker++;const note='T-93 '+marker;
    await page.unroute('**/api/agent/tasks');
    await page.route('**/api/agent/tasks',async route=>{const response=await route.fetch();const body=await response.json();
-    for(const t of body.tasks)if(t.id==='DAG'&&t.next)t.next.note=note;await route.fulfill({response,json:body});});
+    for(const t of body.tasks)if(t.id==='DAG'&&t.next)t.next.note=note;
+    // A poll still in this handler when the next changeTask unroutes it is let through by Playwright.
+    await route.fulfill({response,json:body}).catch(error=>{if(!/already handled/.test(error.message))throw error;});});
    await page.waitForFunction(()=>!pollBusy);await page.evaluate(()=>refresh());
   };
   const toast=text=>page.locator('.toast',{hasText:text}).first().waitFor();
@@ -112,7 +114,7 @@ const {chromium}=require(process.argv[2]);
 
   // 409 from the server: latest state and a notice.
   await openTask('DAG2');
-  await page.route('**/api/workflows/approve',route=>route.fulfill({status:409,contentType:'application/json',body:JSON.stringify({error:'STALE_VERSION',message:'Approval node version or generation changed.'})}));
+  await page.route('**/api/workflows/approve',route=>route.fulfill({status:409,contentType:'application/json',body:JSON.stringify({error:'STALE_VERSION',message:'승인할 단계의 버전이나 회차가 바뀌었습니다. 화면을 새로고침한 뒤 다시 승인하세요.'})}));
   await card('human').getByRole('button',{name:'승인'}).click();await dialog.locator('[data-ok]').click();
   await page.locator('#step-panel .step-banner .notice').filter({hasText:'다른 곳에서 먼저 결정'}).waitFor();
   await page.unroute('**/api/workflows/approve');
@@ -177,10 +179,11 @@ const {chromium}=require(process.argv[2]);
    // Approve A, switch to B while A's state reloads, type in B: A's late answer leaves B alone.
    await p2.goto(base+'/agent?task=DAG5&panel=steps');await c2('human').waitFor();
    let armed=false,reloadRelease;const reloadGate=new Promise(r=>reloadRelease=r);
+   const approvedA=p2.waitForEvent('requestfinished',{predicate:r=>r.method()==='POST'&&r.url().endsWith('/api/workflows/approve')});
    p2.on('requestfinished',r=>{if(r.method()==='POST'&&r.url().endsWith('/api/workflows/approve'))armed=true;});
    await p2.route(url=>url.pathname.endsWith('/api/workflows/executionstate')&&url.searchParams.get('task_id')==='DAG5',async route=>{if(armed)await reloadGate;await route.continue();});
    await c2('human').getByRole('button',{name:'승인'}).click();await d2.locator('[data-ok]').click();
-   await p2.waitForFunction(()=>true);await p2.waitForTimeout(300);
+   await approvedA;
    assert.ok(armed,'the approval was sent');
    await p2.evaluate(()=>selectTask(taskRows.find(t=>t.id==='DAG4'),false));
    await p2.waitForFunction(()=>steps.data?.task_id==='DAG4');await c2('human').locator('textarea').fill('B 메모');

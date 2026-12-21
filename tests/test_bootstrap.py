@@ -53,3 +53,28 @@ def test_every_installed_entry_point_runs_the_messenger_command(tmp_path):
     from agent_dev import fa
 
     assert "entrypoints" in Path(fa.__file__).read_text(encoding="utf-8")
+
+
+def test_an_unknown_command_is_named_in_korean(capsys):
+    from agent_dev import entrypoints
+
+    with pytest.raises(SystemExit) as stopped:
+        entrypoints.main(["no-such-command"])
+    assert stopped.value.code == 2
+    assert capsys.readouterr().out.strip() == "알 수 없는 명령입니다(no-such-command). devroster --help로 명령 목록을 확인하세요."
+
+
+def test_cli_and_app_help_is_korean():
+    import ast
+
+    from audit_scan import is_english
+
+    root = Path(__file__).resolve().parents[1] / "agent_dev"
+    english = [
+        (path.name, node.value.value)
+        for path in (root / "adapters/command_line.py", root / "app.py", root / "entrypoints.py")
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8")))
+        if isinstance(node, ast.keyword) and node.arg == "help"
+        and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str) and is_english(node.value.value)
+    ]
+    assert english == []

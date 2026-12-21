@@ -6,6 +6,8 @@ import sqlite3
 import time
 from pathlib import Path
 
+from agent_dev.adapters import honeytoken_checks
+from agent_dev.domain.honeytoken import STUDIO_SAVE
 from agent_dev.domain.studio import StudioError, current_names, serialize
 
 SCHEMA = """
@@ -293,6 +295,10 @@ class StudioStore:
 
         if table not in {"specs", "mocks"}:
             raise StudioError("잘못된 버전 종류입니다.")
+        # Every spec and mock revision, written by a person or generated (a decoy value spelled
+        # with escapes in an AI answer is decoded here): never stored with a decoy (T-143 D20).
+        if honeytoken_checks.studio_input(payload):
+            raise StudioError(STUDIO_SAVE, 409)
         number = db.execute(
             f"SELECT COALESCE(MAX(revision),0)+1 FROM {table} WHERE project_id=?", (project_id,)
         ).fetchone()[0]

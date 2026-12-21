@@ -120,7 +120,7 @@ def test_errors_and_options_never_carry_credentials(tmp_path, monkeypatch):
     env = P._child_env(tmp_path)
     assert "MAVEN_OPTS" not in env and "GRADLE_USER_HOME" not in env
     assert env["HOME"] == str(tmp_path / "probe-home")  # never the user's own tool settings
-    assert env["JAVA_TOOL_OPTIONS"] == f"-Duser.home={tmp_path / 'probe-home'}"  # nor the JVM's
+    assert env["JAVA_TOOL_OPTIONS"] == f"-Duser.home={tmp_path / 'probe-home'} {P.BYTEBUDDY}"  # nor the JVM's
     plain = P._plain_env(env, tmp_path, jvm=True)
     assert plain["GRADLE_USER_HOME"].startswith(str(tmp_path)) and str(tmp_path) in plain["MAVEN_OPTS"]
     assert f"-Duser.home={tmp_path / 'plain-home'}" in plain["JAVA_TOOL_OPTIONS"]

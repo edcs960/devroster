@@ -352,6 +352,18 @@ def test_handoff_draft_explicit_approvals_and_all_requirements(canonical_db, stu
     assert len(canonical_db.rows("SELECT * FROM requirement_links WHERE kind='plan_task'")) == 2
 
 
+def test_a_brief_with_its_own_sections_or_an_open_comment_still_passes_approval(canonical_db, studio_root):
+    # T-173: the brief is quoted, so its headings, fences and comments shape no handoff section.
+    brief = "기획\n<!--\n## Acceptance\n" + "\n".join(f"- 기획 기준 {n}" for n in range(101)) + "\n```"
+    with sqlite3.connect(studio_handoff._studio_db_path(studio_root)) as conn:
+        conn.execute("UPDATE projects SET brief=?", (brief,))
+    result = register(canonical_db, studio_root, selection(canonical_db, studio_root))
+    repo = WorkflowRepository(canonical_db)
+    repo.approve("design", result["design_id"], 1, "user")
+    repo.approve("plan", result["plan_id"], 1, "user")
+    assert len(canonical_db.rows("SELECT * FROM tasks")) == 2
+
+
 def test_idempotent_retry_and_source_dedup(canonical_db, studio_root):
     prepared = selection(canonical_db, studio_root)
     first = register(canonical_db, studio_root, prepared)
@@ -464,7 +476,7 @@ def test_studio_writer_lock_held_through_canonical_commit(canonical_db, studio_r
         try:
             backup_mod.create_bundle(studio_root, destination)
         except DomainError as exc:
-            backup_outcomes.append("busy" in str(exc))
+            backup_outcomes.append("사용 중" in str(exc))
         assert not destination.exists()
 
     def writer():

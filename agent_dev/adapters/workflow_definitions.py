@@ -101,7 +101,7 @@ LABELS = {
 
 def preset(preset_id):
     if preset_id not in PRESET_ROLES:
-        raise DomainError(ErrorCode.INVALID_INPUT, "Unknown Workflow preset.")
+        raise DomainError(ErrorCode.INVALID_INPUT, "알 수 없는 Workflow 프리셋입니다. 프리셋 목록에서 고르세요.")
 
     def condition(role):
         if preset_id in {"full-feature", "fmea-feature"} and role in {
@@ -301,7 +301,7 @@ def check_custom_roles(graph, profile):
     ]
     if unknown:
         raise DomainError(
-            ErrorCode.INVALID_INPUT, "Unregistered project role: " + ", ".join(unknown)
+            ErrorCode.INVALID_INPUT, "등록되지 않은 프로젝트 역할입니다(" + ", ".join(unknown)[:200] + "). 프로젝트 역할로 먼저 등록하세요."
         )
 
 
@@ -354,7 +354,7 @@ class WorkflowDefinitions:
             (project_id,),
         )
         if not rows:
-            raise DomainError(ErrorCode.INVALID_INPUT, "Unknown project.")
+            raise DomainError(ErrorCode.INVALID_INPUT, "알 수 없는 프로젝트입니다.")
         return json.loads(rows[0]["content_json"])
 
     def projects(self):
@@ -378,7 +378,7 @@ class WorkflowDefinitions:
         self._profile(project_id)
         if workflow_id in PRESET_ROLES:
             if version not in {None, 1}:
-                raise DomainError(ErrorCode.INVALID_INPUT, "Unknown preset version.")
+                raise DomainError(ErrorCode.INVALID_INPUT, "알 수 없는 프리셋 버전입니다. 버전 번호를 확인하거나 화면을 새로고침하세요.")
             return {
                 "document": preset(workflow_id),
                 "version": 1,
@@ -390,7 +390,7 @@ class WorkflowDefinitions:
             (project_id, workflow_id, version, version),
         )
         if not rows:
-            raise DomainError(ErrorCode.INVALID_INPUT, "Unknown Workflow version.")
+            raise DomainError(ErrorCode.INVALID_INPUT, "알 수 없는 Workflow 버전입니다. 버전 번호를 확인하거나 화면을 새로고침하세요.")
         row = rows[0]
         versions = self.store.db.rows(
             "SELECT version,digest,created_at FROM workflow_versions WHERE project_id=? AND workflow_id=? ORDER BY version DESC",
@@ -437,7 +437,7 @@ class WorkflowDefinitions:
                 provider = node.get("provider")
                 if provider and provider not in registered:
                     raise WorkflowValidationError(
-                        "Node provider must be registered and enabled.", node=node["id"], field="provider"
+                        "단계의 제공자는 등록되고 켜져 있어야 합니다.", node=node["id"], field="provider"
                     )
                 fixed = node.get("model") not in {None, "", "auto"} or node.get("effort") not in {
                     None,
@@ -447,7 +447,7 @@ class WorkflowDefinitions:
                 if fixed:
                     if not provider:
                         raise WorkflowValidationError(
-                            "Fixed model/effort requires an explicit registered provider.",
+                            "모델이나 추론 강도를 고정하려면 등록된 제공자를 직접 지정하세요.",
                             node=node["id"],
                             field="model" if node.get("model") not in {None, "", "auto"} else "effort",
                         )
@@ -486,10 +486,10 @@ class WorkflowDefinitions:
         graph = self.validate(document, project_id)["document"]
         if graph["id"] in PRESET_ROLES:
             raise DomainError(
-                ErrorCode.POLICY_VIOLATION, "Built-in preset is immutable. Clone with a new ID."
+                ErrorCode.POLICY_VIOLATION, "기본 제공 프리셋은 바꿀 수 없습니다. 새 ID로 복제해 쓰세요."
             )
         if type(expected_version) is not int or expected_version < 0:
-            raise DomainError(ErrorCode.INVALID_INPUT, "Expected Workflow version required.")
+            raise DomainError(ErrorCode.INVALID_INPUT, "기준 Workflow 버전이 필요합니다. 화면을 새로고침하거나 기준 버전을 지정하세요.")
         with self.store.db.transaction() as sql:
             row = sql.execute(
                 "SELECT current_version FROM workflow_definitions WHERE project_id=? AND id=?",
@@ -498,7 +498,7 @@ class WorkflowDefinitions:
             current = row[0] if row else 0
             if current != expected_version:
                 raise DomainError(
-                    ErrorCode.STALE_VERSION, "Workflow changed in another tab; draft preserved."
+                    ErrorCode.STALE_VERSION, "다른 탭에서 Workflow가 바뀌었습니다. 작성 중인 내용은 남겨 두었으니 새로 불러와 다시 저장하세요."
                 )
             version = current + 1
             sql.execute(

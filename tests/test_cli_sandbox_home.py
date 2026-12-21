@@ -47,6 +47,21 @@ def test_preparing_makes_the_hidden_places_and_refuses_links(tmp_path):
     assert "링크" in H.prepare(home, own)
 
 
+@pytest.mark.skipif(os.name == "nt", reason="hard links")
+def test_a_hidden_file_that_is_a_hard_link_of_another_is_refused(tmp_path):
+    """Written outside isolation, a hard-linked history.jsonl or CLAUDE.md would change the other
+    file too (T-150)."""
+    home = tmp_path / "claude"
+    home.mkdir()
+    own = H.session_folder(home, tmp_path)
+    assert H.prepare(home, own) == ""
+    assert H.hidden(home, own)[1] == ""
+    for name in H.HIDDEN_FILES:
+        os.link(home / name, tmp_path / f"{name}.elsewhere")
+        assert "하드 링크" in H.hidden(home, own)[1]
+        os.unlink(tmp_path / f"{name}.elsewhere")
+
+
 def test_the_places_are_checked_before_they_are_opened(tmp_path):
     home = tmp_path / "claude"
     (home / "keep").mkdir(parents=True)
@@ -100,7 +115,7 @@ def test_linux_binds_hide_the_other_places_and_bring_the_session_folder_back(tmp
     projects = os.path.dirname(spec.app_own)
     assert ("--tmpfs", projects, "--bind") in joined or args[args.index(projects) - 1] == "--tmpfs"
     history = os.path.join(spec.app_home, "history.jsonl")
-    assert args[args.index(history) - 2 : args.index(history)] == ["--bind", "/dev/null"]
+    assert args[args.index(history) - 2 : args.index(history)] == ["--dev-bind", "/dev/null"]
     order = [p for p in args if p in (spec.app_home, projects, spec.app_own)]
     assert order.index(spec.app_home) < order.index(projects) < order.index(spec.app_own)  # shallower first
 
@@ -244,8 +259,8 @@ CLAUDE_DARWIN = [
     "(deny file-write* (subpath RW0))",
     "(deny PIN (literal RP...))",
 ]
-CLAUDE_LINUX = [("--bind", "."), ("--bind", "CLAUDE.md"), ("--tmpfs", "agents"), ("--tmpfs", "commands"),
-                ("--tmpfs", "debug"), ("--tmpfs", "file-history"), ("--bind", "history.jsonl"), ("--tmpfs", "output-styles"),
+CLAUDE_LINUX = [("--bind", "."), ("--dev-bind", "CLAUDE.md"), ("--tmpfs", "agents"), ("--tmpfs", "commands"),
+                ("--tmpfs", "debug"), ("--tmpfs", "file-history"), ("--dev-bind", "history.jsonl"), ("--tmpfs", "output-styles"),
                 ("--tmpfs", "plans"), ("--tmpfs", "projects"), ("--tmpfs", "session-env"), ("--tmpfs", "shell-snapshots"),
                 ("--tmpfs", "skills"), ("--tmpfs", "statsig"), ("--tmpfs", "todos"), ("--bind", "projects/<own>"),
                 ("--ro-bind", "../claude-settings/abc.json")]  # fmt: skip
@@ -274,3 +289,17 @@ def test_claude_s_narrowed_rules_keep_their_shape(tmp_path):
     own = Path(os.path.relpath(spec.app_own, spec.app_home)).as_posix()
     binds = [(mounts[p][0], Path(os.path.relpath(p, spec.app_home)).as_posix().replace(own, "projects/<own>")) for p in again]
     assert binds == CLAUDE_LINUX
+
+
+@pytest.mark.skipif(os.name == "nt", reason="links")
+def test_what_runs_later_in_a_gemini_home_is_kept_from_being_written_and_runs(tmp_path):
+    """Gemini's home is read-only in the run (Codex PR② verify 1·2, P3): an editor's settings there
+    are kept from being written like anywhere else, and no write-again overlap refuses the run."""
+    home = gemini_home(tmp_path)
+    (tmp_path / "h").mkdir()
+    (tmp_path / "h" / ".vimrc").symlink_to(home / ".gemini" / "settings.json")
+    spec = gemini_spec(tmp_path, home)
+    settings = str((home / ".gemini" / "settings.json").resolve())
+    assert not spec.refused and settings in spec.protected_write, spec.refused
+    args = G.bwrap_args(spec, environ={}, uid=None)
+    assert args[args.index(str(home.resolve())) - 1] == "--tmpfs"

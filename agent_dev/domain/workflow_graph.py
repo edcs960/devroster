@@ -4,7 +4,7 @@ import json
 import re
 from copy import deepcopy
 from itertools import pairwise
-from typing import NoReturn
+from typing import Any, NoReturn
 
 from agent_dev.domain.content import digest
 from agent_dev.domain.errors import DomainError, ErrorCode
@@ -68,7 +68,7 @@ def invalid(message, *, node=None, field=None, edge=None) -> NoReturn:
 
 def identifier(value):
     if not isinstance(value, str) or not _ID.fullmatch(value):
-        invalid("Workflow identifier must be 1–80 safe characters.")
+        invalid("Workflow ID는 영문·숫자로 시작하고 영문·숫자·_·- 로 된 1~80자여야 합니다.")
     return value
 
 
@@ -76,37 +76,37 @@ def strings(value, field):
     if not isinstance(value, list) or any(
         not isinstance(x, str) or not x or len(x) > 500 for x in value
     ):
-        invalid("Invalid string list: " + field, field=field)
+        invalid("문자열 목록이 올바르지 않습니다: " + field, field=field)
 
 
 def normalize(document, *, modules=None, gates=None, roles=ROLES):
     try:
         return _normalize(document, modules=modules, gates=gates, roles=roles)
     except (TypeError, KeyError, AttributeError, OverflowError, RecursionError):
-        invalid("Malformed Workflow field type or excessive nesting.")
+        invalid("Workflow 항목의 형식이 틀렸거나 너무 깊게 중첩되었습니다.")
 
 
 def _normalize(document, *, modules=None, gates=None, roles=ROLES):
     if not isinstance(document, dict):
-        invalid("Workflow document must be an object.")
+        invalid("Workflow 문서는 JSON 객체여야 합니다.")
     try:
         encoded = json.dumps(document, allow_nan=False).encode()
     except (ValueError, TypeError):
-        invalid("Workflow must contain finite JSON values.")
+        invalid("Workflow에는 유한한 JSON 값만 쓸 수 있습니다.")
     if len(encoded) > 1_000_000:
-        invalid("Workflow document exceeds 1MB.")
+        invalid("Workflow 문서가 1MB를 넘습니다.")
     if set(document) - {"schema_version", "id", "name", "description", "nodes", "edges", "layout"}:
-        invalid("Unknown Workflow document field.")
+        invalid("알 수 없는 Workflow 문서 항목입니다.")
     if type(document.get("schema_version")) is not int or document["schema_version"] != 1:
-        invalid("Workflow schema_version 1 required.")
+        invalid("Workflow schema_version은 1이어야 합니다.")
     identifier(document.get("id"))
     if not isinstance(document.get("name"), str) or not 1 <= len(document["name"]) <= 200:
-        invalid("Workflow name must be 1–200 characters.")
+        invalid("Workflow 이름은 1~200자여야 합니다.")
     if (
         not isinstance(document.get("description", ""), str)
         or len(document.get("description", "")) > 4000
     ):
-        invalid("Workflow description exceeds limit.")
+        invalid("Workflow 설명은 4,000자 이하 문자열이어야 합니다. 설명을 줄이세요.")
     nodes, edges = document.get("nodes"), document.get("edges")
     if (
         not isinstance(nodes, list)
@@ -114,22 +114,23 @@ def _normalize(document, *, modules=None, gates=None, roles=ROLES):
         or not isinstance(edges, list)
         or len(edges) > 120
     ):
-        invalid("Workflow requires 1–60 nodes and at most 120 edges.")
+        invalid("Workflow는 단계 1~60개, 연결 120개 이하여야 합니다.")
     result = deepcopy(document)
     ids = set()
     for node in result["nodes"]:
         try:
             if not isinstance(node, dict) or node.get("kind") not in KINDS:
-                invalid("Unknown node kind.", field="kind")
+                invalid("알 수 없는 단계 종류입니다. role·condition·approval·verification·merge·tool 중에서 고르세요.", field="kind")
             if not isinstance(node.get("id"), str) or not _ID.fullmatch(node["id"]):
-                invalid("Workflow identifier must be 1–80 safe characters.", field="id")
+                invalid("단계 ID는 영문·숫자로 시작하고 영문·숫자·_·- 로 된 1~80자여야 합니다.", field="id")
             if node["id"] in ids:
-                invalid("Duplicate node ID: " + node["id"], field="id")
+                invalid("단계 ID가 중복됩니다(" + node["id"] + "). 다른 ID를 쓰세요.", field="id")
             ids.add(node["id"])
             if set(node) - (COMMON | FIELDS[node["kind"]]):
-                invalid("Unknown node field: " + node["id"])
+                unknown = ", ".join(sorted(map(str, set(node) - (COMMON | FIELDS[node["kind"]]))))[:200]
+                invalid("단계 " + node["id"] + "에 알 수 없는 항목이 있습니다(" + unknown + "). 그 항목을 지우세요.")
             if "label" in node and (not isinstance(node["label"], str) or len(node["label"]) > 200):
-                invalid("Invalid node label.", field="label")
+                invalid("단계 이름은 200자 이하 문자열이어야 합니다.", field="label")
             if "position" in node and (
                 not isinstance(node["position"], dict)
                 or set(node["position"]) != {"x", "y"}
@@ -137,7 +138,7 @@ def _normalize(document, *, modules=None, gates=None, roles=ROLES):
                     type(v) not in {int, float} or abs(v) > 100000 for v in node["position"].values()
                 )
             ):
-                invalid("Invalid node position.", field="position")
+                invalid("단계 위치는 x·y 숫자(±100000 이내)만 가진 객체여야 합니다.", field="position")
             kind = node["kind"]
             if kind == "role":
                 try:
@@ -146,22 +147,22 @@ def _normalize(document, *, modules=None, gates=None, roles=ROLES):
                     invalid(str(error), field="role_id")
                 # Custom roles are checked against the project roster where the profile is known.
                 if node["role_id"] not in roles and not is_custom(node["role_id"]):
-                    invalid("Unregistered role.", field="role_id")
+                    invalid("등록되지 않은 역할입니다. 역할 목록에 있는 역할을 고르세요.", field="role_id")
                 if "module" in node and (
                     not isinstance(node["module"], str)
                     or modules is not None
                     and node["module"] not in modules
                 ):
-                    invalid("Unknown module: " + str(node["module"])[:80], field="module")
+                    invalid("알 수 없는 모듈입니다(" + str(node["module"])[:80] + "). 등록된 저장소 모듈을 고르세요.", field="module")
                 for field in ("allowed_paths", "reentry_targets", "tools"):
                     if field in node:
                         strings(node[field], field)
                 for path in node.get("allowed_paths", []):
                     if path.startswith("/") or ".." in path.split("/") or "\\" in path:
-                        invalid("Node path escapes project.", field="allowed_paths")
+                        invalid("단계 경로가 프로젝트 밖을 가리킵니다.", field="allowed_paths")
                 for field in ("model", "provider", "role_file"):
                     if field in node and (not isinstance(node[field], str) or len(node[field]) > 500):
-                        invalid("Invalid role setting: " + field, field=field)
+                        invalid("역할 설정이 올바르지 않습니다: " + field, field=field)
                 if node.get("effort", "auto") not in {
                     "auto",
                     "low",
@@ -171,19 +172,19 @@ def _normalize(document, *, modules=None, gates=None, roles=ROLES):
                     "max",
                     "ultra",
                 }:
-                    invalid("Unknown reasoning effort.", field="effort")
+                    invalid("알 수 없는 추론 강도입니다. 목록에 있는 값을 고르세요.", field="effort")
                 if "timeout_seconds" in node and (
                     type(node["timeout_seconds"]) is not int or not 1 <= node["timeout_seconds"] <= 7200
                 ):
-                    invalid("Invalid node timeout.", field="timeout_seconds")
+                    invalid("단계 시간 제한은 1~7200초 정수로 쓰세요.", field="timeout_seconds")
                 if node.get("design_reference", "auto") not in {"auto", "none", "stitch", "figma", "both"}:
-                    invalid("Invalid design reference.", field="design_reference")
+                    invalid("디자인 참고 자료는 auto·none·stitch·figma·both 중에서 고르세요.", field="design_reference")
                 if "cross_check" in node and node["cross_check"] not in {"off", "optional", "required"}:
-                    invalid("Invalid cross-check policy.", field="cross_check")
+                    invalid("교차 확인 정책은 off·optional·required 중에서 고르세요.", field="cross_check")
                 if "session" in node and (
                     not isinstance(node["session"], str) or not _ID.fullmatch(node["session"])
                 ):
-                    invalid("Invalid session identifier.", field="session")
+                    invalid("세션 ID는 영문·숫자로 시작하고 영문·숫자·_·- 로 된 1~80자여야 합니다.", field="session")
             elif kind == "condition":
                 if (
                     node.get("field") not in CONDITION_FIELDS
@@ -193,44 +194,44 @@ def _normalize(document, *, modules=None, gates=None, roles=ROLES):
                     and node["equals"] not in {"yes", "no"}
                 ):
                     invalid(
-                        "Condition requires trusted field and string equals.",
+                        "조건은 정해진 항목과 1~80자 일치 값으로만 쓸 수 있습니다(디자인 자료 유무 조건은 yes·no).",
                         field="field" if node.get("field") not in CONDITION_FIELDS else "equals",
                     )
             elif kind == "verification":
                 strings(node.get("gate_ids"), "gate_ids")
                 # "fail": a red check before development (the new tests must fail first).
                 if node.get("expect", "pass") not in {"pass", "fail"}:
-                    invalid("Verification expect must be pass or fail.", field="expect")
+                    invalid("검증 expect는 pass나 fail이어야 합니다.", field="expect")
                 if gates is not None and set(node["gate_ids"]) - set(gates):
                     invalid(
-                        "Unknown verification gate: " + ", ".join(sorted(set(node["gate_ids"]) - set(gates)))[:200],
+                        "알 수 없는 검사입니다(" + ", ".join(sorted(set(node["gate_ids"]) - set(gates)))[:200] + "). 등록된 검사를 고르세요.",
                         field="gate_ids",
                     )
             elif kind == "approval":
                 if "actor" in node and (
                     not isinstance(node["actor"], str) or not 1 <= len(node["actor"]) <= 120
                 ):
-                    invalid("Invalid approval actor.", field="actor")
+                    invalid("승인 주체는 1~120자 문자열로 쓰세요.", field="actor")
             elif kind == "tool":
                 for field in ("connection_id", "operation", "capability"):
                     if not isinstance(node.get(field), str) or not re.fullmatch(
                         r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,119}", node[field]
                     ):
-                        invalid("Invalid tool identity: " + field, field=field)
+                        invalid("도구 식별 정보가 올바르지 않습니다: " + field, field=field)
                 if (
                     not isinstance(node.get("arguments", {}), dict)
                     or not isinstance(node.get("scope", ""), str)
                     or len(node.get("scope", "")) > 1000
                 ):
-                    invalid("Invalid tool arguments or scope.", field="scope")
+                    invalid("도구 인수는 객체, 범위는 1000자 이하 문자열로 쓰세요.", field="scope")
                 if type(node.get("required", True)) is not bool:
-                    invalid("Tool required must be boolean.", field="required")
+                    invalid("도구 required는 true나 false여야 합니다.", field="required")
                 if "budget" in node and (
                     not isinstance(node["budget"], dict)
                     or set(node["budget"]) - {"max_calls", "timeout_seconds"}
                     or any(type(v) is not int or not 1 <= v <= 7200 for v in node["budget"].values())
                 ):
-                    invalid("Invalid tool budget.", field="budget")
+                    invalid("도구 사용 한도는 max_calls·timeout_seconds만 1~7200 정수로 쓰세요.", field="budget")
         except WorkflowValidationError as error:
             if "node" not in error.location and isinstance(node, dict) and isinstance(node.get("id"), str):
                 error.location["node"] = node["id"][:200]
@@ -249,16 +250,16 @@ def _normalize(document, *, modules=None, gates=None, roles=ROLES):
             or edge.get("to") not in ids
             or edge["from"] == edge["to"]
         ):
-            invalid("Unknown, self, or malformed edge.", edge=index)
+            invalid("알 수 없거나 자기 자신을 가리키거나 형식이 틀린 연결입니다.", edge=index)
         key = (edge["from"], edge["to"], edge.get("when"))
         if key in seen:
-            invalid("Duplicate edge.", edge=index)
+            invalid("연결이 중복됩니다. 같은 연결 하나를 지우세요.", edge=index)
         seen.add(key)
         if by_id[edge["from"]]["kind"] == "condition":
             if type(edge.get("when")) is not bool:
-                invalid("Condition edges require true/false routes.", edge=index)
+                invalid("조건 연결에는 true·false 경로가 있어야 합니다.", edge=index)
         elif "when" in edge:
-            invalid("Only condition edges may have when.", edge=index)
+            invalid("when은 조건 연결에만 쓸 수 있습니다.", edge=index)
         incoming[edge["to"]].append(edge)
         outgoing[edge["from"]].append(edge)
     for node in result["nodes"]:
@@ -266,17 +267,17 @@ def _normalize(document, *, modules=None, gates=None, roles=ROLES):
             False,
             True,
         ]:
-            invalid("Condition requires exactly one true and one false route.", node=node["id"])
+            invalid("조건에는 true 경로와 false 경로가 하나씩 있어야 합니다.", node=node["id"])
         if set(node.get("reentry_targets", [])) - ids:
-            invalid("Unknown reentry target.", node=node["id"], field="reentry_targets")
+            invalid("재진입 대상에 없는 단계가 있습니다. Workflow에 있는 단계 ID를 쓰세요.", node=node["id"], field="reentry_targets")
     entries = [key for key in ids if not incoming[key]]
     if len(entries) != 1:
-        invalid("Workflow requires exactly one entry and no disconnected nodes.")
+        invalid("Workflow는 시작 단계가 하나이고 떨어진 단계가 없어야 합니다.")
     visited, active = set(), set()
 
     def visit(key):
         if key in active:
-            invalid("Workflow cycle.")
+            invalid("Workflow에 순환이 있습니다. 연결을 고쳐 순환을 없애세요.")
         if key in visited:
             return
         active.add(key)
@@ -287,7 +288,7 @@ def _normalize(document, *, modules=None, gates=None, roles=ROLES):
 
     visit(entries[0])
     if visited != ids:
-        invalid("Workflow has unreachable nodes or a disconnected cycle.")
+        invalid("Workflow에 닿을 수 없는 단계나 떨어진 순환이 있습니다. 모든 단계가 시작 단계에서 이어지게 연결하세요.")
     _sessions(result)
     return result
 
@@ -334,12 +335,12 @@ def _sessions(graph):
             if node["kind"] == "role" and node.get("session") == session:
                 members.append(node)
             elif node["kind"] not in SESSION_GAPS:
-                invalid("Session must be contiguous: " + session, node=key, field="session")
+                invalid("세션 단계는 이어져 있어야 합니다: " + session, node=key, field="session")
         for field in SESSION_SHARED:
             values = {n[field] for n in members if n.get(field)}
             if len(values) > 1:
                 invalid(
-                    "Session nodes must share " + field + ": " + session,
+                    "세션 단계는 같은 " + field + " 값을 써야 합니다: " + session,
                     node=members[0]["id"],
                     field=field,
                 )
@@ -348,16 +349,16 @@ def _sessions(graph):
 def _layout(layout, ids):
     """Editor-only coordinates keyed by node ID; never read by the scheduler."""
     if not isinstance(layout, dict) or len(layout) > 60:
-        invalid("Workflow layout must map node IDs to coordinates.")
+        invalid("Workflow 배치는 단계 ID와 좌표를 짝지은 객체(60개까지)여야 합니다.")
     for node_id, point in layout.items():
         if node_id not in ids:
-            invalid("Layout references unknown node: " + str(node_id)[:80], field="layout")
+            invalid("배치가 가리키는 단계가 Workflow에 없습니다(" + str(node_id)[:80] + "). 그 배치 항목을 지우거나 단계 ID를 고치세요.", field="layout")
         if (
             not isinstance(point, dict)
             or set(point) != {"x", "y"}
             or any(type(v) not in {int, float} or abs(v) > 100000 for v in point.values())
         ):
-            invalid("Invalid layout coordinates: " + node_id, node=node_id, field="layout")
+            invalid("배치 좌표가 올바르지 않습니다: " + node_id, node=node_id, field="layout")
 
 
 def semantic_digest(graph):
@@ -406,13 +407,13 @@ def version_diff(before, after):
 
 def legacy(phases):
     if not isinstance(phases, list) or not phases:
-        invalid("Approved legacy phases required.")
+        invalid("승인된 이전 방식 단계가 필요합니다.")
     nodes = []
     for phase in phases:
         if isinstance(phase, str):
             phase = {"id": phase}
         if not isinstance(phase, dict):
-            invalid("Invalid legacy phase.")
+            invalid("이전 방식 단계가 올바르지 않습니다.")
         identifier(phase.get("id"))
         # Legacy IDs and instructions remain in phases; graph only supplies topology.
         node = {
@@ -431,7 +432,7 @@ def legacy(phases):
         "edges": [{"from": a["id"], "to": b["id"]} for a, b in pairwise(nodes)],
     }
     if len({n["id"] for n in nodes}) != len(nodes):
-        invalid("Duplicate legacy phase ID.")
+        invalid("이전 방식 단계 ID가 중복됩니다.")
     return graph
 
 
@@ -477,7 +478,7 @@ def schedule(graph, states, metadata):
     return None
 
 
-def descendants(graph, node_id):
+def descendants(graph: dict[str, Any], node_id: str) -> set[str]:
     found = {node_id}
     while True:
         expanded = found | {e["to"] for e in graph["edges"] if e["from"] in found}

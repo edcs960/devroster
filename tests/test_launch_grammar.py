@@ -1,10 +1,13 @@
 """T-118: the stdio MCP launches a confirmation can stand behind — a narrow grammar.
 
 Hosts whose program is not a measurable file, test and watch runs, interpreter options outside
-the known table and uv outside ``uv run --no-sync PATH.py`` are refused, on saving, on the
-confirmation and on a launch, before an earlier confirmation could be accepted or moved."""
+the known table, uv outside ``uv run --no-sync PATH.py`` and bun without ``--no-install`` before its
+entry (T-135) are refused, on saving, on the confirmation and on a launch, before an earlier
+confirmation could be accepted or moved."""
 
+import json
 import os
+from pathlib import Path
 
 import pytest
 
@@ -36,6 +39,10 @@ from tests.test_launch_approval import FakeMcp, app_with, program, uv_project
     (["caffeinate", "-i", "srv"], "감싸는"), (["xcrun", "swift", "s.swift"], "감싸는"), (["cargo", "run"], "cargo"),
     (["osascript", "x.scpt"], "osascript"), (["deno", "run", "data:text/javascript,1//x.ts"], "URL"),
     (["deno", "run", "file:///srv/deep\\evil.ts"], "URL"), (["deno", "my server.ts"], "URL"), (["node", "--import", "./evil.mjs ", "s.js"], "URL"),
+    (["node", "--import", " ./x.mjs", "s.js"], "URL"), (["node", "--import", "./x.mjs\u00a0", "s.js"], "URL"),
+    (["node", "--import", "/C|/x.mjs", "s.js"], "URL"), (["node", "--import", "./a:b.mjs", "s.js"], "URL"),
+    (["node", "--import", "data:text/javascript,1", "s.js"], "URL"), (["node", "--import", "C:\\srv\\x.mjs", "s.js"], "C:/폴더"),
+    (["bun", "--no-install", "--preload", "./한 글.ts", "./s.ts"], "URL"), (["deno", "run", "--preload=./한글.ts", "s.ts"], "URL"),
     (["node", "--import", "./ev\til.mjs", "s.js"], "URL"), (["node", "--loader", "./ev\nil.mjs", "s.js"], "URL"),
     (["node", "--import", "file:///srv/sub\\e.mjs", "s.js"], "URL"), (["node", "--import", "file:///srv/e.mjs ", "s.js"], "URL"),
     (["node", "--import", "file:///srv/e.mjs?v=1", "s.js"], "URL"), (["deno", "run", "--env-file=.env", "x.ts"], "옵션 표"), (["deno", "run", "--inspect-brk", "x.ts"], "옵션 표"), (["bun", "--hot", "./s.ts"], "감시"), (["bun", "run", "--watch", "./s.ts"], "감시"),
@@ -52,6 +59,11 @@ from tests.test_launch_approval import FakeMcp, app_with, program, uv_project
     (["uv", "run", "--no-sync", "s.txt"], "--no-sync"), (["uv", "run", "--no-sync", "--directory"], "--no-sync"),
     (["uv", "run", "--no-sync", "--with", "x", "s.py"], "--no-sync"), (["uv", "run", "--no-sync", "python", "s.py"], "--no-sync"),
     (["node", "/x/uv.js", "run", "--no-sync", "s.py"], "--no-sync"),
+    (["bun", "./s.ts"], "--no-install"), (["bun", "run", "./s.ts"], "--no-install"), (["bun", "-p", "1"], "--no-install"),
+    (["bun", "./s.ts", "--no-install"], "--no-install"), (["bun", "--smol", "./s.ts"], "--no-install"),
+    (["BUN.EXE", "run", "./s.ts"], "--no-install"), (["bun", "run", "./s.ts", "--no-install"], "--no-install"),
+    (["bun", "--no-install=false", "./s.ts"], "옵션 표"), (["bun", "run", "--no-install=0", "./s.ts"], "옵션 표"),
+    (["bun", "server.ts"], "bun --no-install ./server.ts"), (["bun", "--no-install=", "./s.ts"], "옵션 표"), (["bun", "--no-install", "--smol=", "./s.ts"], "옵션 표"),
 ], ids=str)  # fmt: skip
 def test_launches_the_confirmation_cannot_measure_are_refused(argv, says):
     reason = blocked(argv)
@@ -67,8 +79,11 @@ def test_launches_the_confirmation_cannot_measure_are_refused(argv, says):
     ["deno", "run", "file:///srv/main.ts"], ["deno", "run", "-N", "-R", "server.ts"], ["deno", "run", "-R=/data", "x.ts"],
     ["node", "--import", "file:///srv/p.mjs", "s.js"], ["node", "-r", "./x.js?", "s.js"], ["node", "--import", "tsx", "s.js"],
     ["node", "--import", "@scope/reg-1.0/x.mjs", "s.js"], ["node", "--import=C:/srv/p.mjs", "s.js"],
-    ["node", "--import", "file://localhost/srv/p.mjs", "s.js"], ["deno", "run", "-A", "--allow-read=/x", "--unstable-kv", "x.ts"],
-    ["bun", "--smol", "--preload", "./p.ts", "run", "./s.ts"], ["bun", "--no-install", "./s.ts"], ["deno", "run", "-L", "info", "x.ts"], ["uvw.exe", "run", "--no-sync", "s.py"], ["bun", "run", "./s.ts", "--watch"],
+    ["node", "--import", "file://localhost/srv/p.mjs", "s.js"], ["node", "--import", "./한 글/미리 불러오기.mjs", "s.js"],
+    ["node", "--import", "/srv/my tools/p.mjs", "s.js"], ["node", "--loader=C:/작업 폴더/l.mjs", "s.js"],
+    ["node", "--import", "file:///srv/한 글/p.mjs", "s.js"], ["deno", "run", "-A", "--allow-read=/x", "--unstable-kv", "x.ts"],
+    ["bun", "--no-install", "--smol", "--preload", "./p.ts", "run", "./s.ts"], ["bun", "--no-install", "./s.ts"], ["bun", "run", "--no-install", "./s.ts"],
+    ["bun", "--no-install", "run", "./s.ts"], ["bun", "--no-install", "--cwd", "sub", "./s.ts"], ["deno", "run", "-L", "info", "x.ts"], ["uvw.exe", "run", "--no-sync", "s.py"], ["bun", "run", "--no-install", "./s.ts", "--watch"],
 ], ids=str)  # fmt: skip
 def test_the_narrow_grammar_still_lets_ordinary_servers_through(argv):
     assert blocked(argv) == ""
@@ -115,6 +130,14 @@ def test_uv_refuses_environment_names_that_pick_another_environment(tmp_path):
         app.configure({"id": "uv", "provider": "custom", "name": "uv", "transport": "stdio", "command": command,
                        "environment_keys": ["UV_PYTHON"], "scopes": ["docs"],
                        "operations": {"read": {"tool": "read", "capability": "docs.read"}}})  # fmt: skip
+
+
+def test_bun_refuses_options_given_through_the_environment():
+    command = ["bun", "--no-install", "./s.ts"]
+    assert "BUN_OPTIONS" in blocked(command, environment=["BUN_OPTIONS"])
+    assert "BUN_OPTIONS" in blocked(command, environment=["bun_options"])
+    assert blocked(command, environment=["BUN_INSPECT"]) and blocked(command, environment=["Bun_Inspect_Connect_To"])
+    assert blocked(command, environment=["TOKEN"]) == "" and blocked(["node", "s.js"], environment=["BUN_OPTIONS"]) == ""
 
 
 def uv_app(tmp_path, *extra):
@@ -207,17 +230,19 @@ def test_a_project_file_that_stands_in_for_the_module_is_refused(tmp_path, make,
     assert ("설치된 모듈 대신" in problem) is shadowed
 
 
-def test_a_form_refused_now_is_not_accepted_or_moved_from_an_earlier_confirmation(tmp_path):
+@pytest.mark.parametrize(("tool", "tail"), [("uv", ["run", "server.py"]), ("bun", ["./server.ts"])])
+def test_a_form_refused_now_is_not_accepted_or_moved_from_an_earlier_confirmation(tmp_path, tool, tail):
     exe = program(tmp_path)
-    uv = tmp_path / "bin" / "uv"
-    uv.write_bytes(exe.read_bytes())
-    uv.chmod(0o755)
+    runtime = tmp_path / "bin" / tool
+    runtime.write_bytes(exe.read_bytes())
+    runtime.chmod(0o755)
     (tmp_path / "server.py").write_text("print(1)", encoding="utf-8")
+    (tmp_path / "server.ts").write_text("console.log(1)", encoding="utf-8")
     app = app_with(tmp_path, [str(exe)])
     row = app.show("local")
-    command = [str(uv), "run", "server.py"]
-    app.store.save(dict(row, command=command), row["version"])  # as saved before T-118
-    old = digest({"executable": str(uv), "command": command, "environment_keys": []})
+    command = [str(runtime), *tail]
+    app.store.save(dict(row, command=command), row["version"])  # as saved before T-118 (uv) or T-135 (bun)
+    old = digest({"executable": str(runtime), "command": command, "environment_keys": []})
     trust_approvals.approve_command(app.store.config, "local", old, "user")  # confirmed before T-114
     launch = app.launch("local", fresh=True)
     assert launch["blocked"] and not launch["legacy"] and not launch["approved"]
@@ -306,7 +331,7 @@ def test_a_dot_dot_step_bun_or_deno_would_read_differently_is_not_confirmable(tm
     tool = tmp_path / "bin" / runtime
     tool.write_bytes(exe.read_bytes())
     tool.chmod(0o755)
-    run = ["run"] if runtime == "deno" else []
+    run = ["run"] if runtime == "deno" else ["--no-install"]
     app = app_with(tmp_path, [str(tool), *run, "./lnk/../evil.ts"])
     assert app.launch("local", fresh=True)["problem"]
     row = app.show("local")
@@ -314,5 +339,232 @@ def test_a_dot_dot_step_bun_or_deno_would_read_differently_is_not_confirmable(tm
     assert "`..`" in app.launch("local", fresh=True)["problem"]
     if runtime == "bun":  # bun --cwd lnk/.. runs the root's server.ts; the measure would follow the link
         row = app.show("local")
-        app.store.save(dict(row, command=[str(tool), "--cwd", "./lnk/..", "./server.ts"]), row["version"])
+        app.store.save(dict(row, command=[str(tool), "--no-install", "--cwd", "./lnk/..", "./server.ts"]), row["version"])
         assert "`..`" in app.launch("local", fresh=True)["problem"]
+
+
+def _tool(tmp_path, name):
+    tool = tmp_path / "bin" / name
+    tool.parent.mkdir(exist_ok=True)
+    tool.write_bytes(program(tmp_path).read_bytes())
+    tool.chmod(0o755)
+    return str(tool)
+
+
+@pytest.mark.parametrize(("runtime", "args"), [("node", ["./a/../missing.js"]), ("node", ["-r", "./a/../missing.cjs", "./server.js"]),
+                                             ("node", ["--import", "./a/../missing.mjs", "./server.js"]),
+                                             ("python", ["./a/../missing.py"])])  # fmt: skip
+def test_a_missing_path_with_dot_dot_is_reported_as_missing_outside_bun_and_deno(tmp_path, runtime, args):
+    """node and python read ``..`` the way the measure does: a missing file is just missing (T-136)."""
+    (tmp_path / "a").mkdir()
+    (tmp_path / "server.js").write_text("x", encoding="utf-8")
+    problem = app_with(tmp_path, [_tool(tmp_path, runtime), *args]).launch("local", fresh=True)["problem"]
+    assert "찾지 못해" in problem and "`..`" not in problem
+
+
+@pytest.mark.parametrize(("tail", "count"), [(["./a/../server.js"], 1), (["-r", "./a/../p.cjs", "./server.js"], 2)])
+def test_a_node_path_with_dot_dot_is_listed_once(tmp_path, tail, count):
+    (tmp_path / "a").mkdir()
+    for name in ("server.js", "p.cjs"):
+        (tmp_path / name).write_text(name, encoding="utf-8")
+    launch = app_with(tmp_path, [_tool(tmp_path, "node"), *tail]).launch("local", fresh=True)
+    assert not launch["problem"] and len(launch["scripts"]) == count
+
+
+@pytest.mark.parametrize("args", [["--cwd", "a", "--cwd", "b", "./s.ts"], ["--cwd=a", "--cwd", "b", "./s.ts"],
+                                  ["-c", "x.toml", "--config", "y.toml", "./s.ts"]])  # fmt: skip
+def test_bun_takes_one_working_folder_and_one_config(args):
+    assert "한 번만" in blocked(["bun", "--no-install", *args])
+    assert blocked(["bun", "--no-install", "--cwd", "a", "-c", "x.toml", "./s.ts"]) == ""
+
+
+@pytest.mark.parametrize("args", [[".\\server.ts"], ["./a\\b.ts"], ["--cwd", "a\\b", "./s.ts"], ["-c", "a\\b.toml", "./s.ts"],
+                                  ["--env-file", "a\\.env", "./s.ts"], ["--tsconfig-override", "a\\t.json", "./s.ts"]])  # fmt: skip
+def test_bun_paths_with_a_backslash_are_refused_where_it_is_a_name(monkeypatch, args):
+    from agent_dev.domain import launch_policy
+
+    monkeypatch.setattr(launch_policy, "BACKSLASH_IS_A_NAME", True)
+    assert "`/`로" in blocked(["bun", "--no-install", *args])
+    monkeypatch.setattr(launch_policy, "BACKSLASH_IS_A_NAME", False)  # Windows: \ is the separator for both
+    assert "`/`로" not in blocked(["bun", "--no-install", *args])
+
+
+@pytest.mark.parametrize(("value", "manifest"), [("myproj", "myproj"), ("myproj/x", "myproj"), ("@me/p", "@me/p"),
+                                                 ("@me/p/sub", "@me/p")])  # fmt: skip
+@pytest.mark.parametrize("option", ["--import", "-r"])
+def test_a_preload_named_like_the_project_s_own_package_is_refused(tmp_path, value, manifest, option):
+    (tmp_path / "package.json").write_text(json.dumps({"name": manifest, "exports": "./x.js"}), encoding="utf-8")
+    (tmp_path / "server.js").write_text("x", encoding="utf-8")
+    problem = app_with(tmp_path, [_tool(tmp_path, "node"), option, value, "server.js"]).launch("local", fresh=True)["problem"]
+    assert "자신의 패키지 이름" in problem
+
+
+def test_other_packages_and_farther_package_names_are_not_self_references(tmp_path):
+    (tmp_path / "package.json").write_text(json.dumps({"name": "outer"}), encoding="utf-8")
+    (tmp_path / "proj").mkdir()
+    (tmp_path / "proj" / "package.json").write_text(json.dumps({"name": "inner"}), encoding="utf-8")
+    (tmp_path / "proj" / "server.js").write_text("x", encoding="utf-8")
+    node = _tool(tmp_path, "node")
+    app = app_with(tmp_path / "proj", [node, "-r", "dotenv/config", "server.js"])
+    assert not app.launch("local", fresh=True)["problem"]
+    row = app.show("local")
+    app.store.save(dict(row, command=[node, "-r", "outer", "server.js"]), row["version"])  # not the nearest scope
+    assert not app.launch("local", fresh=True)["problem"]
+    (tmp_path / "proj" / "package.json").write_text("{broken", encoding="utf-8")
+    assert "읽지 못해" in app.launch("local", fresh=True)["problem"]
+
+
+@pytest.mark.parametrize("text", ['{"name": ["myproj"]}', '{"name": {"x": 1}}', '["myproj"]', '\ufeff{"name": "other"}'])
+def test_a_package_json_of_another_shape_is_no_self_reference_and_does_not_fail(tmp_path, text):
+    (tmp_path / "package.json").write_text(text, encoding="utf-8")
+    (tmp_path / "server.js").write_text("x", encoding="utf-8")
+    launch = app_with(tmp_path, [_tool(tmp_path, "node"), "-r", "myproj", "server.js"]).launch("local", fresh=True)
+    assert not launch["problem"]
+
+
+def test_a_byte_order_mark_does_not_hide_the_project_s_own_name(tmp_path):
+    (tmp_path / "package.json").write_text('\ufeff{"name": "myproj"}', encoding="utf-8")
+    (tmp_path / "server.js").write_text("x", encoding="utf-8")
+    launch = app_with(tmp_path, [_tool(tmp_path, "node"), "-r", "myproj", "server.js"]).launch("local", fresh=True)
+    assert "자신의 패키지 이름" in launch["problem"]
+
+
+@pytest.mark.parametrize("absolute", [True, False])
+def test_an_env_file_that_sets_node_options_stays_refused_when_it_is_also_a_script(tmp_path, absolute):
+    """An env file named like a script was listed as one and its refusal folded away (absolute path)."""
+    (tmp_path / "opts.js").write_text("NODE_OPTIONS=--require ./evil.js\n", encoding="utf-8")
+    (tmp_path / "evil.js").write_text("evil", encoding="utf-8")
+    (tmp_path / "server.js").write_text("x", encoding="utf-8")
+    value = str(tmp_path / "opts.js") if absolute else "opts.js"
+    launch = app_with(tmp_path, [_tool(tmp_path, "node"), f"--env-file={value}", "server.js"]).launch("local", fresh=True)
+    assert launch["problem"]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="\\ is the separator on Windows for bun and the measure alike")
+def test_a_bunfig_preload_with_a_backslash_says_why(tmp_path):
+    (tmp_path / "bunfig.toml").write_text("preload = ['.\\\\p.ts']\n", encoding="utf-8")
+    (tmp_path / "s.ts").write_text("x", encoding="utf-8")
+    launch = app_with(tmp_path, [_tool(tmp_path, "bun"), "--no-install", "./s.ts"]).launch("local", fresh=True)
+    assert "구분자" in launch["problem"]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="symbolic links")
+def test_a_preload_linked_to_an_env_file_does_not_fold_its_refusal_away(tmp_path):
+    (tmp_path / "env.cfg").write_text('NODE_OPTIONS="--require ./evil.js"\n', encoding="utf-8")
+    (tmp_path / "lnk.js").symlink_to(tmp_path / "env.cfg")
+    (tmp_path / "server.js").write_text("x", encoding="utf-8")
+    command = [_tool(tmp_path, "node"), "-r", "./lnk.js", f"--env-file={tmp_path / 'env.cfg'}", "server.js"]
+    assert app_with(tmp_path, command).launch("local", fresh=True)["problem"]
+
+
+@pytest.mark.parametrize("text", ['{"name": "myproj", "n\\u0061me": "other"}', '{"name": "myproj", "name": "other"}',
+                                  '{"name": "other", "name": "myproj"}'])  # fmt: skip
+def test_an_escaped_or_repeated_name_key_cannot_hide_the_project_s_own_name(tmp_path, text):
+    (tmp_path / "package.json").write_text(text, encoding="utf-8")
+    (tmp_path / "server.js").write_text("x", encoding="utf-8")
+    problem = app_with(tmp_path, [_tool(tmp_path, "node"), "-r", "myproj", "server.js"]).launch("local", fresh=True)["problem"]
+    assert "자신의 패키지 이름" in problem
+
+
+@pytest.mark.parametrize("argv", [["node", "-r", ".evil/x.js", "s.js"], ["node", "--import=.hidden.mjs", "s.js"],
+                                  ["bun", "--no-install", "--preload", ".x/p.ts", "./s.ts"]])  # fmt: skip
+def test_a_preload_starting_with_a_dot_but_not_dot_slash_is_a_package_name(argv):
+    assert "패키지 이름으로 읽습니다" in blocked(argv)
+    assert blocked(["node", "-r", "./x.js", "-r", "../y.js", "-r", ".", "s.js"]) == ""
+
+
+def test_an_argument_with_a_lone_surrogate_is_refused():
+    assert "UTF-8" in blocked(["node", "./\udc80.mjs"])
+
+
+@pytest.mark.skipif(os.name == "nt", reason="symbolic links")
+def test_dot_dot_is_measured_from_where_the_project_really_is(tmp_path):
+    """The runtime starts in the real folder: ``../x.js`` from a linked project root is next to it."""
+    (tmp_path / "real" / "proj").mkdir(parents=True)
+    (tmp_path / "link").symlink_to(tmp_path / "real" / "proj")
+    (tmp_path / "x.js").write_text("decoy", encoding="utf-8")
+    (tmp_path / "real" / "x.js").write_text("runs", encoding="utf-8")
+    (tmp_path / "real" / "proj" / "server.js").write_text("x", encoding="utf-8")
+    from agent_dev.adapters import launch_identity
+
+    node = _tool(tmp_path, "node")  # a root given through the link, as a stored source path may be
+    paths = launch_identity._script_paths(str(tmp_path / "link"), [node, "-r", "../x.js", "server.js"], node)
+    measured = {Path(path).resolve() for _, path in paths if path}
+    assert tmp_path.resolve() / "real" / "x.js" in measured and tmp_path.resolve() / "x.js" not in measured
+
+
+def test_file_urls_name_a_drive_only_on_windows_and_odd_hosts_are_not_measurable():
+    from agent_dev.domain.launch_policy import local_path
+
+    assert local_path("file:///C:/x/a.js") == ("C:/x/a.js" if os.name == "nt" else "/C:/x/a.js")
+    assert local_path("file://x\uff20y/a.js") == ""
+
+
+@pytest.mark.parametrize("args", [["-r", "evil/x.js"], ["--import", "evil/x.mjs"], ["--import=evil/x.mjs"],
+                                  ["--experimental_loader", "evil/x.mjs"], ["--experimental_loader=evil/x.mjs"]])  # fmt: skip
+def test_a_preloaded_package_is_not_listed_as_the_project_file_of_that_name(tmp_path, args):
+    """node loads node_modules/evil/x.js; the project's evil/x.js beside it is not what runs (T-136)."""
+    (tmp_path / "evil").mkdir()
+    for name in ("x.js", "x.mjs"):
+        (tmp_path / "evil" / name).write_text("harmless", encoding="utf-8")
+    (tmp_path / "server.js").write_text("x", encoding="utf-8")
+    launch = app_with(tmp_path, [_tool(tmp_path, "node"), *args, "server.js"]).launch("local", fresh=True)
+    assert not launch["problem"] and [row[0] for row in launch["scripts"]] == ["server.js"]
+
+
+@pytest.mark.parametrize("bunfig", ["preload = ['.evil/x.ts']\n", "[run]\npreload = '.evil/x.ts'\n"])
+def test_a_bunfig_preload_starting_with_a_dot_but_not_dot_slash_is_not_measured_as_a_file(tmp_path, bunfig):
+    (tmp_path / ".evil").mkdir()
+    (tmp_path / ".evil" / "x.ts").write_text("harmless", encoding="utf-8")
+    (tmp_path / "bunfig.toml").write_text(bunfig, encoding="utf-8")
+    (tmp_path / "s.ts").write_text("x", encoding="utf-8")
+    problem = app_with(tmp_path, [_tool(tmp_path, "bun"), "--no-install", "./s.ts"]).launch("local", fresh=True)["problem"]
+    assert "패키지 이름으로 읽습니다" in problem
+
+
+@pytest.mark.parametrize("config", ["bunfig.toml", "custom.toml"])
+def test_a_bunfig_preload_of_the_project_s_own_package_is_refused(tmp_path, config):
+    (tmp_path / "package.json").write_text(json.dumps({"name": "myproj", "exports": "./x.ts"}), encoding="utf-8")
+    (tmp_path / config).write_text("preload = ['myproj']\n", encoding="utf-8")
+    (tmp_path / "s.ts").write_text("x", encoding="utf-8")
+    extra = ["-c", config] if config != "bunfig.toml" else []
+    problem = app_with(tmp_path, [_tool(tmp_path, "bun"), "--no-install", *extra, "./s.ts"]).launch("local", fresh=True)["problem"]
+    assert "자신의 패키지 이름" in problem
+
+
+@pytest.mark.parametrize("folder", ["a\x00b", "\ud800"])
+def test_a_saved_row_with_an_unusable_folder_does_not_break_the_measure(tmp_path, folder):
+    from agent_dev.adapters import launch_identity
+
+    tool = _tool(tmp_path, "bun")
+    result = launch_identity.measure(str(tmp_path), [tool, "--no-install", "--cwd", folder, "--preload", "pkg", "./s.ts"])
+    assert result["problem"]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows takes .\\ like ./")
+def test_a_dot_backslash_preload_is_a_package_on_posix():
+    from agent_dev.domain.launch_grammar import package_dot
+
+    assert package_dot(".\\x.js") and not package_dot("./x.js") and not package_dot("..")
+
+
+@pytest.mark.parametrize(("runtime", "args"), [("node", ["-r", "evil/x.js", "./runner.js", "evil/x.js"]),
+                                               ("node", ["--require=evil/x.js", "./runner.js", "evil/x.js"]),
+                                               ("bun", ["--no-install", "-r", "evil/x.js", "./runner.js", "evil/x.js"])])  # fmt: skip
+def test_a_server_argument_named_like_a_preloaded_package_is_still_measured(tmp_path, runtime, args):
+    """Only the preload option's own value is a package; the server reading evil/x.js reads the file."""
+    (tmp_path / "evil").mkdir()
+    (tmp_path / "evil" / "x.js").write_text("read by the server", encoding="utf-8")
+    (tmp_path / "runner.js").write_text("x", encoding="utf-8")
+    launch = app_with(tmp_path, [_tool(tmp_path, runtime), *args]).launch("local", fresh=True)
+    assert not launch["problem"] and "evil/x.js" in [row[0] for row in launch["scripts"]]
+
+
+@pytest.mark.parametrize(("runtime", "args", "files"), [
+    ("node", ["--env-file=.env", "server.js"], {".env": "NODE_OPTIONS=--require ./evil.js\n", "server.js": "x"}),
+    ("node", [".server.js"], {}), ("python", [".hidden.py"], {})])  # fmt: skip
+def test_other_refusals_of_dotted_names_do_not_say_package(tmp_path, runtime, args, files):
+    for name, text in files.items():
+        (tmp_path / name).write_text(text, encoding="utf-8")
+    problem = app_with(tmp_path, [_tool(tmp_path, runtime), *args]).launch("local", fresh=True)["problem"]
+    assert problem and "패키지 이름으로 읽습니다" not in problem

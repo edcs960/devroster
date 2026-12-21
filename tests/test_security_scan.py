@@ -7,6 +7,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from screen_port_checks import refuses_screens
 
 from agent_dev.adapters import scan_staging, security_scan
 from agent_dev.domain import scan_report
@@ -227,7 +228,11 @@ def test_the_scanner_runs_offline_on_the_copy_with_a_minimal_environment(tmp_pat
 
 
 def test_the_scan_isolation_writes_nothing_and_reaches_no_network():
-    spec = security_scan._spec(None)
+    with scan_staging.staging() as (staged, _home):
+        spec = security_scan._spec(None, staged.root.parent)
+        folder = os.path.realpath(staged.root.parent)
+        assert spec.readable == (folder,) and not spec.refused  # cli/scan/<16 hex>, read again (T-159)
+        assert G_mounts_read_only(spec, folder)
     assert spec.read_only and not spec.network and spec.writable == () and spec.mode == "prefer"
     from agent_dev.adapters import gate_sandbox
     from agent_dev.core.storage_locations import management_root
@@ -238,7 +243,7 @@ def test_the_scan_isolation_writes_nothing_and_reaches_no_network():
     assert "(deny file-write*)" in profile and '"localhost:*"' not in profile and "(allow file-read-data file-write*" not in profile
     assert "(allow network-outbound" not in profile  # not even a socket of its own (T-110)
     args = gate_sandbox.bwrap_args(spec, environ={}, uid=None)
-    assert args[args.index("--ro-bind")+1:args.index("--ro-bind")+3] == ["/", "/"] and "--dev-bind" not in args and "--unshare-net" in args
+    assert args[args.index("--ro-bind")+1:args.index("--ro-bind")+3] == ["/", "/"] and ("--dev-bind", "/", "/") not in list(zip(args, args[1:], args[2:])) and "--unshare-net" in args
 
 
 @posix
@@ -307,14 +312,12 @@ def test_a_result_from_another_scanner_version_is_not_reused(tmp_path, monkeypat
 
 
 def test_a_stored_result_whose_version_cannot_be_checked_never_breaks_the_screen(monkeypatch):
-    import tempfile
-
     security_scan.record("W", "k", "t", "d", {"state": "완료", "findings": [], "tool": "safe-anything 1.1.0"})
 
     def broken(*a, **k):
         raise OSError("no temporary folder")
 
-    monkeypatch.setattr(tempfile, "TemporaryDirectory", broken)
+    monkeypatch.setattr(security_scan, "run_folder", broken)
     monkeypatch.setattr(scan_staging, "staging", broken)
     assert security_scan.cached_scan("W", "k", "t", "d", lambda staged: None)["state"] == "실패"
 
@@ -324,3 +327,27 @@ def test_a_boundary_that_cannot_be_read_stays_strict(monkeypatch, tmp_path):
 
     monkeypatch.setattr(workspace_trust, "locations_for", lambda root: (_ for _ in ()).throw(RuntimeError("odd")))
     assert security_scan.boundary(tmp_path) == (None, (tmp_path,))
+
+
+def G_mounts_read_only(spec, folder):
+    """Linux: the CLI folder hidden, the staged folder bound back read-only after it; macOS: read
+    again by name and never written."""
+    from agent_dev.adapters import gate_sandbox
+
+    args = gate_sandbox.bwrap_args(spec, environ={}, uid=None)
+    triples = list(zip(args, args[1:], args[2:]))
+    cli = next(p for p in spec.protected_read if p.endswith(os.sep + "cli"))
+    hidden = args.index("--tmpfs", next(i for i, a in enumerate(args) if a == cli) - 1)
+    bound = triples.index(("--ro-bind", folder, folder))
+    profile, params = gate_sandbox.darwin_profile(spec)
+    names = {k for k, v in params.items() if v == folder}
+    return (hidden < bound and any(k.startswith("RD") for k in names) and any(k.startswith("RW") for k in names)
+            and "(deny file-write*)" in profile)
+
+
+@posix
+def test_the_scan_isolation_refuses_the_screen_ports(tmp_path):
+    """T-182 D24: the scanner's own Spec (read only, no network) refuses DevRoster's screen ports too."""
+    spec = security_scan._spec(None, tmp_path)
+    assert spec.read_only and not spec.network
+    refuses_screens(spec)

@@ -130,7 +130,7 @@ def test_validation_errors_carry_node_and_field_location(web):
     role["module"] = "missing-module"  # module name differs from the node id
     status, result = call(web, "POST", "/api/workflows/validate", {"project_id": "P", "document": graph}, headers)
     assert status == 400 and result["error"] == "INVALID_INPUT"
-    assert result["message"] == "Unknown module: missing-module"
+    assert result["message"] == "알 수 없는 모듈입니다(missing-module). 등록된 저장소 모듈을 고르세요."
     assert result["location"] == {"node": role["id"], "field": "module"}
     graph["edges"].append(dict(graph["edges"][0]))
     del role["module"]

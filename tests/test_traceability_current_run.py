@@ -9,7 +9,7 @@ from test_project_journey import prepared
 from test_project_journey import workspace as journey_workspace
 from test_workflow_sqlite import PASS, coordinator
 
-from agent_dev.adapters import traceability
+from agent_dev.adapters import gate_sandbox, traceability
 from agent_dev.adapters.artifacts import FilesystemArtifacts
 from agent_dev.adapters.state.sqlite.safety import ExecutionSafety
 from agent_dev.adapters.verification import VerificationAdapter
@@ -28,6 +28,14 @@ def test_latest_actual_failure_and_repass_require_explicit_latest_link(
     workspace, monkeypatch, same_timestamp
 ):
     root, repo, source, target = workspace
+    asked = []  # T-159: what each gate's isolation is asked to open again
+    maker = gate_sandbox.spec_maker
+
+    def spying(*args, **kwargs):
+        made = maker(*args, **kwargs)
+        return lambda *more, **places: (asked.append(places), made(*more, **places))[1]
+
+    monkeypatch.setattr(gate_sandbox, "spec_maker", spying)
     (source / "tests/test_acceptance.py").write_text(
         'import os\ndef test_acceptance():\n    assert os.environ.get("TASK3_FORCE_FAILURE") != "1"\n', encoding="utf-8"
     )
@@ -79,6 +87,9 @@ def test_latest_actual_failure_and_repass_require_explicit_latest_link(
 
     initial = verify_again()
     assert initial["passed"]
+    # The pytest gate's isolation reads its own plugin and writes its own observations file.
+    assert any(len(p.get("readable", ())) == 1 and str(p.get("writable_again", [""])[0]).endswith("observations.json")
+               for p in asked), asked  # fmt: skip
     params = {
         "import_id": imported["import_id"],
         "requirement_id": "REQ-001",

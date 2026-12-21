@@ -15,6 +15,7 @@ and checks /setup.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import socket
 import subprocess
@@ -156,31 +157,101 @@ def check_dmg(image: Path) -> None:
 
 
 def free_port() -> int:
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
+    """A free port of the screens' spare block (11760~11799): the app accepts no other (T-182 D2)."""
+    for port in range(11760, 11800):
+        try:
+            with socket.socket() as sock:
+                sock.bind(("127.0.0.1", port))
+        except OSError:
+            continue
+        return port
+    raise SystemExit("화면 서버 예비 포트(11760~11799)가 모두 쓰는 중입니다.")
 
 
-def session_address(home: str, base: str, page: str) -> str:
-    """A launch address for the app whose app folder is ``home`` (see agent_dev.ui.session)."""
+def started_app(env: dict, process: subprocess.Popen) -> tuple[str, int] | None:
+    """The address and server pid of the app started with ``env``, found the way a second start of
+    the app finds it (the record it proves): the port it really opened, even if another program
+    took the one asked for first (it then opens a free port of the spare block)."""
+    sys.path.insert(0, str(ROOT))
+    from agent_dev import app
+
+    with _environment(env):
+        deadline = time.time() + 60
+        while (found := app.running_instance()) is None and process.poll() is None and time.time() < deadline:
+            time.sleep(0.5)  # The record is written right after the server starts listening.
+        return found
+
+
+class _environment:
+    NAMES = ("DEVROSTER_HOME", "DEVROSTER_TEST_ACCOUNT_HOME", "APPDATA")
+
+    def __init__(self, env: dict):
+        self.env = env
+
+    def __enter__(self):
+        self.saved = {name: os.environ.get(name) for name in self.NAMES}
+        os.environ.update({name: self.env[name] for name in self.NAMES if name in self.env})
+
+    def __exit__(self, *_exc):
+        for name, value in self.saved.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+
+
+def session_address(env: dict, base: str, pid: int, page: str) -> str:
+    """A launch address for the app started with ``env``, the way a second start of the app makes
+    one: leave a ticket for its server (a one-file build runs it in a child of the process started
+    here) in the account's launch-key folder (see agent_dev.ui.session). The smoke's account home
+    is a temporary folder, never the user's real one."""
     sys.path.insert(0, str(ROOT))
     from agent_dev.ui import session
 
-    saved = os.environ.get("DEVROSTER_HOME")
-    os.environ["DEVROSTER_HOME"] = home
+    with _environment(env):
+        key = session.ticket(int(base.rsplit(":", 1)[1]), pid)
+        assert key, "the launch-key folder could not be used"
+        return session.launch_url(base, page, key)
+
+
+def stop_tree(process: subprocess.Popen, listener: int | None = None) -> None:
+    """Stop the started app and what it started: a Windows one-file build serves from a child of the
+    bootloader started here (``listener``, when known), which would otherwise keep a screen port.
+    Only the process held here is signalled (its pid cannot be reused while held); a tree that is
+    not confirmed stopped is an error, never a quiet success."""
+    confirmed = True
+    if os.name == "nt" and process.poll() is None:
+        try:
+            done = subprocess.run(["taskkill", "/T", "/F", "/PID", str(process.pid)], capture_output=True, check=False, timeout=30)
+            confirmed = done.returncode == 0
+        except subprocess.TimeoutExpired:
+            confirmed = False
+    elif process.poll() is None:
+        process.terminate()
     try:
-        return session.launch_url(base, page, session.ticket())
-    finally:
-        if saved is None:
-            del os.environ["DEVROSTER_HOME"]
-        else:
-            os.environ["DEVROSTER_HOME"] = saved
+        process.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait(timeout=10)
+    if listener and listener != process.pid and _alive(listener):
+        raise RuntimeError(f"the app's server process {listener} is still running: stop it by hand")
+    if not confirmed and listener is None:
+        raise RuntimeError("could not confirm that the app's processes stopped: check for a DevRoster process by hand")
+
+
+def _alive(pid: int) -> bool:
+    sys.path.insert(0, str(ROOT))
+    from agent_dev.storage.process_registry import is_process_alive
+
+    return is_process_alive(pid)
 
 
 def smoke(executable: Path) -> None:
     port = free_port()
     with tempfile.TemporaryDirectory(prefix="devroster-app-") as folder:
-        env = dict(os.environ, DEVROSTER_HOME=str(Path(folder) / "home"))
+        env = dict(os.environ, DEVROSTER_HOME=str(Path(folder) / "home"), DEVROSTER_TEST_ACCOUNT_HOME=str(Path(folder) / "account"))
+        if os.name == "nt":
+            env["APPDATA"] = str(Path(folder) / "appdata")
         project = Path(folder) / "project"
         project.mkdir()
         process = subprocess.Popen(
@@ -190,36 +261,49 @@ def smoke(executable: Path) -> None:
             stderr=subprocess.STDOUT,
             text=True, encoding="utf-8", errors="replace",
         )
+        listener = None
         try:
-            base = f"http://127.0.0.1:{port}"
-            deadline = time.time() + 60
-            while True:
+            found = started_app(env, process)
+            if found is None:
+                stop_tree(process)  # so its output ends and can be read
                 try:
-                    with urllib.request.urlopen(base + "/api/app/status", timeout=2) as status:
-                        assert b"can_quit" in status.read()
-                    break
-                except OSError:
-                    if process.poll() is not None or time.time() > deadline:
-                        raise RuntimeError("launcher did not start:\n" + (process.stdout.read() if process.stdout else ""))
-                    time.sleep(1)
+                    output = process.communicate(timeout=10)[0]
+                except subprocess.TimeoutExpired:
+                    output = "(출력을 시간 안에 읽지 못함)"
+                raise RuntimeError("launcher did not start:\n" + (output or ""))
+            base, pid = found
+            listener = pid
+            port = int(base.rsplit(":", 1)[1])
+            with urllib.request.urlopen(base + "/api/app/status", timeout=5) as status:
+                assert b"can_quit" in status.read()
             # The screens answer only a browser the app opened. Do what a second start of
-            # the app does: leave a one-time ticket in the app folder and open /launch.
+            # the app does: leave a one-time ticket in the app folder and open /launch; then what
+            # the start page's script does with it (T-182 D36): POST the key once.
             try:
                 urllib.request.urlopen(base + "/setup", timeout=5)
                 raise RuntimeError("the built app served /setup without a session")
             except urllib.error.HTTPError as refused:
                 assert refused.code == 403
             browser = urllib.request.build_opener(urllib.request.HTTPCookieProcessor())
-            with browser.open(session_address(env["DEVROSTER_HOME"], base, "/setup"), timeout=5) as launch:
-                assert launch.status == 200
+            address, _, key = session_address(env, base, pid, "/setup").partition("#k=")
+            with browser.open(address, timeout=5) as launch:
+                assert launch.status == 200 and launch.headers.get("Set-Cookie") is None
+            redeem = urllib.request.Request(
+                base + "/launch/redeem",
+                data=json.dumps({"key": key, "next": "/setup"}).encode("utf-8"),
+                headers={"Content-Type": "application/json", "Origin": base, "Sec-Fetch-Site": "same-origin", "Sec-Fetch-Dest": "empty"},
+            )
+            with browser.open(redeem, timeout=5) as answer:
+                browser.addheaders = [("X-DevRoster-Tab", json.loads(answer.read())["tab"])]
             with browser.open(base + "/setup", timeout=5) as page:
                 assert "settings-form" in page.read().decode("utf-8")
+            with browser.open(base + "/api/setup/bootstrap", timeout=5) as data:
+                assert "settings" in json.loads(data.read())
             homes = Path(folder) / "home" / "cli"
             assert (homes / "claude").is_dir() and (homes / "codex").is_dir()
             print(f"smoke ok: {executable} served /setup on port {port}")
         finally:
-            process.terminate()
-            process.wait(timeout=10)
+            stop_tree(process, listener)
 
 
 def main(argv=None) -> int:

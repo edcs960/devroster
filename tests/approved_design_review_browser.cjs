@@ -12,8 +12,11 @@ const PNG = Buffer.from('89504e470d0a1a0a0000000d4948445200000001000000010806000
     const page = await (await browser.newContext({ viewport: { width: 1440, height: 1000 }, reducedMotion: 'reduce' })).newPage();
     const errors = [];
     page.on('pageerror', e => errors.push(e.message));
-    // The shared app header asks /api/app/status, which this review-only server does not serve.
-    page.on('console', m => { if (m.type() === 'error' && !/\/api\/app\/status/.test(m.location().url || '')) errors.push(m.text() + ' ' + (m.location().url || '')); });
+    // The shared app header asks /api/app/status and /api/app/launchd, which this review-only test server
+    // does not serve (the app's servers answer them; the read-only dashboard answers the second with 404).
+    const origin = new URL(base).origin;
+    const unserved = (url, text) => { try { const at = new URL(url); return at.origin === origin && ['/api/app/status', '/api/app/launchd'].includes(at.pathname) && /status of 40[04] /.test(text); } catch { return false; } };
+    page.on('console', m => { if (m.type() === 'error' && !unserved(m.location().url || '', m.text())) errors.push(m.text() + ' ' + (m.location().url || '')); });
     // The fixture design's stored bytes are not a drawable PNG; serve a drawable one.
     await page.route('**/api/review/design-image?*', route => route.fulfill({ body: PNG, contentType: 'image/png' }));
 

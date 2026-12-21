@@ -178,7 +178,7 @@ def test_ensure_refuses_digest_mismatch_and_tampered_cache(tmp_path, source_repo
     data["skills"]["beta"]["tree_digest"] = "0" * 64
     store = SkillStore(tmp_path / "cache", data)
     result = store.ensure(["alpha", "beta"])
-    assert "digest mismatch" in result["failed"]["beta"]
+    assert "고정한 해시와 다릅니다" in result["failed"]["beta"]
     path = result["ready"]["alpha"]
     path.chmod(0o755)
     (path / "SKILL.md").chmod(0o644)
@@ -407,3 +407,21 @@ def test_the_cli_asks_for_replacing_edited_copies_explicitly(monkeypatch, tmp_pa
     assert seen == {"dry_run": False, "replace_modified": False}
     skill_cli.run(parser().parse_args(["skills", "sync", "--replace-modified", "--root", str(tmp_path)]))
     assert seen["replace_modified"] is True
+
+
+@pytest.mark.skipif(__import__("sys").platform == "win32", reason="symbolic links need extra rights on Windows")
+@pytest.mark.parametrize("linked", [".claude", ".agents/skills"])
+def test_sync_writes_nothing_through_a_linked_skill_folder(tmp_path, source_repo, target_repo, linked):
+    """T-157: a .claude that is a link (e.g. to the user's own ~/.claude) gets no copy or link."""
+    import os
+
+    home = tmp_path / "home"
+    home.mkdir()
+    place = target_repo / linked
+    place.parent.mkdir(parents=True, exist_ok=True)
+    os.symlink(home, place, target_is_directory=True)
+    store = SkillStore(tmp_path / "cache", fixture_catalog(*source_repo))
+    report = store.sync_repository(target_repo, ["alpha"])
+    assert report["conflicts"] == ["alpha"] and report["linked"] == [linked]
+    assert not list(home.iterdir())
+    assert store.status(target_repo, ["alpha"]) == {"alpha": "conflict"}

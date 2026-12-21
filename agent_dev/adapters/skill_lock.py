@@ -26,7 +26,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from agent_dev.adapters import skill_references
+from agent_dev.adapters import git_guard, git_store, skill_references
 from agent_dev.adapters.skill_store import tree_digest
 from agent_dev.domain.content import digest, redact
 from agent_dev.domain.errors import DomainError, ErrorCode
@@ -81,21 +81,20 @@ def fingerprint(folder: Path) -> str | None:
     return hashlib.sha256(json.dumps(rows, ensure_ascii=False).encode("utf-8")).hexdigest()
 
 
-def skill_changes(folder, base=None) -> list | None:
+def skill_changes(folder, base=None, pin=None) -> list | None:
     """Paths under ``.ai/skills`` that differ from ``base`` (or HEAD): committed since ``base``
     (tree against tree), the work folder against HEAD and files git does not track. Never a git
     command that converts work files: ``status``/``diff`` against the work folder run a
     repository's clean filters and fsmonitor (T-117), so the work files are hashed here. None when
     git cannot tell (not a repository, unknown commit) or the folder is too big to read in time.
     No fetch either: a missing object is never fetched from a promisor remote (its transport and
-    credential helpers would run)."""
-    env = {"PATH": os.environ.get("PATH", ""), "GIT_TERMINAL_PROMPT": "0", "GIT_OPTIONAL_LOCKS": "0",
-           "GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": ""}  # fmt: skip
+    credential helpers would run). ``pin``: a task worktree's own Git folders (T-160 PR-3c)."""
+    env = git_guard.env({"PATH": os.environ.get("PATH", ""), "GIT_TERMINAL_PROMPT": "0", "GIT_ALLOW_PROTOCOL": ""}, pin=pin)
     deadline = time.monotonic() + LIST_SECONDS
 
     def git(*args):
         try:
-            done = subprocess.run(["git", "-c", "core.fsmonitor=false", *args], cwd=str(folder), capture_output=True,
+            done = subprocess.run(["git", *git_guard.INTERNAL, *args], cwd=str(folder), capture_output=True,
                                   timeout=5, check=False, env=env)  # fmt: skip
         except (OSError, subprocess.SubprocessError):
             return None
@@ -293,9 +292,14 @@ class SkillLock:
             if not worktree:
                 result[module] = []
                 continue
-            names = skill_changes(worktree, binding.get("base_commit"))
+            try:  # the worktree's own Git folders, never a .git file a role replaced (T-160 PR-3c)
+                pinned = git_store.pin(binding, module) if Path(worktree).is_dir() else None
+            except DomainError:
+                result[module] = ["작업 폴더의 Git 폴더를 확인하지 못해 목록을 읽지 않았습니다"]
+                continue
+            names = skill_changes(worktree, binding.get("base_commit"), pinned)
             if names is None and binding.get("base_commit"):  # a start commit git no longer has
-                names = skill_changes(worktree)
+                names = skill_changes(worktree, pin=pinned)
             result[module] = (names or [])[:10] or ["무시 파일 등 목록에 나오지 않는 변경"]
         return result
 

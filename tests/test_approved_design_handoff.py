@@ -198,6 +198,7 @@ def test_studio_routes_list_designs_and_serve_only_linked_assets(http_studio, tm
     assert request(http_studio, "/api/studio/design-asset?id=S&name=../state.db")[0] == 404
 
 
+from conftest import browser_timeout
 from test_requirement_changes import (
     _add_studio_revision,
     workspace,  # noqa: F401
@@ -245,7 +246,7 @@ def test_studio_design_badge_in_a_real_browser(http_studio):  # noqa: F811
     result = subprocess.run(
         ["node", str(Path(__file__).with_name("approved_design_studio_browser.cjs")), module, executable,
          f"http://127.0.0.1:{http_studio.server_port}", pid],
-        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180, check=False,
+        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=browser_timeout(180), check=False,
     )  # fmt: skip
     assert result.returncode == 0, result.stdout + result.stderr
 

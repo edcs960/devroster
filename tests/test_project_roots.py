@@ -10,6 +10,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from conftest import browser_timeout
 from test_project_setup import config, request
 from test_reusable_workspace import approved, workspace  # noqa: F401 -- pytest fixture
 
@@ -212,7 +213,7 @@ def test_setup_screen_shows_the_reason_under_the_folder_field(home, tmp_path):
         result = subprocess.run(
             ["node", str(Path(__file__).with_name("project_roots_browser.cjs")), module, executable,
              base, str(shots), str(home / "project")],
-            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=240, check=False,
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=browser_timeout(240), check=False,
         )  # fmt: skip
     assert result.returncode == 0, result.stdout + result.stderr
 

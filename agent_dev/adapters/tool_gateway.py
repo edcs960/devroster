@@ -36,7 +36,7 @@ class ToolGateway:
             "SELECT content_json FROM tool_connections WHERE id=?", (connection_id,)
         )
         if not rows:
-            raise DomainError(ErrorCode.CAPABILITY_UNAVAILABLE, "Unregistered tool.")
+            raise DomainError(ErrorCode.CAPABILITY_UNAVAILABLE, "등록되지 않은 도구입니다. 연결 설정에서 도구 연결을 등록하세요.")
         value = json.loads(rows[0]["content_json"])
         value["capabilities"] = frozenset(value["capabilities"])
         value["allowlist"] = tuple(value["allowlist"])
@@ -52,7 +52,7 @@ class ToolGateway:
             or phase_id not in {phase["id"] for phase in phases}
         ):
             raise DomainError(
-                ErrorCode.APPROVAL_REQUIRED, "Tool grant requires its approved task and phase."
+                ErrorCode.APPROVAL_REQUIRED, "도구 승인은 승인된 작업과 단계에서만 쓸 수 있습니다."
             )
         if (
             not actor
@@ -62,7 +62,7 @@ class ToolGateway:
         ):
             raise DomainError(
                 ErrorCode.POLICY_VIOLATION,
-                "Privileged capability, actor and registered scope required.",
+                "권한이 큰 기능, 승인자, 등록된 범위가 모두 필요합니다.",
             )
         grant_id = identifier()
         with self.repository.db.transaction() as sql:
@@ -107,26 +107,26 @@ class ToolGateway:
     ):
         registered = self.connection(connection.connection_id)
         if registered != connection:
-            raise DomainError(ErrorCode.STALE_VERSION, "Tool connection changed.")
+            raise DomainError(ErrorCode.STALE_VERSION, "도구 연결이 바뀌었습니다. 다시 승인하세요.")
         if (
             not connection.enabled
             or not connection.healthy
             or capability not in connection.capabilities
         ):
             raise DomainError(
-                ErrorCode.CAPABILITY_UNAVAILABLE, "Tool capability disabled or unhealthy."
+                ErrorCode.CAPABILITY_UNAVAILABLE, "도구 기능이 꺼져 있거나 상태가 좋지 않습니다. 연결 상태를 확인하세요."
             )
         if not connection.authenticated:
-            raise DomainError(ErrorCode.AUTH_REQUIRED, "Tool authentication required.")
+            raise DomainError(ErrorCode.AUTH_REQUIRED, "도구 인증이 필요합니다. 연결 설정에서 인증하세요.")
         if scope not in connection.allowlist or not 1 <= timeout_seconds <= 1800:
-            raise DomainError(ErrorCode.POLICY_VIOLATION, "Tool scope or timeout is not allowed.")
+            raise DomainError(ErrorCode.POLICY_VIOLATION, "허용되지 않은 도구 범위나 시간 제한입니다. 연결의 허용 목록에 있는 범위와 1~1800초 시간 제한을 쓰세요.")
         if capability.startswith(("browser.", "security.active")) and urlparse(
             scope
         ).scheme not in {"http", "https"}:
-            raise DomainError(ErrorCode.POLICY_VIOLATION, "Invalid test URL.")
+            raise DomainError(ErrorCode.POLICY_VIOLATION, "시험 URL이 올바르지 않습니다. http·https 주소를 쓰세요.")
         if not hasattr(operation, "execute"):
             raise DomainError(
-                ErrorCode.INVALID_INPUT, "Tool operation must enforce timeout and cancellation."
+                ErrorCode.INVALID_INPUT, "도구 작업에는 시간 제한과 취소가 있어야 합니다."
             )
         if capability in PRIVILEGED:
             with self.repository.db.transaction() as sql:
@@ -136,7 +136,7 @@ class ToolGateway:
                 ).fetchone()
                 if row is None:
                     raise DomainError(
-                        ErrorCode.APPROVAL_REQUIRED, "One-time privileged tool approval required."
+                        ErrorCode.APPROVAL_REQUIRED, "권한이 큰 도구는 한 번 쓸 때마다 승인이 필요합니다."
                     )
                 if (
                     row["capability"] != capability
@@ -149,7 +149,7 @@ class ToolGateway:
                 ):
                     raise DomainError(
                         ErrorCode.POLICY_VIOLATION,
-                        "Tool approval task, phase or scope differs; grant may have expired.",
+                        "도구 승인의 작업·단계·범위가 다릅니다. 승인이 만료되었을 수 있으니 다시 승인하세요.",
                     )
                 sql.execute(
                     "UPDATE capability_grants SET state='consumed' WHERE id=?", (approval_id,)

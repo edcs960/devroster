@@ -64,7 +64,7 @@ def chosen_direction(catalog, settings):
 
 def _names(value, label):
     if not isinstance(value, list) or not all(isinstance(item, str) and item for item in value):
-        raise _invalid(f"skills.{label} must be a list of names.")
+        raise _invalid(f"skills.{label}는 스킬 이름 목록이어야 합니다.")
     return list(dict.fromkeys(value))
 
 
@@ -73,7 +73,7 @@ def validate(catalog, settings, modules=()):
     if settings in (None, {}):
         return {}
     if not isinstance(settings, dict) or set(settings) - SETTINGS_KEYS:
-        raise _invalid("Unknown skills setting key.")
+        raise _invalid("skills 설정에 알 수 없는 키가 있습니다.")
     bundles, skills = set(catalog["bundles"]), set(catalog["skills"])
     whole = {n for n, b in catalog["bundles"].items() if b.get("selectable") is not False}
 
@@ -81,7 +81,7 @@ def validate(catalog, settings, modules=()):
         values = _names(values, label)
         unknown = sorted(set(values) - bundles)
         if unknown:
-            raise _invalid("Unknown skill bundle: " + ", ".join(unknown))
+            raise _invalid("알 수 없는 스킬 묶음입니다: " + ", ".join(unknown))
         partial = sorted(set(values) - whole)
         if partial:
             raise _invalid("이 묶음은 묶음째 고를 수 없습니다. 디자인 방향에서 하나를 골라주세요: " + ", ".join(partial))
@@ -91,25 +91,25 @@ def validate(catalog, settings, modules=()):
         values = _names(values, label)
         unknown = sorted(set(values) - skills)
         if unknown:
-            raise _invalid("Unknown skill: " + ", ".join(unknown))
+            raise _invalid("알 수 없는 스킬입니다: " + ", ".join(unknown))
         return values
 
     result: dict = {"bundles": known_bundles(settings.get("bundles", []), "bundles")}
     repositories = settings.get("repositories", {})
     if not isinstance(repositories, dict):
-        raise _invalid("skills.repositories must be an object.")
+        raise _invalid("skills.repositories는 객체여야 합니다.")
     if modules and set(repositories) - set(modules):
-        raise _invalid("skills.repositories names an unknown repository.")
+        raise _invalid("skills.repositories에 등록되지 않은 저장소가 있습니다.")
     result["repositories"] = {}
     for module, value in repositories.items():
         if not isinstance(value, dict) or set(value) - {"bundles"}:
-            raise _invalid("skills.repositories entries only take bundles.")
+            raise _invalid("skills.repositories 항목에는 bundles만 쓸 수 있습니다.")
         result["repositories"][module] = {
             "bundles": known_bundles(value.get("bundles", []), f"repositories.{module}.bundles")
         }
     roles = settings.get("roles", {})
     if not isinstance(roles, dict):
-        raise _invalid("skills.roles must be an object.")
+        raise _invalid("skills.roles는 객체여야 합니다.")
     result["roles"] = {
         role: names
         for role, value in roles.items()

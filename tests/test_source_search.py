@@ -271,8 +271,9 @@ for label, factory in (("setup", setup_server), ("studio", studio_server)):
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     def get(path):
+        asked = urllib.request.Request(f"http://127.0.0.1:{port}{path}", headers={session.TAB_HEADER: session.tab_for(port)})
         try:
-            with browser.open(f"http://127.0.0.1:{port}{path}", timeout=10) as response:
+            with browser.open(asked, timeout=10) as response:
                 return response.status, response.read()
         except urllib.error.HTTPError as error:
             return error.code, error.read()
@@ -319,9 +320,7 @@ def test_cli_search_reports_unsupported_platform(root, monkeypatch):
     assert read.value.code == ErrorCode.CAPABILITY_UNAVAILABLE
 
 
-def test_folder_near_the_scan_cap_pages_within_budget(root):
-    import time
-
+def test_folder_near_the_scan_cap_pages_with_one_listing(root):
     folder = root / "src/huge"
     folder.mkdir()
     for index in range(9000):
@@ -332,9 +331,10 @@ def test_folder_near_the_scan_cap_pages_within_budget(root):
     original = explorer.listing
     explorer.listing = lambda *a: scans.append(a[1]) or original(*a)
     search = SourceSearch(explorer, b"k" * 32)
-    started = time.monotonic()
-    page = bounded(lambda: search.search("source", "huge/n0", path="src/huge"))
-    assert time.monotonic() - started < 5
+    # A loaded or traced run may take over the 2-second product deadline just to list 9001 files,
+    # which would end the page after one result (T-106). The regression this guards against, a
+    # listing per page, is counted below instead of timed.
+    page = bounded(lambda: search.search("source", "huge/n0", path="src/huge", deadline=60), seconds=60)
     assert len(page["results"]) == 100 and page["reason"] == "results"
     assert scans == ["src/huge"]
     content = bounded(lambda: search.search("source", "needle", mode="content", path="src/huge"))

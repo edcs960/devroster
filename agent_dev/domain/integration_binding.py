@@ -19,5 +19,7 @@ def binding_digest(row):
         "oauth_client_id",
         "supported_client",
         "shared",
+        "network",
     }
-    return digest({key: value for key, value in row.items() if key in keys})
+    # network: only an allowed one counts, so a binding approved before it existed stays valid (T-125)
+    return digest({key: value for key, value in row.items() if key in keys and (key != "network" or value is True)})

@@ -72,7 +72,7 @@ def test_a_real_folder_named_node_modules_is_not_unlinked(tmp_path):
 def test_worktree_removal_is_retried_while_a_file_is_held(monkeypatch):
     calls = []
 
-    def flaky(root, *arguments):
+    def flaky(root, *arguments, **options):
         calls.append(arguments)
         if len(calls) < 3:
             raise DomainError(ErrorCode.POLICY_VIOLATION, "in use")
@@ -85,7 +85,7 @@ def test_worktree_removal_is_retried_while_a_file_is_held(monkeypatch):
 
 
 def test_worktree_removal_gives_up_after_the_last_attempt(monkeypatch):
-    def refused(root, *arguments):
+    def refused(root, *arguments, **options):
         raise DomainError(ErrorCode.POLICY_VIOLATION, "in use")
 
     monkeypatch.setattr(worktrees, "git", refused)
@@ -94,20 +94,25 @@ def test_worktree_removal_gives_up_after_the_last_attempt(monkeypatch):
         worktrees.remove_worktree("repo", "task", attempts=2)
 
 
-def test_validate_compares_git_paths_not_their_spelling(tmp_path, monkeypatch):
+def test_validate_reads_the_branch_through_the_pin_never_a_spelled_path(tmp_path, monkeypatch):
     common = tmp_path / "repo" / ".git"
     common.mkdir(parents=True)
     worktree = tmp_path / "task"
     worktree.mkdir()
     binding = {"worktree": str(worktree), "branch": "task/T/source", "common_dir": str(common.resolve())}
 
-    def git_output(root, *arguments):
-        if arguments[:2] == ("branch", "--show-current"):
-            return "task/T/source"
-        # Git spells the same folder differently (Windows: C:/x/.git, not C:\x\.git).
-        return str(common) + "/./"
+    # The common folder is never compared as Git spells it (Windows: C:/x/.git, not C:\x\.git): the
+    # worktree's Git folders are found in it (git_store.pin, with its .git checked: own_worktree), and
+    # only the branch is read through them.
+    monkeypatch.setattr(worktrees.git_store, "own_worktree", lambda binding, name="", pinned=None: "pinned")
+    seen = []
+
+    def git_output(root, *arguments, pin=None, **options):
+        seen.append((arguments, pin))
+        return "task/T/source"
 
     monkeypatch.setattr(worktrees, "git", git_output)
     assert worktrees.WorktreeManager.validate(binding)
-    binding["common_dir"] = str(tmp_path / "other" / ".git")
+    assert seen == [(("branch", "--show-current"), "pinned")]
+    binding["branch"] = "task/T/other"
     assert not worktrees.WorktreeManager.validate(binding)

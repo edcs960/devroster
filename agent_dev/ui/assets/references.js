@@ -107,12 +107,12 @@ function approvedCard(row){
  if(row.error){card.append(node('h3','확인할 수 없는 확정 디자인'),node('p',row.error));return card;}
  card.append(node('h3',row.provider+' · '+(row.locator.file_key||row.locator.project_id)));
  const shot=row.assets.find(a=>a.media_type.startsWith('image/'));
- if(shot){const img=document.createElement('img');img.src='/api/design-references/asset?name='+encodeURIComponent(shot.name);img.alt='확정 디자인 화면 이미지';img.loading='lazy';card.append(img);}
+ if(shot){const img=document.createElement('img');img.alt='확정 디자인 화면 이미지';UI.blobImage(img,'/api/design-references/asset?name='+encodeURIComponent(shot.name));card.append(img);}
  else card.append(node('p','화면 이미지를 받지 못했습니다. 구조 정보만 고정했습니다.'));
  card.append(node('p','연결 화면: '+row.screens.map(placeLabel).join(', ')),node('p','확정 '+new Date(row.approved_at*1000).toLocaleString()+' · 내용 '+row.content_digest.slice(0,12)));
  if(row.note)card.append(node('p','메모: '+row.note));
  for(const warning of row.warnings)card.append(node('p','주의: '+warning.message));
- const html=row.assets.find(a=>a.kind==='html');if(html){const link=node('a','HTML 코드 받기(텍스트)');link.href='/api/design-references/asset?name='+encodeURIComponent(html.name);link.className='text-link';card.append(link);}
+ const html=row.assets.find(a=>a.kind==='html');if(html){const link=node('a','HTML 코드 받기(텍스트)');link.href='#';link.className='text-link';link.onclick=async event=>{event.preventDefault();if(link.getAttribute('aria-busy')==='true')return;link.setAttribute('aria-busy','true');try{await UI.download('/api/design-references/asset?name='+encodeURIComponent(html.name),'design-'+html.name.slice(0,12)+'.html.txt');}catch(error){notice(errText(error),true);}finally{link.removeAttribute('aria-busy');}};card.append(link);}
  const state=node('p','');state.setAttribute('role','status');const actions=node('div','');actions.className='actions';
  const check=node('button','원본 변경 확인');check.type='button';check.className='secondary sm';
  check.onclick=async()=>{check.disabled=true;state.textContent='확인 중…';try{const result=await api('check',{approval_id:row.id});state.textContent=result.state==='same'?'원본이 확정 때와 같습니다.':result.state==='changed'?'원본이 바뀌었습니다. 다시 가져와 확정해야 개발에 반영됩니다.':'확인할 수 없습니다: '+result.message;}catch(error){state.textContent=errText(error);}finally{check.disabled=false;}};
@@ -125,7 +125,7 @@ async function loadApproved(){
  try{const response=await fetch('/api/design-references/approved');data=await response.json();if(!response.ok)throw Error(data.error);}
  catch(error){if(gen!==approvedGen)return;throw error;}  // an older request's failure changes nothing
  if(gen!==approvedGen)return;approvedState=data;
- const area=$('approved');area.replaceChildren();$('approved-count').textContent=data.approved.length+'개';
+ const area=$('approved');area.querySelectorAll('img').forEach(UI.releaseImage);area.replaceChildren();$('approved-count').textContent=data.approved.length+'개';
  if(!data.approved.length)area.append(node('p','확정 디자인이 없습니다. 참고 자료의 상세 보기에서 확정할 수 있습니다.'));
  for(const row of data.approved)area.append(approvedCard(row));syncApprove();
 }

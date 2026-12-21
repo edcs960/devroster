@@ -15,17 +15,20 @@ import re
 import shutil
 import sys
 import tomllib
+from collections import Counter
 from pathlib import Path
 
-from agent_dev.domain.launch_grammar import python_safe_path, uv_script
+from agent_dev.domain.launch_grammar import DOT_PACKAGE, package_dot, python_safe_path, uv_script
 from agent_dev.domain.launch_policy import (
     AUTO_CONFIG,
+    FILE_OPTIONS,
     INTERPRETERS,
     REMOTE_MODULE,
     bun_config,
     entry_word,
     interpreter_files,
     local_path,
+    option_name,
     program_name,
     python_parts,
     workdir,
@@ -102,6 +105,22 @@ def _located(base, value: str):
     return path if path.is_file() else None
 
 
+# node and bun read a preload as a path only after ./ or ../ (or a root): `.evil/x.js` is a package
+# in node_modules (measured, T-136). Windows also takes .\ and ..\.
+_RELATIVE = re.compile(r"^\.{1,2}(?:[\\/]|$)" if os.name == "nt" else r"^\.{1,2}(?:/|$)")
+
+
+def _real(path) -> str:
+    try:
+        return os.path.realpath(path)
+    except ValueError:  # a NUL or a lone surrogate in a row saved before T-136: kept as written
+        return str(path)
+
+
+def _a_path(value: str) -> bool:
+    return bool(_RELATIVE.match(value)) or os.path.isabs(value)
+
+
 def _up(value: str) -> bool:
     """A ``..`` step: bun and deno remove it from the text (``lnk/../x`` is ``x``) while the
     file system follows the link first, so the two name different files. Not confirmable."""
@@ -168,17 +187,35 @@ def _script_paths(root, argv, real_path: str):
     names = {program_name(argv[0]), program_name(real_path)}
     switched = next((workdir(name, argv[1:]) for name in names if workdir(name, argv[1:])), "")
     base = Path(root) / switched if switched else Path(root)  # an absolute folder replaces root
+    base = Path(_real(base))  # the runtime starts in it and reads ../x from where it really is
 
     def add(arg, path):
-        key = str(path) if path else arg
+        # One file written two ways (node ./a/../x.js) is listed once; a refusal (None) or a skip is
+        # never folded into a file of the same name (an env file that also sets NODE_OPTIONS).
+        marks = {id(None): "refused", id(_SKIP): "skip", id(_PACKAGE): "package"}
+        key = (marks[id(path)], arg) if id(path) in marks else _real(path)
         if key not in seen:
             seen.add(key)
             found.append((arg, path))
 
     if "bun" in names and _up(switched):  # bun --cwd lnk/..: bun tidies the text, the measure follows the link
         add(switched, None)
+    # A preloaded package (-r evil/x.js) loads from node_modules: a project file of that name is
+    # not what runs, so it is not listed as if it were (T-136). Packages stay unmeasured (ADR 0015).
+    # Only the argument in the preload option's own place is left out: the same text given to the
+    # server later (node -r evil/x.js ./runner.js evil/x.js) is still a file it reads.
+    packages = Counter(value for runtime in names & {"node", "bun"} for value in interpreter_files(runtime, argv[1:])[0]
+                       if local_path(value) is value and not _a_path(value))  # fmt: skip
+    preload_names = set().union(*(FILE_OPTIONS.get(runtime, frozenset()) for runtime in names))
+    previous = ""
     for arg in argv[1:]:
         value = arg.split("=", 1)[1] if arg.startswith("-") and "=" in arg else arg
+        attached = arg.startswith("-") and "=" in arg
+        option = option_name(arg.partition("=")[0] if attached else "" if "=" in previous else previous)  # --experimental_loader
+        previous = arg
+        if option in preload_names and packages[value] > 0:
+            packages[value] -= 1
+            continue
         if value.lower().endswith(SCRIPT_SUFFIXES) and _located(base, value):
             add(value, _located(base, value))  # taken literally: only runtimes read file: URLs
     for runtime in names & INTERPRETERS:
@@ -186,7 +223,7 @@ def _script_paths(root, argv, real_path: str):
         files, words = interpreter_files(runtime, argv[1:], loaded)
         for value in files:
             path = local_path(value)
-            if path is value and not (path.startswith(".") or os.path.isabs(path)):
+            if path is value and not _a_path(path):
                 continue  # a package, resolved inside node_modules: not measured (ADR 0015)
             add(value, _module_file(base, path, runtime) if path else None)
         automatic = [] if runtime == "bun" and bun_config(argv[1:]) else AUTO_CONFIG.get(runtime, ())
@@ -205,7 +242,12 @@ def _script_paths(root, argv, real_path: str):
             chosen = bun_config(argv[1:])
             configs = [chosen] if chosen else ["bunfig.toml"]  # --config replaces the default
             for value in [item for config in configs for item in _bunfig_preloads(base, config)]:
-                add(value, _located(base, value) if value and not _up(value) else None)
+                loose = os.name != "nt" and "\\" in value  # bun reads \ loosely: said as that, first
+                if value and package_dot(value) and not loose:  # .evil/x.ts (no ./) is a package to bun (T-136)
+                    add(value, _PACKAGE)
+                    continue
+                literal = value and not _up(value) and not loose
+                add(value, _located(base, value) if literal else None)
         for value in entry_word(runtime, words):
             add(value, _entry_file(base, value, runtime))
     if "python" in names:
@@ -228,9 +270,51 @@ def _script_paths(root, argv, real_path: str):
 
 
 _SKIP = Path()
+_PACKAGE = Path("<package>")  # a bunfig preload bun reads as a package: refused with its own reason
 UV_PYTHON = ".venv python"
 UV_FILES = (UV_PYTHON, ".venv/pyvenv.cfg", "pyproject.toml")
 MODULE_SUFFIXES = (".py", ".pyw", ".pyc", ".so", ".pyd", ".dylib")
+
+
+def _self_reference(root, argv, runtimes) -> str:
+    """node and bun resolve a preloaded package named like the nearest package.json (the
+    project's, or the first one above it) through its ``exports`` and conditions: code of the
+    project, not measured. Refused with the path to write instead (T-136); a package.json that
+    cannot be read counts as a match."""
+    base = Path(root) / (workdir("bun", argv[1:]) if "bun" in runtimes else "")
+    wanted = set()
+    configured = []
+    if "bun" in runtimes:  # bunfig.toml (or --config) preloads too
+        chosen = bun_config(argv[1:])
+        configured = [item for config in ([chosen] if chosen else ["bunfig.toml"]) for item in _bunfig_preloads(base, config, packages=True)]
+    for runtime in runtimes & {"node", "bun"}:
+        for value in [*interpreter_files(runtime, argv[1:])[0], *(configured if runtime == "bun" else [])]:
+            if local_path(value) is value and not _a_path(value):
+                parts = value.split("/")
+                wanted.add("/".join(parts[:2]) if value.startswith("@") else parts[0])
+    if not wanted:
+        return ""
+    real = Path(_real(base))  # a NUL or a lone surrogate saved before T-136 does not raise here either
+    for folder in [real, *real.parents]:
+        manifest = folder / "package.json"
+        if not manifest.is_file():
+            continue
+        objects: list = []
+        try:
+            text = manifest.read_text(encoding="utf-8-sig")  # node accepts a byte order mark
+            data = json.loads(text, object_pairs_hook=lambda pairs, seen=objects: seen.append(pairs) or dict(pairs))
+        except (OSError, ValueError):
+            return f"`{manifest}`을 읽지 못해 미리 불러오는 패키지가 이 프로젝트 자신인지 확인할 수 없습니다."
+        # Every "name" pair counts: node's reader may keep the first, a later one or an escaped
+        # key ("n\u0061me") another way than json here (T-136).
+        top = objects[-1] if isinstance(data, dict) and objects else []
+        names = {value for key, value in top if key == "name" and isinstance(value, str)}
+        name = next(iter(names & wanted), None)
+        if name:
+            return (f"미리 불러오는 `{name}`은 이 프로젝트 자신의 패키지 이름이라 확인할 파일을 정할 수 없습니다. "
+                    "`./dist/index.js`처럼 파일 경로로 적으세요.")
+        return ""  # only the nearest package.json scope resolves its own name
+    return ""
 
 
 def _module_shadow(root, argv) -> str:
@@ -360,10 +444,11 @@ def _plain_json(text: str) -> str:
     return "".join(out)
 
 
-def _bunfig_preloads(base, config: str = "bunfig.toml") -> list:
+def _bunfig_preloads(base, config: str = "bunfig.toml", packages: bool = False) -> list:
     """Local files a bun config (``bunfig.toml``, or the TOML or JSON file ``--config`` names)
     tells bun to preload (top level and ``[run]``; ``file:`` URLs as local paths); package names
-    are left out like ``-r dotenv/config``. An unreadable config or URL gives "": not confirmable."""
+    are left out like ``-r dotenv/config`` (``packages`` gives only them). An unreadable config or
+    URL gives "": not confirmable."""
     path = Path(config) if os.path.isabs(config) else Path(base) / config
     if not path.is_file():
         return [] if config == "bunfig.toml" else [""]
@@ -379,7 +464,7 @@ def _bunfig_preloads(base, config: str = "bunfig.toml") -> list:
         return [""]
     run = data.get("run")
     tables: list[dict] = [data, run if isinstance(run, dict) else {}]
-    found = []
+    found, others = [], []
     for table in tables:
         value = table.get("preload", [])
         for item in [value] if isinstance(value, str) else value if isinstance(value, list) else [""]:
@@ -388,8 +473,10 @@ def _bunfig_preloads(base, config: str = "bunfig.toml") -> list:
             if item.lower().startswith("file:"):
                 found.append(local_path(item))  # "" when it cannot be told here
             elif item.startswith(".") or os.path.isabs(item):
-                found.append(item)
-    return found
+                found.append(item)  # .evil/x.ts (no ./) is refused where it is measured
+            else:
+                others.append(item)
+    return others if packages else found
 
 
 def _entry_file(base, value: str, runtime: str):
@@ -422,7 +509,8 @@ def measure(root, argv, fresh: bool = True) -> dict:
             result["problem"] += " Microsoft Store 앱 별칭(WindowsApps)은 읽을 수 없으니 실제 설치 경로의 실행 파일을 등록하세요."
         return result
     argv = [str(a) for a in argv]
-    result["problem"] = _module_shadow(root, argv) if "python" in {program_name(argv[0]), program_name(result["real_path"])} else ""
+    runtimes = {program_name(argv[0]), program_name(result["real_path"])}
+    result["problem"] = _module_shadow(root, argv) if "python" in runtimes else _self_reference(root, argv, runtimes)
     if result["problem"]:
         return result
     scripts = []
@@ -430,9 +518,15 @@ def measure(root, argv, fresh: bool = True) -> dict:
         if path is None and arg in UV_FILES:
             result["problem"] = "uv 프로젝트 폴더에 pyproject.toml과 .venv가 없습니다. 먼저 `uv sync`로 환경을 만든 뒤 확인하세요."
             return result
-        if path is None and _up(arg):
+        if path is None and _up(arg) and runtimes & {"bun", "deno"}:
             result["problem"] = (f"`{arg}`: bun·deno는 경로의 `..`를 글자 그대로 지우고 파일 시스템은 링크를 먼저 따라가 "
                                  "다른 파일을 열 수 있어 확인할 수 없습니다. `..` 없는 경로나 절대 경로로 적으세요.")  # fmt: skip
+            return result
+        if path is None and "\\" in arg and os.name != "nt" and runtimes & {"bun"}:
+            result["problem"] = f"`{arg}`: bun은 `\\`를 경로 구분자로 읽을 수 있어 확인한 파일과 다를 수 있습니다. `/`로 적으세요."
+            return result
+        if path is _PACKAGE:
+            result["problem"] = DOT_PACKAGE.format(name="preload", value=arg)
             return result
         if path is None:
             result["problem"] = f"`{arg}`이 실행할 파일을 정확히 찾지 못해 내용을 확인할 수 없습니다(없는 경로·다른 컴퓨터의 file: 주소·bun·deno의 확장자 없는 경로)."

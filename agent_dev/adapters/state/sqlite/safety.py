@@ -37,14 +37,14 @@ class ExecutionSafety:
     def acquire(self, resource: str, holder: str, ttl: float = 300) -> dict:
         if not resource or not holder or ttl <= 0:
             raise DomainError(
-                ErrorCode.INVALID_INPUT, "Lease resource, holder and positive TTL required."
+                ErrorCode.INVALID_INPUT, "작업 점유에는 대상·점유자·양수 유효 시간이 필요합니다."
             )
         with self.db.transaction() as connection:
             row = connection.execute(
                 "SELECT * FROM leases WHERE resource=?", (resource,)
             ).fetchone()
             if row and row["expires_at"] > self.clock():
-                raise DomainError(ErrorCode.LEASE_CONFLICT, "Resource already leased.")
+                raise DomainError(ErrorCode.LEASE_CONFLICT, "다른 실행이 이미 작업을 점유하고 있습니다. 그 실행이 끝난 뒤 다시 시도하세요.")
             token = row["token"] + 1 if row else 1
             now = self.clock()
             connection.execute(
@@ -92,7 +92,7 @@ class ExecutionSafety:
             yield grant
             if errors:
                 raise DomainError(
-                    ErrorCode.LEASE_CONFLICT, "Heartbeat lost ownership."
+                    ErrorCode.LEASE_CONFLICT, "작업 점유를 잃어 실행 신호를 갱신하지 못했습니다."
                 ) from errors[0]
         finally:
             stop.set()
@@ -107,7 +107,7 @@ class ExecutionSafety:
                 row = connection.execute("SELECT * FROM commands WHERE key=?", (key,)).fetchone()
                 if row and row["request_digest"] != request_digest:
                     raise DomainError(
-                        ErrorCode.POLICY_VIOLATION, "Idempotency key reused with another request."
+                        ErrorCode.POLICY_VIOLATION, "같은 요청 키가 다른 요청에 이미 쓰였습니다."
                     )
                 if row and row["state"] == "completed":
                     return json.loads(row["result_json"])

@@ -7,6 +7,7 @@ import urllib.request
 from contextlib import contextmanager
 
 import pytest
+from conftest import browser_timeout
 from test_reusable_workspace import workspace  # noqa: F401
 
 from agent_dev.adapters.credential_store import CredentialStore
@@ -353,7 +354,7 @@ def test_connections_references_browser(shared):
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=240,
+            timeout=browser_timeout(),
         )
     assert result.returncode == 0, result.stdout + result.stderr
     assert result.stdout.strip().endswith("ok")

@@ -19,6 +19,8 @@ import subprocess
 import threading
 from pathlib import Path
 
+from agent_dev.adapters import launchd_watch, sandbox_ipc
+from agent_dev.core.cli_home import run_folder
 from agent_dev.domain import scan_report
 from agent_dev.domain.scan_report import Report
 
@@ -105,19 +107,25 @@ def scanner(home: Path, forbidden=()) -> tuple[str, dict, str] | None:
 
 def current_tool(forbidden=()) -> str | None:
     """The version text of the scanner a scan would use now, or None (none, or not usable)."""
-    import tempfile
-
-    with tempfile.TemporaryDirectory(prefix="devroster-scan-home-") as home:
-        found = scanner(Path(home), forbidden)
+    # An empty home in DevRoster's CLI folder, not the temporary one a role may write (T-159).
+    if sandbox_ipc.required_now():  # T-182 D31: its --version is not run either
+        return None
+    with run_folder("scan-home") as home:
+        found = scanner(home, forbidden)
     return found[2] if found else None
 
 
-def _spec(locations):
+def _spec(locations, staged_folder):
+    """Read-only isolation; the staged folder (``cli/scan/<16 hex>``, inside the protected CLI
+    folder) read again, never written (T-159)."""
     from agent_dev.adapters import gate_sandbox
 
     spec = gate_sandbox.spec_for({"verification": {"sandbox": "prefer"}}, bindings={}, locations=locations,
-                                 kind="scan", network=False)  # fmt: skip
-    return dataclasses.replace(spec, read_only=True, writable=(), protected_write=(), pinned=(), refused="",
+                                 kind="scan", network=False, readable=(str(staged_folder),))  # fmt: skip
+    # Other refusals are about a task's folders, none of which a scan opens; one about the staged
+    # folder stays (read without it, the copy would be unreadable and the scan silently empty).
+    refused = "" if spec.readable else spec.refused
+    return dataclasses.replace(spec, read_only=True, writable=(), protected_write=(), pinned=(), refused=refused,
                                cpu_seconds=None)  # fmt: skip
 
 
@@ -126,17 +134,25 @@ def run(staged, home: Path, *, locations=None, forbidden=()) -> dict:
     from agent_dev.adapters import gate_sandbox
     from agent_dev.adapters.bounded_process import run_bounded
 
+    why = sandbox_ipc.required_now()  # T-182 D31: nothing of the scanner runs, its --version included
+    if why:
+        return _shown(scan_report.failed(gate_sandbox.REFUSED_GUARD.format(reason=why)), staged, {"state": "off"})
     found = scanner(home, forbidden)
     if found is None:
         return _shown(scan_report.not_run(MISSING), staged, {"state": "off"})
     path, rules, version = found
     env = _minimal_env(home)
     try:
-        wrapped = gate_sandbox.wrap([path, str(staged.root), *ARGS], _spec(locations), env=env, cwd=staged.root)
-        result = run_bounded(wrapped.argv, cwd=staged.root, env=env, timeout=TIMEOUT, limit=OUTPUT_LIMIT,
-                             stderr=subprocess.DEVNULL)  # fmt: skip
+        wrapped = gate_sandbox.wrap([path, str(staged.root), *ARGS], _spec(locations, staged.root.parent), env=env,
+                                    cwd=staged.root)  # fmt: skip
+        with launchd_watch.watched(wrapped, "scan"):  # nothing held to release; the launchd watch ends (T-197)
+            result = run_bounded(wrapped.argv, cwd=staged.root, env=env, timeout=TIMEOUT, limit=OUTPUT_LIMIT,
+                                 stderr=subprocess.DEVNULL)  # fmt: skip
     except subprocess.TimeoutExpired:
         return _shown(scan_report.failed("검사가 제한 시간을 넘겨 중단했습니다."), staged, {"state": "off"})
+    except gate_sandbox.SandboxUnavailable as exc:
+        return _shown(scan_report.failed(f"검사 사본을 격리 안에서 읽게 하지 못해 검사하지 않았습니다({exc})."), staged,
+                      {"state": "off"})  # fmt: skip
     except (OSError, subprocess.SubprocessError):
         return _shown(scan_report.failed("검사 도구를 실행하지 못했습니다."), staged, {"state": "off"})
     if result.truncated or result.overflow:

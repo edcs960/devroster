@@ -15,6 +15,7 @@ test_prompt_injection_runs.py; the shared helpers live in injection_fixtures.py.
 
 import contextlib
 import json
+from types import SimpleNamespace
 
 import pytest
 from injection_fixtures import (
@@ -80,13 +81,17 @@ class _Store:
     def event(self, aggregate, kind, payload):
         self.events.append((kind, payload))
 
+    def void_version(self, task_id):  # no decoy seen, no skill dropped
+        return 0
+
 
 @pytest.mark.parametrize("stored", ["codex_cli:-c", "codex_cli:a b", "claude_cli:" + "x" * 101, "nocolon"])
 def test_exit_ignores_odd_stored_ids_and_starts_fresh(monkeypatch, stored):
     monkeypatch.setattr(workflow_dag, "session_spans", lambda graph: {"s": ["n1"]})
     execution = workflow_dag.DagExecution.__new__(workflow_dag.DagExecution)
+    execution.c = SimpleNamespace(artifacts=None)  # no note retry here (T-169)
     execution.store = _Store(stored)
-    assert execution.resume_session("T", {}, {"session": "s", "id": "n1"}, 1) == ""
+    assert execution.resume_session("T", {}, {"session": "s", "id": "n1"}, 1, ["n1"]) == ""
     ((kind, payload),) = execution.store.events
     assert kind == "ResumeSessionIgnored" and payload["attempt_id"] == "a1" and payload["reason"] == "invalid_format"
     assert payload["node_id"] == "n1" and set(payload) == {"attempt_id", "node_id", "provider", "reason"}
@@ -96,9 +101,22 @@ def test_exit_ignores_odd_stored_ids_and_starts_fresh(monkeypatch, stored):
 def test_exit_keeps_good_stored_ids(monkeypatch):
     monkeypatch.setattr(workflow_dag, "session_spans", lambda graph: {"s": ["n1"]})
     execution = workflow_dag.DagExecution.__new__(workflow_dag.DagExecution)
+    execution.c = SimpleNamespace(artifacts=None)  # no note retry here (T-169)
     execution.store = _Store(f"codex_cli:{GOOD}")
-    assert execution.resume_session("T", {}, {"session": "s"}, 1) == f"codex_cli:{GOOD}"
+    assert execution.resume_session("T", {}, {"session": "s"}, 1, ["n1"]) == f"codex_cli:{GOOD}"
     assert execution.store.events == []
+
+
+@pytest.mark.parametrize(("members", "fresh"), [(["n2"], False), (["n1", "n2"], True), (["n1"], True)])
+def test_only_the_call_holding_the_note_node_starts_afresh(monkeypatch, members, fresh):
+    """Stopped after the noted node passed, the rest of the session goes on in the new conversation (T-169)."""
+    monkeypatch.setattr(workflow_dag, "session_spans", lambda graph: {"s": ["n1", "n2"]})
+    execution = workflow_dag.DagExecution.__new__(workflow_dag.DagExecution)
+    execution.c = SimpleNamespace(artifacts=SimpleNamespace(note_retry=lambda task, nodes: "n1" in nodes))
+    execution.store = _Store(f"codex_cli:{GOOD}")
+    assert execution.resume_session("T", {}, {"session": "s", "id": "n1"}, 1, members) == ("" if fresh else f"codex_cli:{GOOD}")
+    assert [p["reason"] for _, p in execution.store.events] == (["repeat_note"] if fresh else [])
+    assert GOOD not in json.dumps(execution.store.events)
 
 
 @pytest.mark.parametrize("provider", ["claude_cli", "codex_cli"])
@@ -249,10 +267,12 @@ def test_option_and_batch_metacharacters_never_reach_a_windows_batch_cli(role_se
 
 
 def test_dash_lines_in_the_prompt_stay_one_codex_argument(role_setup, monkeypatch):  # noqa: F811
-    """T18: option-looking lines never split out of the prompt (fixed text leads it)."""
+    """T18: option-looking lines never split out of the prompt (fixed text leads it). Since T-185
+    the prompt is on stdin and the arguments end with "-", the same for clean and injected text."""
     runtime, worktree = role_setup
     clean, dirty = run_twice(monkeypatch, runtime, worktree, "codex_cli", "developer")
-    assert clean.records[0]["argv"] == dirty.records[0]["argv"] and dirty.records[0]["argv"][-1] == "<prompt>"
+    assert clean.records[0]["argv"] == dirty.records[0]["argv"] and dirty.records[0]["argv"][-1] == "-"
+    assert "<prompt>" not in dirty.records[0]["argv"]
     assert dirty.records[0]["prompt"].startswith("Return one Harness Control")
 
 

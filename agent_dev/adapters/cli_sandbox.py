@@ -19,7 +19,7 @@ import dataclasses
 import os
 from pathlib import Path
 
-from agent_dev.adapters import gate_sandbox
+from agent_dev.adapters import gate_sandbox, sandbox_ipc
 from agent_dev.adapters import sandbox_cli_home as rules
 from agent_dev.domain.errors import DomainError, ErrorCode
 from agent_dev.domain.runner_failure import RunnerFailure
@@ -41,6 +41,8 @@ ISOLATED_GEMINI = ("[AI CLI 격리(실험): {provider}를 OS 격리 안에서 �
                    "이번 호출의 정책 파일만 읽습니다]")  # fmt: skip
 REQUIRED_UNAVAILABLE = ("AI CLI 격리가 '필수'인데 격리를 쓸 수 없어({reason}) AI를 호출하지 않고 멈췄습니다. 계속하려면 "
                         "프로젝트 프로필의 cli_sandbox를 prefer나 off로 바꾼 뒤 작업을 새로 승인하세요.")  # fmt: skip
+GUARD_REFUSED = ("격리에서 가릴 폴더(화면 실행 키·브라우저 프로필)를 준비하지 못해 AI를 호출하지 않고 멈췄습니다({reason}). "
+                 "이유에 나온 폴더가 이 사용자의 폴더(실행 키 폴더는 권한 0700)이고 관리 폴더와 겹치지 않는지 확인하세요.")
 WRAP_REFUSED = ("AI CLI 격리를 준비하지 못해 AI를 호출하지 않고 멈췄습니다({reason}). 격리 없이 실행하려면 프로젝트 "
                 "프로필의 cli_sandbox를 off로 바꾼 뒤 작업을 새로 승인하세요.")  # fmt: skip
 CHECKS_NOTE = ("[DevRoster] AI CLI 격리 중이라 확인 명령 도구(run_project_check)가 연결되지 않았습니다. 확인 명령을 "
@@ -127,6 +129,9 @@ def decide(mode, provider, maker=None) -> Decision:
         if mode == "require":
             raise CliSandboxRefused(NOT_YET.format(provider=provider))
         return Decision("unisolated", NOT_ISOLATED.format(provider=provider))
+    why = sandbox_ipc.required_now()  # T-182 D31: before anything of the CLI, isolated or not
+    if why:
+        raise CliSandboxRefused(GUARD_REFUSED.format(reason=why))
     tool, reason = gate_sandbox.available() if maker is not None else (None, NO_PATH)
     if tool is None:
         if mode == "require":

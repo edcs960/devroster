@@ -23,7 +23,7 @@ class WebBackupCapture:
 
     def progress(self):
         if time.monotonic() - self.progress_at > 30:
-            raise DomainError(ErrorCode.LEASE_CONFLICT, "Backup capture stalled without progress.")
+            raise DomainError(ErrorCode.LEASE_CONFLICT, "백업이 진행 없이 멈췄습니다. 잠시 뒤 다시 시도하세요.")
         self.progress_at = time.monotonic()
         if self.shared_progress is not None:
             self.shared_progress.value = self.progress_at
@@ -48,7 +48,7 @@ class WebBackupCapture:
         if self.active:
             if time.monotonic() - self.progress_at > 30:
                 raise DomainError(
-                    ErrorCode.LEASE_CONFLICT, "Backup capture stalled without progress."
+                    ErrorCode.LEASE_CONFLICT, "백업이 진행 없이 멈췄습니다. 잠시 뒤 다시 시도하세요."
                 )
             return
         if self.mutex.acquire(blocking=False):

@@ -1,21 +1,13 @@
 """Approved argument-array verification, bounded to registered worktrees."""
 
 import json
-import os
-import stat
 import subprocess
-import sys
-import tempfile
 from dataclasses import replace
 from pathlib import Path
 
-if sys.platform != "win32":  # Windows: no observation folder is bound there
-    import grp
-
-from agent_dev.adapters import gate_sandbox
+from agent_dev.adapters import gate_sandbox, honeytoken_checks, launchd_watch
 from agent_dev.adapters.bounded_process import run_bounded
-from agent_dev.adapters.pytest_attestation import observe, observed_folder
-from agent_dev.adapters.sandbox_paths import under, worktree_problem
+from agent_dev.adapters.pytest_attestation import observe
 from agent_dev.adapters.state.sqlite.store import identifier
 from agent_dev.adapters.worktrees import (
     changed_repositories,
@@ -27,6 +19,7 @@ from agent_dev.domain.content import digest, redact
 from agent_dev.domain.contracts import GateResult, aggregate_gates
 from agent_dev.domain.errors import DomainError, ErrorCode
 from agent_dev.domain.status import TaskStatus
+from agent_dev.domain.test_evidence import EVIDENCE_TEXT
 from agent_dev.domain.transitions import TransitionContext, transition_task
 
 
@@ -91,7 +84,7 @@ class VerificationAdapter:
         if task.state != TaskStatus.VERIFYING:
             stored = self.stored_result(task_id, task)
             if stored is None:
-                raise DomainError(ErrorCode.POLICY_VIOLATION, "Task phases have not completed.")
+                raise DomainError(ErrorCode.POLICY_VIOLATION, "작업 단계가 아직 끝나지 않았습니다.")
             return stored
         resolved = self.repository.snapshot(task_id)["resolved"]
         from agent_dev.adapters.environment import process_environment
@@ -123,7 +116,7 @@ class VerificationAdapter:
                 config_root=self.config_root,  # without one, snapshot hooks never run (T-94)
                 sandbox=gate_sandbox.spec_maker(self.repository, self.config_root, resolved, bindings, kind="hook"),
             )
-            self.repository.event(task_id, "HookRun", {"event": "before_verify", "results": ran})
+            self.repository.event(task_id, "HookRun", {"event": "before_verify", "results": ai_hooks.recorded(ran)})
             # A failing before_verify hook is a failed required gate.
             for row in ran:
                 results.append(
@@ -139,7 +132,7 @@ class VerificationAdapter:
             binding = bindings.get(item.get("repository"))
             if binding is None:
                 raise DomainError(
-                    ErrorCode.POLICY_VIOLATION, "Verification repository must be registered."
+                    ErrorCode.POLICY_VIOLATION, "검증할 저장소를 먼저 등록하세요."
                 )
             if changed is not None and item["repository"] not in changed:
                 evidence = skipped_gate_evidence(item["repository"], binding)
@@ -157,7 +150,7 @@ class VerificationAdapter:
                 or any(not isinstance(arg, str) for arg in command)
             ):
                 raise DomainError(
-                    ErrorCode.INVALID_INPUT, "Unsafe verification command or directory."
+                    ErrorCode.INVALID_INPUT, "검증 명령이나 실행 폴더가 안전하지 않습니다. 등록된 검사 명령과 폴더를 확인하세요."
                 )
             try:
                 with observe(
@@ -166,43 +159,42 @@ class VerificationAdapter:
                     root,
                     cwd,
                     source_roots=[b["worktree"] for b in bindings.values()],
-                ) as (gate_env, read_observations):
+                ) as (gate_env, read_observations, places):
                     timeout = max(1, int(item.get("timeout_seconds", 900)))
-                    spec = with_observation(sandbox(item.get("network") is True, timeout), gate_env)
+                    # The observation plugin read, its output written, in the CLI folder (T-159).
+                    spec = sandbox(item.get("network") is True, timeout, **places, **gate_sandbox.local_ports_of(item))
                     wrapped = gate_sandbox.wrap(command, spec, env=gate_env, cwd=cwd)
                     isolations[item["name"]] = wrapped.isolation
-                    try:
+                    with launchd_watch.watched(wrapped, "gate"):  # releases the cache (T-111), then the watch ends
                         process = run_bounded(
                             wrapped.argv, cwd=cwd, env=gate_env, timeout=timeout,
                             limit=2_000_000, tail=12000, cpu_seconds=spec.cpu_seconds,
                             watch_parent=True,  # the gate ends if DevRoster is killed (T-39, D17)
                             keep=wrapped.held,
                         )
-                    finally:
-                        wrapped.release()  # the project cache, held while the gate ran (T-111)
                     code = 125 if process.overflow else process.returncode
                     observations[item["name"]] = read_observations(code)
-                evidence = redact(
-                    process.output.decode("utf-8", errors="replace"), self.repository.secrets
-                )
+                evidence = process.output.decode("utf-8", errors="replace")
+                honeytoken_checks.note(evidence, "gate_output")  # T-143 D16: recorded, then masked
+                evidence = redact(evidence, self.repository.secrets)
                 if process.truncated:
-                    evidence = "[Output truncated; last 12000 bytes retained.]\n" + evidence
+                    evidence = EVIDENCE_TEXT["output_truncated"] + "\n" + evidence
                 if process.overflow:
-                    evidence = "Verification output limit exceeded (2000000 bytes).\n" + evidence
+                    evidence = EVIDENCE_TEXT["output_limit"] + "\n" + evidence
                 evidence = gate_sandbox.with_evidence(evidence, wrapped.isolation, code != 0)
             except subprocess.TimeoutExpired:
-                code, evidence = 124, "Verification timeout."
+                code, evidence = 124, _fixed("timeout", isolations.get(item["name"]))
             except OSError:
-                code, evidence = 127, "Verification executable unavailable."
+                code, evidence = 127, _fixed("unavailable", isolations.get(item["name"]))
             except DomainError as exc:
                 if isinstance(exc, gate_sandbox.SandboxUnavailable) or exc.code != ErrorCode.CAPABILITY_UNAVAILABLE:
                     raise  # "require" that cannot be met is never a 126 gate result (T-60)
-                code, evidence = 126, "Verification process cleanup could not be proven."
+                code, evidence = 126, _fixed("cleanup_unproven", isolations.get(item["name"]))
             results.append(
                 GateResult(item["name"], code == 0, item.get("required", True), code, evidence)
             )
         if len({result.gate for result in results}) != len(results):
-            raise DomainError(ErrorCode.INVALID_INPUT, "Duplicate verification gate name.")
+            raise DomainError(ErrorCode.INVALID_INPUT, "검사 이름이 중복됩니다.")
         # Required names are part of the approved policy. Missing results fail closed.
         required_gates = set(resolved.get("verification", {}).get("required_gates", []))
         results = [
@@ -214,18 +206,18 @@ class VerificationAdapter:
         if evidence_digest(bindings) != before:
             results.append(
                 GateResult(
-                    "source_unchanged", False, True, None, "Verification changed executable source."
+                    "source_unchanged", False, True, None, EVIDENCE_TEXT["source_changed"]
                 )
             )
         if commit_fingerprint(bindings) != source_commits:
             results.append(
                 GateResult(
-                    "commit_unchanged", False, True, None, "Verification changed Git revision."
+                    "commit_unchanged", False, True, None, EVIDENCE_TEXT["commit_changed"]
                 )
             )
         if not self.repository.approved(task_id):
             raise DomainError(
-                ErrorCode.APPROVAL_REQUIRED, "Approvals invalidated during verification."
+                ErrorCode.APPROVAL_REQUIRED, "검증 중에 승인이 무효가 되었습니다. 바뀐 내용을 확인하고 다시 승인하세요."
             )
         passed = aggregate_gates(results)
         run_id = identifier()
@@ -269,7 +261,7 @@ class VerificationAdapter:
                 path = (directory / "verification" / (run_id + "-report.md")).resolve()
                 if not path.is_relative_to(self.artifacts.root):
                     raise DomainError(
-                        ErrorCode.POLICY_VIOLATION, "Verification report escaped output root."
+                        ErrorCode.POLICY_VIOLATION, "검증 보고서 경로가 출력 폴더 밖을 가리킵니다."
                     )
                 report = "# Verification report\n\n" + self.repository._json(
                     {
@@ -318,7 +310,7 @@ class VerificationAdapter:
                 latest = (directory / "verification-report.md").resolve()
                 if not latest.is_relative_to(self.artifacts.root):
                     raise DomainError(
-                        ErrorCode.POLICY_VIOLATION, "Verification pointer escaped output root."
+                        ErrorCode.POLICY_VIOLATION, "검증 기록 포인터가 출력 폴더 밖을 가리킵니다."
                     )
                 latest.write_bytes(payload)
             row = connection.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
@@ -361,85 +353,13 @@ class VerificationAdapter:
         }
 
 
+def _fixed(name, isolation) -> str:
+    """DevRoster's own text for a gate that never finished keeps that gate's isolation line too
+    (T-200 D6), never a hint. Only the gate's own record: a failed wrap leaves none."""
+    return gate_sandbox.with_evidence(EVIDENCE_TEXT[name], isolation, False)
+
+
 def _isolation(isolations, gate) -> dict:
     """{"isolation": ...} for a gate that ran with isolation on (nothing for "off": unchanged)."""
     value = isolations.get(gate)
     return {"isolation": value} if value and value.get("state") != "off" else {}
-
-
-def with_observation(spec, env, platform=None):
-    """Linux: the gate's isolation with the folder ``observe`` made for it bound in, since the
-    sandbox's own /tmp hides it (T-110). macOS writes it where it is. A folder the command can
-    already reach is not added; one that is not a real folder of this user any more (replaced by
-    a link from inside another command) refuses the gate instead of opening where it points."""
-    plugin = observed_folder(env)
-    if not plugin or not (platform or sys.platform).startswith("linux"):
-        return spec
-    if any(under(plugin, place) for place in (*spec.writable, *spec.reopen, spec.cache) if place):
-        return spec
-    if os.path.dirname(plugin) != tempfile.gettempdir():  # only the folder observe makes there
-        return replace(spec, refused=spec.refused or f"{plugin}: 정해진 위치 밖")
-    why = worktree_problem(plugin) or ("" if os.path.isdir(plugin) and not os.path.islink(plugin) else "폴더가 아님")
-    if why and _linked(plugin):  # said as what it is (a TMPDIR through a link)
-        why = OBSERVED_LINK
-    why = why or _outside_tmp(os.path.dirname(plugin)) or _shared_parent(os.path.dirname(plugin))
-    if why:
-        return replace(spec, refused=spec.refused or f"{plugin}: {why}")
-    # Still a gap: a process of this user outside every isolation could swap the folder between this
-    # check and bwrap's bind of it by path (documented, T-111).
-    return replace(spec, writable=(*spec.writable, plugin))
-
-
-OBSERVED_LINK = "pytest 관찰 폴더(임시 폴더 TMPDIR) 경로에 링크가 있음 — TMPDIR을 링크 없는 실제 경로로 지정하세요"
-
-
-def _linked(path) -> bool:
-    """A link at ``path`` or on its way (the folders above it)."""
-    return any(os.path.islink(p) for p in (path, *Path(path).parents) if str(p) != "/")
-
-
-TMP_ROOTS = ("/tmp", "/private/tmp")  # the host's /tmp, which no isolated command reaches (each has its own)
-OBSERVED_OUTSIDE_TMP = ("pytest 관찰 폴더가 /tmp 밖(TMPDIR)에 있음 — 다른 격리 명령이 쓸 수 있는 곳이라 열지 않습니다. "
-                        "TMPDIR을 /tmp 아래로 지정하세요")  # fmt: skip
-
-
-def _outside_tmp(parent) -> str:
-    """Linux (T-111): only under the host's /tmp, which no isolated command reaches (each has its
-    own /tmp); a folder elsewhere outside the home is written by other isolated commands, which
-    could swap the observation folder for a link between this check and bwrap's bind."""
-    real = os.path.realpath(parent)
-    return "" if any(real == t or real.startswith(t + "/") for t in TMP_ROOTS) else OBSERVED_OUTSIDE_TMP
-
-
-def _own_group(info) -> bool:
-    """This user's folder in this user's own group, which no one else is in."""
-    if sys.platform == "win32" or info.st_uid != os.getuid() or info.st_gid != os.getgid():
-        return False
-    try:
-        return not grp.getgrgid(info.st_gid).gr_mem
-    except KeyError:
-        return False
-
-
-def _shared_parent(parent) -> str:
-    """Why the temporary folder holding the observation folder, or a folder above it up to /tmp,
-    may not be trusted (T-111): another user's (they could replace it whatever its sticky bit), or
-    writable by others without the sticky bit (they could rename it away). Group-writable is fine
-    only for this user's own folder in this user's own group with no other member (umask 002 with
-    a user private group). '' when trusted."""
-    getuid = getattr(os, "getuid", None)
-    folder = os.path.realpath(parent)
-    while True:
-        try:
-            info = os.stat(folder)
-        except OSError as exc:
-            return f"임시 폴더를 확인하지 못함: {exc.strerror or exc}"
-        if getuid is not None and info.st_uid not in (0, getuid()):
-            return "임시 폴더(TMPDIR)가 다른 사용자 소유"
-        shared = info.st_mode & stat.S_IWOTH or (info.st_mode & stat.S_IWGRP and not _own_group(info))
-        if shared and not info.st_mode & stat.S_ISVTX:
-            return "임시 폴더(TMPDIR)를 다른 사용자가 쓸 수 있고 sticky 비트가 없음"
-        if folder in TMP_ROOTS or os.path.dirname(folder) == folder:
-            return ""
-        folder = os.path.dirname(folder)
-

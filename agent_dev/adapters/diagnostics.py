@@ -9,6 +9,7 @@ import sys
 import time
 from pathlib import Path
 
+from agent_dev.adapters import git_guard, honeytoken_command, launchd_watch
 from agent_dev.adapters.secrets import registered_secrets, unreadable_values
 from agent_dev.adapters.state.sqlite.database import SCHEMA_VERSION, Database
 from agent_dev.adapters.windows_launch import windows_command
@@ -224,10 +225,10 @@ def diagnose(root: Path, *, check_auth=False, fix_permissions=False, protect_cre
         source = (workspace / binding.get("path", ".")).resolve()
         try:
             probe = subprocess.run(
-                ["git", "-C", str(source), "rev-parse", "--verify", "HEAD"],
+                ["git", *git_guard.INTERNAL, "-C", str(source), "rev-parse", "--verify", "HEAD"],
                 capture_output=True,
                 timeout=5,
-                check=False,
+                check=False, env=git_guard.env(),
             )
             add(
                 f"repository:{name}",
@@ -238,11 +239,11 @@ def diagnose(root: Path, *, check_auth=False, fix_permissions=False, protect_cre
                 "소스 저장소를 복제하거나 초기화하고 첫 커밋을 만들어주세요.",
             )
             top = subprocess.run(
-                ["git", "-C", str(source), "rev-parse", "--show-toplevel"],
+                ["git", *git_guard.INTERNAL, "-C", str(source), "rev-parse", "--show-toplevel"],
                 capture_output=True,
                 text=True, encoding="utf-8", errors="replace",
                 timeout=5,
-                check=False,
+                check=False, env=git_guard.env(),
             )
             if top.returncode == 0 and Path(top.stdout.strip()).resolve() != source:
                 add(
@@ -252,11 +253,11 @@ def diagnose(root: Path, *, check_auth=False, fix_permissions=False, protect_cre
                     "Git 준비 후 작업 승인 전에 설정을 다시 저장해주세요.",
                 )
             branch = subprocess.run(
-                ["git", "-C", str(source), "branch", "--show-current"],
+                ["git", *git_guard.INTERNAL, "-C", str(source), "branch", "--show-current"],
                 capture_output=True,
                 text=True, encoding="utf-8", errors="replace",
                 timeout=5,
-                check=False,
+                check=False, env=git_guard.env(),
             ).stdout.strip()
             add(
                 f"branch:{name}",
@@ -265,10 +266,10 @@ def diagnose(root: Path, *, check_auth=False, fix_permissions=False, protect_cre
             )
             if marker:
                 ignored = subprocess.run(
-                    ["git", "-C", str(source), "check-ignore", "-q", ".agent-dev/state.db"],
+                    ["git", *git_guard.INTERNAL, "-C", str(source), "check-ignore", "-q", ".agent-dev/state.db"],
                     capture_output=True,
                     timeout=5,
-                    check=False,
+                    check=False, env=git_guard.env(),
                 )
                 add(
                     f"ignore:{name}",
@@ -608,6 +609,18 @@ def diagnose(root: Path, *, check_auth=False, fix_permissions=False, protect_cre
             ".codex/config.toml이 Codex 실행에 적용될 수 있습니다.",
             "직접 신뢰한 것이 아니면 앱 전용 Codex 홈의 config.toml에서 [projects.…] 항목을 지워주세요.",
         )
+    try:
+        honeytoken = honeytoken_command.doctor_line()
+    except Exception:  # noqa: BLE001 - the check never takes doctor down
+        honeytoken = ("warn", "출력 미끼 상태를 확인하지 못했습니다.", "다음 AI 실행 뒤 devroster doctor로 다시 확인하세요.")
+    if honeytoken:
+        add("honeytoken", *honeytoken)
+    try:
+        launchd = launchd_watch.doctor_line()  # macOS only (T-197)
+    except Exception:  # noqa: BLE001 - the check never takes doctor down
+        launchd = launchd_watch.READ_FAILED
+    if launchd:
+        add("launchd", *launchd)
     failed = sum(check["status"] == "fail" for check in checks)
     return redact(
         {

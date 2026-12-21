@@ -265,6 +265,33 @@ def test_lost_parent_interrupts_worker_and_releases_lease(tmp_path):
             process.join(timeout=2)
 
 
+@pytest.mark.parametrize("kind", ["GIT_SETTINGS_CHANGED", "GIT_FOLDER_MOVED", None])
+def test_a_refused_job_keeps_the_kind_the_work_room_acts_on(tmp_path, kind):
+    """T-160: the work room tells a Git settings refusal from any other by the job's kind."""
+    from agent_dev.adapters.agent_console import _worker
+    from agent_dev.adapters.git_trust import GitSettingsChanged
+    from agent_dev.adapters.state.sqlite.safety import ExecutionSafety
+    from agent_dev.domain.errors import ErrorCode
+
+    console = AgentConsole(tmp_path)
+    _, args = console.prepare({"operation": "doctor", "fields": {}, "options": {}}, request_id="git")
+    store = WorkflowRepository(Database(console.db_path))
+    job = {"id": "git", "operation": "doctor", "state": "queued", "created_at": time.time()}
+    with store.db.transaction() as con:
+        con.execute(
+            "INSERT INTO commands VALUES(?,?,'queued',?,?)",
+            ("web:git", digest({}), canonical(job), job["created_at"]),
+        )
+    lease = ExecutionSafety(store).acquire("agent-web:web:git", "test", 60)
+
+    def refuse(arguments):
+        raise GitSettingsChanged("바뀜", kind=kind) if kind else DomainError(ErrorCode.POLICY_VIOLATION, "다른 거부")
+
+    _worker(str(console.db_path), "web:git", job, args, lease, refuse)
+    row = console.history()[0]
+    assert (row["state"], row["code"], row.get("kind")) == ("failed", "POLICY_VIOLATION", kind)
+
+
 def test_portable_root_and_safe_cosmetic_settings(tmp_path):
     from agent_dev.adapters.workspace import initialize
 

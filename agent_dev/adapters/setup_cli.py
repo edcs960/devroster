@@ -10,6 +10,7 @@ from agent_dev.adapters.ai_providers import API_PROVIDERS, PROVIDERS
 from agent_dev.adapters.environment import MASK
 from agent_dev.adapters.presets import profile as preset_profile
 from agent_dev.adapters.project_setup import ProjectSetup
+from agent_dev.core import ui_ports
 from agent_dev.domain.errors import DomainError, ErrorCode
 
 
@@ -150,7 +151,7 @@ def wizard(root):
     for key, val in value["limits"].items():
         value["limits"][key] = int(ask("실행 예산 " + key, str(val)))
     for key, val in value["ports"].items():
-        value["ports"][key] = int(ask(key + " 웹 포트", str(val)))
+        value["ports"][key] = int(ask(f"{key} 웹 포트({ui_ports.RANGE} 중)", str(val)))
     print("환경변수 값은 화면에 표시하지 않습니다. 기존 이름 입력으로 변경, -이름으로 삭제합니다.")
     env = {row["key"]: row["value"] for row in value["environment"]}
     # Classification (T-27) stays as it was; a value added here is a secret until marked in the web screen.
@@ -180,9 +181,7 @@ def run(args):
     if args.web:
         from agent_dev.adapters.cli_registry import web_server
 
-        return web_server("setup")(
-            args.root, args.port if args.port is not None else service.read()["ports"]["setup"]
-        )
+        return ui_ports.open_screen(web_server("setup"), args.root, args.port, service.read, "setup")
     if args.show:
         return service.read()
     if args.check:

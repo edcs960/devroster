@@ -11,7 +11,8 @@ import subprocess
 from pathlib import Path
 from typing import NoReturn
 
-from agent_dev.adapters import cli_auth, cli_sandbox, gate_sandbox, repository_trust
+from agent_dev.adapters import cli_auth, cli_sandbox, gate_sandbox, git_guard, repository_trust
+from agent_dev.adapters import repository_hooks as publish_hooks
 from agent_dev.adapters.ai_providers import (
     API_PROVIDERS,
     CLI_PROVIDERS,
@@ -33,10 +34,12 @@ from agent_dev.adapters.environment import (
 from agent_dev.adapters.presets import PRESETS
 from agent_dev.adapters.presets import detect as detect_preset
 from agent_dev.adapters.presets import profile as preset_profile
+from agent_dev.adapters.profile_bindings import keep_hidden
 from agent_dev.adapters.project_roots import protected_root_problem
 from agent_dev.adapters.state.sqlite.database import Database
 from agent_dev.adapters.state.sqlite.store import WorkflowRepository
 from agent_dev.adapters.workspace_locator import locate, metadata, workspace_locations
+from agent_dev.core import ui_ports
 from agent_dev.core.io import atomic_json, private_directory, replace_file
 from agent_dev.core.output_paths import slugify
 from agent_dev.core.storage_locations import EXTERNAL
@@ -93,11 +96,11 @@ def relative(value, label, dot=False):
 def git_root(path):
     try:
         result = subprocess.run(
-            ["git", "-C", str(path), "rev-parse", "--show-toplevel"],
+            ["git", *git_guard.INTERNAL, "-C", str(path), "rev-parse", "--show-toplevel"],
             capture_output=True,
             text=True, encoding="utf-8", errors="replace",
             timeout=5,
-            check=False,
+            check=False, env=git_guard.env(),
         )
         return Path(result.stdout.strip()).resolve() if result.returncode == 0 else path
     except (OSError, subprocess.TimeoutExpired):
@@ -276,7 +279,7 @@ class ProjectSetup:
                 "context_policy": profile.get("context_policy", {"token_mode": "balanced", "ponytail": "off"}),
                 "limits": limits(profile.get("execution_limits")),
                 "environment_keys": profile.get("environment_keys", []),
-                "ports": {"setup": 8768, "studio": 8767, "dashboard": 8766},
+                "ports": dict(ui_ports.DEFAULTS),
             }
         value.setdefault("context_policy", (profile or {}).get("context_policy", {"token_mode": "balanced", "ponytail": "off"}))
         value.setdefault("output_language", (profile or {}).get("output_language", ""))
@@ -296,6 +299,7 @@ class ProjectSetup:
         gate_sandbox.read_settings(profile, value)  # verification_scope and _sandbox (T-60)
         value["drift_gate"] = gate_mode(profile or {})
         value["untrusted_repository"] = repository_trust.marked(profile or {})  # D-32
+        publish_hooks.read_settings(profile, value)  # T-160 D1
         value["usage_policy"] = (profile or {}).get("usage_policy")
         # The screen keeps module-keyed choices; the profile stores them per git repository.
         value.setdefault("skills", (profile or {}).get("skills", {}))
@@ -310,6 +314,7 @@ class ProjectSetup:
         # A project saved for the first time starts on the shared tools when they exist.
         value["ai_tools"] = (profile or {}).get("ai_tools") if registered else shared_default()
         value["wiki_dir"] = (profile or {}).get("wiki_dir", "")
+        value["ports"], value["ports_notice"] = ui_ports.normalize_saved(value.get("ports"))  # D32: read in range
         effective = effective_ai(value)
         value.update(
             preparation_mode=not effective["runners"][effective["provider"]]["enabled"],
@@ -433,19 +438,20 @@ class ProjectSetup:
             "ai_tools",
             "wiki_dir",
             "preparation_mode",
-            "root_problem",
+            "root_problem", "ports_notice",
             "test_paths",
             "document_paths",
             "verification_scope", "verification_sandbox",
             "completion_mode",
             "drift_gate",
-            "untrusted_repository",
+            "untrusted_repository", publish_hooks.SETTING,
             "output_language",
         }
         if set(value) - allowed_keys:
             invalid("지원하지 않는 설정 항목이 있습니다.")
         value.pop("preparation_mode", None)  # Derived, never trusted or persisted.
         value.pop("root_problem", None)  # Derived like preparation_mode (save(read()) round trips).
+        value.pop("ports_notice", None)
         from agent_dev.domain.context_policy import normalize as context_policy
         value["context_policy"] = context_policy(value.get("context_policy"))
         from agent_dev.domain.output_language import normalize as output_language
@@ -570,7 +576,7 @@ class ProjectSetup:
                 "cwd",
                 "timeout_seconds",
                 "required",
-                "level", "network",
+                "level", "network", "local_ports",
             }:
                 invalid("검증 명령 설정 형식을 확인해주세요.")
             level = command.get("level", "")
@@ -611,14 +617,8 @@ class ProjectSetup:
         if not any(row["required"] for row in gates):
             invalid("하나 이상의 검증 명령을 필수로 지정해주세요.")
         value["limits"] = limits(value.get("limits"))
-        ports = value.get("ports", {})
-        if (
-            not isinstance(ports, dict)
-            or set(ports) != {"setup", "studio", "dashboard"}
-            or any(type(p) is not int or not 1024 <= p <= 65535 for p in ports.values())
-            or len(set(ports.values())) != 3
-        ):
-            invalid("설정·Studio·현황 포트는 서로 다른 1024~65535 값이어야 합니다.")
+        if not ui_ports.valid_saved(value.get("ports", {})):
+            invalid(ui_ports.SAVED_INVALID)
         environment = value.pop("environment", [])
         if not isinstance(environment, list) or len(environment) > 100:
             invalid("환경변수는 100개까지 설정할 수 있습니다.")
@@ -688,6 +688,7 @@ class ProjectSetup:
                     "document": graph,
                 }
             value["roles"] = roles
+        keep_hidden(old_profile, repositories, self.root)  # settings the screen does not show (T-161)
         result.update(
             repositories=repositories,
             allowed_paths=sorted({p for r in repositories.values() for p in r["allowed_paths"]}),
@@ -726,6 +727,7 @@ class ProjectSetup:
             result[repository_trust.PROFILE_KEY] = {"untrusted": True}
         else:
             result.pop(repository_trust.PROFILE_KEY, None)
+        publish_hooks.apply(value, result, invalid)  # T-160 D1, kept and stored the same way
         for key, label in STRUCTURED_PATH_KEYS.items():
             if key in value:
                 paths = value[key]
@@ -737,13 +739,13 @@ class ProjectSetup:
                 else:
                     result.pop(key, None)
         if value.get("preview_services") is not None:
-            from agent_dev.adapters.preview_config import normalize_services
+            from agent_dev.adapters.preview_config import registered_services
             from agent_dev.adapters.secrets import is_secret_key
 
-            result["preview_services"] = normalize_services(
+            result["preview_services"] = registered_services(
                 value["preview_services"],
                 repositories,
-                tuple(s for k, s in secrets.items() if is_secret_key(k) and len(s) >= 6),
+                tuple(s for k, s in secrets.items() if is_secret_key(k) and len(s) >= 6), result.get("preview_services"),
             )
             value["preview_services"] = result["preview_services"]
         if "usage_policy" in value:

@@ -15,6 +15,7 @@ import time
 from pathlib import Path
 
 from agent_dev.domain.content import redact
+from agent_dev.domain.honeytoken import DecoyText
 from agent_dev.domain.live_log import summarize
 
 LIMIT_BYTES = 2_000_000
@@ -98,6 +99,10 @@ def for_attempt(provider, bindings, attempt_id, secrets=None):
             secrets = registered_secrets(PROJECT_ROOT)
         except Exception:  # noqa: BLE001 - masking falls back to the generic secret patterns
             secrets = ()
+    # Decoy values never mask the live log (T-143 13①): the output scanner stops the log at a
+    # match, and hundreds more strings per line would slow the readers past the cleanup wait.
+    # Only values added as decoys are left out: a registered value that equals one stays.
+    secrets = tuple(value for value in secrets if not (isinstance(value, DecoyText) and not value.registered))
     try:
         return LiveLog(log_path(bindings, attempt_id), provider, secrets)
     except OSError:

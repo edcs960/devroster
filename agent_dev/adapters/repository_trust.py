@@ -19,8 +19,10 @@ import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
 
-from agent_dev.adapters import cli_sandbox
+from agent_dev.adapters import cli_sandbox, repository_hooks, sandbox_settings
+from agent_dev.adapters.latest_profile import UNREADABLE, latest_profile
 from agent_dev.domain.errors import DomainError, ErrorCode
+from agent_dev.scm import github_target
 
 CODEX = "codex_cli"
 PROFILE_KEY = "repository_trust"
@@ -80,18 +82,9 @@ def latest_marked(db_path, project_id, *, profile_optional=False) -> bool:
     if not db_path or not os.path.exists(db_path):
         return not profile_optional
     try:
-        uri = Path(db_path).resolve().as_uri() + "?mode=ro"
-        with contextlib.closing(sqlite3.connect(uri, uri=True, timeout=5)) as connection:
-            row = connection.execute(
-                "SELECT content_json FROM project_profile_versions WHERE project_id=? "
-                "ORDER BY version DESC LIMIT 1",
-                (project_id,),
-            ).fetchone()
-        if row is None:
-            return False  # never saved: same as current_profile()'s None
-        profile = json.loads(row[0])
+        profile = latest_profile(db_path, project_id, never_saved={})  # never saved: unmarked
         return True if not isinstance(profile, dict) else marked(profile)  # damaged: fail closed
-    except (sqlite3.Error, OSError, ValueError, TypeError):
+    except UNREADABLE:
         return True
 
 
@@ -130,6 +123,9 @@ def studio_trust_scope(config_root, setup_factory) -> TrustScope | None:
 def check_profile(profile) -> None:
     """A stored profile: the key is absent, or exactly ``{"untrusted": true}`` (null refused)."""
     cli_sandbox.check_profile(profile)  # T-73: the AI CLI isolation setting too
+    repository_hooks.check_profile(profile)  # T-160 D1: the repository's hooks on publish
+    github_target.check_profile(profile)  # T-161: HOST/OWNER/REPO when set
+    sandbox_settings.check_profile(profile)  # T-199 R2: the CLI saves through here (its local_ports checked too)
     if isinstance(profile, dict) and PROFILE_KEY in profile:
         if profile[PROFILE_KEY] is None:
             raise DomainError(ErrorCode.INVALID_INPUT, SHAPE_REFUSED)
@@ -143,8 +139,10 @@ def check_snapshot_inputs(profile, override) -> None:
 
     if isinstance(override, dict) and PROFILE_KEY in override:
         raise DomainError(ErrorCode.POLICY_VIOLATION, OVERRIDE_REFUSED)
+    repository_hooks.check_override(override)  # T-160 D1: a project setting too
     gate_sandbox.check_override(override)
     cli_sandbox.check_override(override)  # T-73: never set or cleared per task
+    github_target.check_profile(override)  # T-161: the same shape per task
     gate_sandbox.check_profile(profile)
     check_profile(profile)
 
@@ -156,6 +154,7 @@ def with_isolation(resolved: dict) -> dict:
 
     if isinstance(resolved.get("verification"), dict):
         resolved["verification"] = gate_sandbox.snapshot_verification(resolved["verification"])
+    sandbox_settings.mark_ports(resolved)  # T-199 D17: with or without verification commands (their hooks too)
     return cli_sandbox.snapshot(resolved)  # T-73: the AI CLI isolation mode, named
 
 

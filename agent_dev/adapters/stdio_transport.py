@@ -1,5 +1,6 @@
 """Portable bounded NDJSON pipes, shared deadlines and owned process-tree cleanup."""
 
+import contextlib
 import os
 import queue
 import re
@@ -19,8 +20,16 @@ if __name__ == "__main__":
 
     sys.exit(subprocess.Popen(windows_command(sys.argv[1:])).wait())
 
-from agent_dev.adapters.bounded_process import exited_unreaped, signal_owned_group, wait_options
+from agent_dev.adapters.bounded_process import (
+    exited_unreaped,
+    guard_command,
+    signal_owned_group,
+    start_status,
+    terminate,
+    wait_options,
+)
 from agent_dev.adapters.pipe_ownership import cleanup_pipe
+from agent_dev.adapters.sandbox_cache_use import fds
 from agent_dev.adapters.windows_job import WindowsJob
 from agent_dev.domain.content import redact
 from agent_dev.domain.errors import DomainError, ErrorCode
@@ -34,10 +43,19 @@ class TransportTimeout(DomainError):
         )
 
 
+REAP_WAIT = 5.0  # after SIGKILL of the whole group: a reap past this is reported, never waited on
+
+
 class StdioTransport:
-    def __init__(self, argv, *, cwd, env, deadline, secrets=()):
+    """``supervise`` (POSIX; a gate_sandbox.Wrapped or anything with ``held``): the server runs
+    under process_guard's parent mode (T-125), which ends it when DevRoster dies, keeps the
+    isolation cache's use lock as long as the server lives (``--keep-lock``) and lets its own
+    copies of the pipes go (``--detach-stdio``), so EOF still means the server closed them."""
+
+    def __init__(self, argv, *, cwd, env, deadline, secrets=(), supervise=None):
         if time.monotonic() >= deadline:
             raise TransportTimeout()
+        self.supervised = supervise is not None and os.name != "nt"
         self.stop = threading.Event()
         self.incoming = queue.Queue(maxsize=16)
         self.outgoing = queue.Queue(maxsize=1)
@@ -47,20 +65,39 @@ class StdioTransport:
         self._diagnostics = ""
         self.closed = False
         self.job = None
-        command = argv if os.name != "nt" else [sys.executable, __file__, *argv]
+        self.threads = []
+        command = argv if os.name != "nt" else [sys.executable, "-E", "-s", __file__, *argv]  # the gate ignores PYTHONPATH (T-148)
         if os.name != "nt":
             wait_options()
-        self.process = subprocess.Popen(
-            command,
-            cwd=cwd,
-            env=env,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            bufsize=0,
-            start_new_session=os.name != "nt",
-        )
+        status_read = status_write = -1
+        if self.supervised:
+            status_read, status_write = os.pipe()
+            command = guard_command(argv, status_write, keep=supervise, extra=["--detach-stdio"])
         try:
+            self.process = subprocess.Popen(
+                command,
+                cwd=cwd,
+                env=env,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                bufsize=0,
+                start_new_session=os.name != "nt",
+                pass_fds=(status_write, *fds(supervise)) if self.supervised else (),
+            )
+        except BaseException:
+            if status_read >= 0:
+                os.close(status_read)
+            raise
+        finally:
+            if status_write >= 0:
+                os.close(status_write)
+        try:
+            if self.supervised:
+                try:
+                    self._started(start_status(status_read, deadline))
+                finally:
+                    os.close(status_read)
             if os.name == "nt":
                 self.job = WindowsJob(self.process)
             self.threads = [
@@ -80,6 +117,17 @@ class StdioTransport:
         except BaseException:
             self.close()
             raise
+
+    @staticmethod
+    def _started(status):
+        if status == "ok":
+            return
+        if status is None:
+            raise TransportTimeout()
+        if status.startswith("err "):
+            code = int(status.split()[1] or 0)
+            raise OSError(code, os.strerror(code))  # FileNotFoundError / PermissionError like Popen
+        raise DomainError(ErrorCode.CAPABILITY_UNAVAILABLE, "회수 전 프로세스 그룹 소유권을 확인할 수 없습니다.")
 
     @property
     def diagnostics(self):
@@ -204,27 +252,57 @@ class StdioTransport:
             self.buffer.extend(chunk)
 
     def close(self):
+        """End the server and let every pipe and reader go; each step runs even when one before it
+        failed (a second close does nothing)."""
         if self.closed:
             return
         self.closed = True
         self.stop.set()
+        try:
+            self._end()
+        finally:
+            for thread in self.threads:
+                if thread.ident is not None:  # only the ones that started
+                    thread.join(timeout=1)
+            for pipe in (self.process.stdin, self.process.stdout, self.process.stderr):
+                if pipe:
+                    with contextlib.suppress(OSError):
+                        pipe.close()
+
+    def _end(self):
         if self.job:
             self.job.close()
+        elif self.supervised:
+            # The supervisor ends the server's group first, within its grace: an immediate SIGKILL
+            # of the supervisor would leave the server, in a session of its own, running.
+            try:
+                terminate(self.process, supervised=True, wait=REAP_WAIT)
+            finally:
+                self._reclaim()
+            return
         elif os.name != "nt":
-            signal_owned_group(self.process, signal.SIGTERM)
-            deadline = time.monotonic() + 0.15
-            while not exited_unreaped(self.process) and time.monotonic() < deadline:
-                time.sleep(0.005)
-            # Even an exited leader pins the group until both signals finish.
-            signal_owned_group(self.process, signal.SIGKILL)
-            for pipe in (self.process.stdout, self.process.stderr):
-                if pipe is not None:
-                    cleanup_pipe(pipe.fileno())
+            try:
+                signal_owned_group(self.process, signal.SIGTERM)
+                deadline = time.monotonic() + 0.15
+                while not exited_unreaped(self.process) and time.monotonic() < deadline:
+                    time.sleep(0.005)
+                # Even an exited leader pins the group until both signals finish.
+                signal_owned_group(self.process, signal.SIGKILL)
+                self._reclaim()
+            finally:
+                self.process.wait(timeout=2)
+            return
         else:
             self.process.kill()
         self.process.wait(timeout=2)
-        for thread in getattr(self, "threads", []):
-            thread.join(timeout=1)
-        for pipe in (self.process.stdin, self.process.stdout, self.process.stderr):
-            if pipe:
-                pipe.close()
+
+    def _reclaim(self):
+        failed = []
+        for pipe in (self.process.stdout, self.process.stderr):
+            if pipe is not None:
+                try:
+                    cleanup_pipe(pipe.fileno())
+                except (DomainError, OSError, ValueError) as exc:  # the other pipe is still reclaimed
+                    failed.append(exc)
+        if failed:
+            raise failed[0]

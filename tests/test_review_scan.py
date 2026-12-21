@@ -192,6 +192,7 @@ class Context:
 
     def __init__(self, root, binding):
         self.bindings = {"source": binding}
+        self.pins = {"source": None}  # a plain checkout: git finds its Git folder itself
         self._root, self._binding = Path(root), binding
 
     def binding(self, module):
@@ -336,8 +337,8 @@ def test_the_scan_never_rewrites_the_index_and_reads_base_blobs_in_batches(repo,
     index = (root / ".git/index").read_bytes()
     monkeypatch.setattr(review_scan, "BATCH", 1)
     real, shown = review_scan._git, []
-    monkeypatch.setattr(review_scan, "_git", lambda root, args, limit: (shown.append(args) if args[0] == "show" else None)
-                        or real(root, args, limit))  # fmt: skip
+    monkeypatch.setattr(review_scan, "_git", lambda root, args, limit, pin=None: (shown.append(args) if args[0] == "show" else None)
+                        or real(root, args, limit, pin))  # fmt: skip
     monkeypatch.setattr(scan_staging, "FILE_LIMIT", 20)  # old.py (6 bytes at HEAD) fits, keep.py does not
     head = dict(binding, base_commit=git(root, "rev-parse", "HEAD"))  # keep.py same as the base: git would refresh
     result = review_scan.scan_module(root, head, ["src"], {})

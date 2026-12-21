@@ -2,6 +2,7 @@
 // /deliverables in Chromium: hostile text stays text, edit → save → confirm, preview → start,
 // the download link, no horizontal overflow at four widths, keyboard reach, reduced motion.
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
 const path = require('node:path');
 const { chromium } = require(process.argv[2]);
 
@@ -16,6 +17,10 @@ const { chromium } = require(process.argv[2]);
     const outside = [];
     page.on('pageerror', e => errors.push(e.message));
     page.on('request', r => { if (!r.url().startsWith(base)) outside.push(r.url()); });
+    // 앱 종료 (T-182 D19): only a server that said it stops gets the closing screen.
+    let quitAnswer = { status: 403, json: { error: 'DevRoster 앱에서 화면을 다시 열어주세요.', code: 'session_required' } };
+    await page.route('**/api/app/status', async route => { const response = await route.fetch(); const data = response.ok() ? await response.json() : {}; await route.fulfill({ json: { workspace_trusted: true, ...data, can_quit: true } }); });  // a full (keyed) status: the button shows only then
+    await page.route('**/api/app/quit', route => route.fulfill(quitAnswer));
     await page.goto(base + '/deliverables');
     await page.waitForSelector('#dlv-main:not([hidden])');
     const cards = page.locator('.dlv-draft');
@@ -61,18 +66,25 @@ const { chromium } = require(process.argv[2]);
     await page.locator('dialog [data-ok]').click();
     await page.waitForFunction(() => [...document.querySelectorAll('.dlv-draft')].some(c => c.textContent.includes('사용자지침서') && c.querySelector('.badge').textContent === '초안 r1'), null, { timeout: 15000 });
 
-    // Download link follows the picks.
-    const href = await page.locator('#dlv-download').getAttribute('href');
-    assert.match(href, /^\/api\/deliverables\/package\.zip\?import_id=/);
-    assert.match(decodeURIComponent(href), /draft:데이터전환및초기데이터설계서/);
-    assert.match(decodeURIComponent(href), /report/);
+    // Download follows the picks: the link stays "#" and a click fetches the ZIP (T-182 D19), saved
+    // under the server's name as a real ZIP.
+    assert.equal(await page.locator('#dlv-download').getAttribute('href'), '#');
+    let asked = page.waitForRequest(r => r.url().startsWith(base + '/api/deliverables/package.zip?'));
+    let [download] = await Promise.all([page.waitForEvent('download'), page.locator('#dlv-download').click()]);
+    const picked = decodeURIComponent((await asked).url());
+    assert.match(picked, /import_id=/);
+    assert.match(picked, /draft:데이터전환및초기데이터설계서/);
+    assert.match(picked, /report/);
+    assert.match(download.suggestedFilename(), /^deliverables-\d{8}-\d{4}\.zip$/);
+    assert.equal(fs.readFileSync(await download.path()).subarray(0, 4).toString('latin1'), 'PK\x03\x04');
     await page.locator('#dlv-pick-none').click();
     assert.equal(await page.locator('#dlv-download').getAttribute('aria-disabled'), 'true');
     await page.locator('#dlv-pick-all').click();
     assert.equal(await page.locator('#dlv-download').getAttribute('aria-disabled'), null);
-    const response = await page.request.get(base + await page.locator('#dlv-download').getAttribute('href'));
-    assert.equal(response.status(), 200);
-    assert.equal(response.headers()['content-type'], 'application/zip');
+    asked = page.waitForRequest(r => r.url().startsWith(base + '/api/deliverables/package.zip?'));
+    [download] = await Promise.all([page.waitForEvent('download'), page.locator('#dlv-download').click()]);
+    await asked;
+    assert.match(download.suggestedFilename(), /^deliverables-\d{8}-\d{4}\.zip$/);
 
     // Keyboard: the import select and the download link are reachable with Tab.
     await page.locator('#dlv-import').focus();
@@ -91,8 +103,19 @@ const { chromium } = require(process.argv[2]);
       if (shots) await page.screenshot({ path: path.join(shots, `deliverables-${width}.png`), fullPage: true });
     }
 
-    assert.equal(await page.evaluate(() => window.__xss), undefined, 'no injected script ran');
     assert.equal(await page.locator('main img').count(), 0, 'no injected element');
+    await page.waitForSelector('#app-quit', { state: 'attached' });
+    await page.evaluate(() => document.getElementById('app-quit').click());
+    await page.locator('dialog [data-ok]').click();
+    await page.waitForSelector('.toast.error >> text=다시 연 화면에서 종료하세요');
+    assert.equal(await page.locator('.app-quit-done').count(), 0, 'a refused quit keeps the screen');
+    assert.equal(await page.locator('#dlv-main').count(), 1);
+    quitAnswer = { status: 200, json: { stopping: true } };
+    await page.evaluate(() => document.getElementById('app-quit').click());
+    await page.locator('dialog [data-ok]').click();
+    await page.waitForSelector('.app-quit-done >> text=DevRoster를 종료했습니다');
+
+    assert.equal(await page.evaluate(() => window.__xss), undefined, 'no injected script ran');
     assert.deepEqual(outside, [], 'nothing is requested from elsewhere');
     assert.deepEqual(errors, []);
     console.log('deliverables browser checks passed');

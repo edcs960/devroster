@@ -127,7 +127,7 @@ def metadata(root: Path) -> dict | None:
         or not value["project_id"]
         or not isinstance(value.get("name"), str)
     ):
-        raise DomainError(ErrorCode.INVALID_INPUT, "Unsupported workspace marker.")
+        raise DomainError(ErrorCode.INVALID_INPUT, "작업 공간 표시 파일의 형식을 읽을 수 없습니다. 이 버전의 DevRoster로 작업 공간을 다시 만들거나 표시 파일을 확인하세요.")
     return value
 
 

@@ -2,18 +2,17 @@
 import os
 import signal
 import subprocess
-import sys
 import threading
 import time
 from io import BufferedReader
-from pathlib import Path
 from typing import cast
 
+from agent_dev.adapters.bounded_process import supervisor_python
 from agent_dev.adapters.sandbox_cache_use import fds, guard_args
 
 
 def run_gate(args, cwd, environment, timeout, db_path, lease, cpu_seconds=None, keep=None):
-    command = [sys.executable, str(Path(__file__).with_name("process_guard.py")),
+    command = [*supervisor_python(),
                "--parent", str(os.getpid()), "--db", str(db_path),
                "--resource", lease["resource"], "--holder", lease["holder"],
                "--token", str(lease["token"]),
@@ -25,15 +24,15 @@ def run_gate(args, cwd, environment, timeout, db_path, lease, cpu_seconds=None, 
                                pass_fds=fds(keep))  # the guard holds the cache's lock, and takes it again for the gate (T-111)
     tail = bytearray()
     overflow = threading.Event()
+    seen = [0]  # bytes read: more than the tail kept means its first line may be partial (T-200 D2)
 
     def collect():
-        total = 0
         assert process.stdout is not None
         while chunk := cast(BufferedReader, process.stdout).read1(65536):
-            total += len(chunk)
+            seen[0] += len(chunk)
             tail.extend(chunk)
             del tail[:-12000]
-            if total > 2_000_000:
+            if seen[0] > 2_000_000:
                 overflow.set()
 
     reader = threading.Thread(target=collect, daemon=True)
@@ -47,7 +46,10 @@ def run_gate(args, cwd, environment, timeout, db_path, lease, cpu_seconds=None, 
         reader.join(timeout=1)
         if overflow.is_set():
             raise subprocess.TimeoutExpired(args, timeout)
-        return process.returncode, bytes(tail).decode("utf-8", errors="replace")
+        # The tail first, then the count: bytes read after the copy can only make it look cut, never
+        # hide a cut (D14). A reader still held open by a left-behind child does not count by itself.
+        data = bytes(tail)
+        return process.returncode, data.decode("utf-8", errors="replace"), seen[0] > 12000
     finally:
         if process.poll() is None:
             if os.name == "nt":

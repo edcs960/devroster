@@ -92,7 +92,7 @@ class Snapshots:
         if task_id not in self.resolved:
             from agent_dev.domain.errors import DomainError, ErrorCode
 
-            raise DomainError(ErrorCode.APPROVAL_REQUIRED, "Input snapshot required.")
+            raise DomainError(ErrorCode.APPROVAL_REQUIRED, "승인된 실행 조건(스냅샷)이 필요합니다. 작업을 다시 승인하세요.")
         return {"resolved": self.resolved[task_id]}
 
 
@@ -280,18 +280,21 @@ def test_console_quick_preview_checks_the_quick_graph_not_the_project_workflow(t
 
 # --- T-103: the isolation line on the approval screen -----------------------------------------
 
-from agent_dev.adapters import gate_sandbox
+from agent_dev.adapters import approval_isolation, gate_sandbox, sandbox_approval
+from agent_dev.domain.errors import DomainError
 
 
-def _isolation(workspace, mode, network_name="e2e"):  # noqa: F811
+def _isolation(workspace, mode, network_name="e2e", extra=()):  # noqa: F811
     repo = workspace[1]
     row = repo.db.rows("SELECT content_json FROM project_profile_versions ORDER BY version DESC LIMIT 1")[0]
     version = repo.db.rows("SELECT version FROM projects WHERE id='P1'")[0]["version"]
     profile = json.loads(row["content_json"])
     verification = dict(profile.get("verification") or {}, sandbox=mode)
     commands = [dict(c) for c in verification.get("commands") or []]
-    commands.append({"name": network_name, "command": ["python", "-c", "pass"], "network": True})
-    verification["commands"] = commands
+    # T-201: commands of the handoff's module, so the approval freezes them (a command without
+    # a repository is outside a handoff's scope and was only ever an over-count).
+    commands.append({"name": network_name, "command": ["python", "-c", "pass"], "network": True, "repository": "backend"})
+    verification["commands"] = commands + [dict({"repository": "backend"}, **row) for row in extra]
     repo.revise_profile("P1", dict(profile, verification=verification), version)
 
 
@@ -316,6 +319,17 @@ def test_console_plan_preview_says_what_isolation_this_computer_gives(monkeypatc
     assert "sandbox_warning" not in other and not any(n.startswith("검증 격리:") for n in other.get("notes", []))
 
 
+def test_console_plan_preview_names_the_approved_local_ports(monkeypatch, workspace):  # noqa: F811
+    """T-199: the ports a command may reach are seen where the task is approved (risky ones warned)."""
+    monkeypatch.setattr(gate_sandbox, "available", lambda **k: ("sandbox-exec", ""))
+    _isolation(workspace, "prefer", extra=[{"name": "db", "command": ["python", "-c", "pass"], "local_ports": [5432, 5037]}])
+    _first, result = prepared(workspace)
+    value = AgentConsole(workspace[0]).preview({"operation": "plan.approve", "fields": {"plan_id": result["plan_id"]}, "options": {}})
+    (line,) = [note for note in value["notes"] if note.startswith("검증 격리:")]
+    assert "로컬 포트 허용 명령: db(5037·5432)(macOS, 격리 밖 서버에 접속" in line
+    assert "5037: adb" in value["sandbox_warning"]
+
+
 def test_console_names_are_masked_and_a_failing_check_never_blocks_the_preview(monkeypatch, workspace):  # noqa: F811
     monkeypatch.setattr(gate_sandbox, "available", lambda **k: (None, "시험용 이유"))
     _isolation(workspace, "require", network_name="deploy-sandbox-secret-31")
@@ -326,14 +340,18 @@ def test_console_names_are_masked_and_a_failing_check_never_blocks_the_preview(m
     assert "deploy-sandbox-secret-31" not in json.dumps(value, ensure_ascii=False)
     monkeypatch.setattr(gate_sandbox, "available", lambda **k: (_ for _ in ()).throw(OSError("probe broke")))
     quiet = console.preview({"operation": "plan.approve", "fields": {"plan_id": result["plan_id"]}, "options": {}})
-    assert "sandbox_warning" not in quiet and not any(n.startswith("검증 격리:") for n in quiet["notes"])
+    # T-201 G9: the three items stay; only this computer's part is unknown, and nothing is asserted.
+    (line,) = [n for n in quiet["notes"] if n.startswith("검증 격리:")]
+    assert "이 컴퓨터: 확인하지 못함" in line and "네트워크 허용 명령:" in line
+    assert quiet["sandbox_warning"] == sandbox_approval.REQUIRED_UNKNOWN and "probe broke" not in json.dumps(quiet)
 
 
-def test_an_override_that_touches_isolation_gets_no_line(workspace):  # noqa: F811
-    db = workspace[1].db
-    forged = approval_prices.sandbox_preview(db, profile={}, override={"verification": {"sandbox": "off"}})
-    assert forged == {"note": "", "warning": ""}  # the approval refuses it; never preview a forged "off"
-    assert approval_prices.sandbox_preview(db, profile={"verification": {"sandbox": "loose"}}) == forged
+@pytest.mark.parametrize("override", [{"verification": {"sandbox": "off"}}, {"verification": {"sandbox": "loose"}}])
+def test_an_override_that_touches_isolation_is_refused_before_any_line(workspace, override):  # noqa: F811
+    """The approval refuses it; the confirmation says so instead of previewing a forged mode (T-201)."""
+    quick = {"project_id": "P1", "definition": {"config_override": override}}
+    with pytest.raises(DomainError):
+        approval_isolation.basis(workspace[1].db, workspace[0], quick=quick, read_only=True)
 
 
 def test_console_quick_preview_has_the_isolation_line(tmp_path, monkeypatch):
@@ -350,7 +368,7 @@ def test_console_quick_preview_has_the_isolation_line(tmp_path, monkeypatch):
         {"operation": "task.quick", "fields": {"module": "source", "title": "버튼 오류", "source": "반응 없음"}, "options": {}}
     )
     assert "'필수'" in value["sandbox_warning"]
-    assert any(note.startswith("검증 격리: 필수 · 이 컴퓨터: 격리 없이") for note in value["notes"])
+    assert any(note.startswith("검증 격리: 필수 · 이 컴퓨터: 격리 실행을 쓸 수 없습니다") for note in value["notes"])
 
 
 

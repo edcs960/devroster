@@ -226,7 +226,7 @@ def test_cli_runners_still_receive_the_step_context_as_one_json(tmp_path, monkey
     seen = {}
 
     def call(task, agent, step, prompt, request):
-        seen["prompt"] = prompt
+        seen["prompt"] = prompt(adapter.mask_secrets) if callable(prompt) else prompt  # built inside the call
         raise RuntimeError("stop after the call")
 
     monkeypatch.setattr(adapter, "_call", call)

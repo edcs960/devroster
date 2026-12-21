@@ -12,12 +12,21 @@ import uuid
 from pathlib import Path
 from typing import ClassVar
 
+from agent_dev.adapters.process_group import terminate_tree
 from agent_dev.adapters.project_setup import atomic_json
 from agent_dev.adapters.source_explorer import SourceExplorer
 from agent_dev.adapters.state.sqlite.safety import ExecutionSafety
 from agent_dev.adapters.workflow_runtime import WorkflowRuntime
 from agent_dev.domain.content import content_digest, digest, redact
 from agent_dev.domain.errors import DomainError, ErrorCode
+
+
+def _stop(process, kill=False):
+    """End a graph job's process tree: its own session on POSIX, taskkill /T on Windows."""
+    if os.name == "nt":
+        terminate_tree(process)
+    else:
+        os.killpg(process.pid, signal.SIGKILL if kill else signal.SIGTERM)
 
 
 class SourceJobs:
@@ -42,10 +51,10 @@ class SourceJobs:
 
     def start(self, module):
         self.access._module(module)
-        from agent_dev.adapters.secrets import require_readable
+        from agent_dev.adapters.secrets import merged, require_readable
 
         # D-20: captured files are stored masked with the full list (the one that passed the check).
-        self.access.secrets = tuple(set(self.access.secrets) | set(require_readable(self.access.setup.config)))
+        self.access.secrets = merged(self.access.secrets, require_readable(self.access.setup.config))
         binary = shutil.which("graphify")
         if not binary:
             return {
@@ -85,8 +94,9 @@ class SourceJobs:
             self.cancelled.add(key)
             process = self.processes.get(key)
             if process and process.poll() is None:
+                # Under the lock: _run pops the process after reaping it, so it is never a reused PID.
                 try:
-                    os.killpg(process.pid, signal.SIGTERM)
+                    _stop(process)
                 except OSError:
                     pass
         return self.status(key)
@@ -137,7 +147,7 @@ class SourceJobs:
                         if k in os.environ
                     }
                     env["GRAPHIFY_HOME"] = str(stage / "home")
-                    with tempfile.TemporaryFile() as log:
+                    with tempfile.TemporaryFile(dir=stage) as log:  # inside the stage, not in TMPDIR (T-159)
                         process = subprocess.Popen(
                             [
                                 binary,
@@ -164,11 +174,11 @@ class SourceJobs:
                                     or time.monotonic() > deadline
                                     or log.tell() > 2_000_000
                                 ):
-                                    os.killpg(process.pid, signal.SIGTERM)
+                                    _stop(process)
                                     try:
                                         process.wait(timeout=2)
                                     except subprocess.TimeoutExpired:
-                                        os.killpg(process.pid, signal.SIGKILL)
+                                        _stop(process, kill=True)
                                         process.wait(timeout=2)
                                     raise DomainError(
                                         ErrorCode.EXTERNAL_TRANSIENT,

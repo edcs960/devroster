@@ -198,6 +198,11 @@ def summary(report: dict) -> str:
     return f"### {head}\n\n" + "\n".join(rows) + "\n"
 
 
+# A runner's JDK newer than the probe's Mockito/Byte Buddy (JDK 25, T-127) fails Mockito with or
+# without the isolation; Byte Buddy's own switch lets it try, so the sample measures the isolation.
+BYTEBUDDY = "-Dnet.bytebuddy.experimental=true"
+
+
 def _child_env(work: Path) -> dict:
     """What the commands get: where the tools are, nothing else of this shell, and an empty home
     under ``work``. Option variables (MAVEN_OPTS, GRADLE_OPTS) and the user's own tool settings
@@ -208,7 +213,7 @@ def _child_env(work: Path) -> dict:
     # A JVM takes its home from the account, not HOME: Maven would read ~/.m2/settings.xml. The
     # isolation appends its own temporary folder to this variable.
     return {**{key: os.environ[key] for key in keep if os.environ.get(key)}, "HOME": str(home),
-            "JAVA_TOOL_OPTIONS": f"-Duser.home={home}"}  # fmt: skip
+            "JAVA_TOOL_OPTIONS": f"-Duser.home={home} {BYTEBUDDY}"}  # fmt: skip
 
 
 CREDENTIAL = re.compile(
@@ -237,7 +242,7 @@ def _plain_env(env: dict, work: Path, *, jvm: bool = False) -> dict:
              "GRADLE_USER_HOME": str(home / ".gradle"),
              "MAVEN_OPTS": f"-Dmaven.repo.local={home / '.m2' / 'repository'}"}  # fmt: skip
     if jvm:
-        found["JAVA_TOOL_OPTIONS"] = f"-Duser.home={home} -Djava.io.tmpdir={tmp}"
+        found["JAVA_TOOL_OPTIONS"] = f"-Duser.home={home} -Djava.io.tmpdir={tmp} {BYTEBUDDY}"
     else:  # the version samples read no settings: their first line is compared as the JVM prints it
         found.pop("JAVA_TOOL_OPTIONS", None)
     return found

@@ -4,19 +4,30 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
+from agent_dev.adapters import git_guard
+from agent_dev.adapters.git_store import Pin
 from agent_dev.core.paths import PROJECT_ROOT
 from agent_dev.domain.errors import DomainError, ErrorCode
 from agent_dev.domain.role_policy import listed
 
 
-def _git_run(argv, **options):
-    """git never prompts for credentials and never waits forever (exec_policy "git")."""
-    from agent_dev.adapters.process_launcher import run
+def _git_run(arguments, on_behalf=False, hooks=False, pin=None, **options):
+    """git never prompts for credentials and never waits forever (exec_policy "git"), and never
+    runs a program the repository's settings name (T-160). The add, commit and push run for the
+    user (``on_behalf``) run the repository's hooks only when the project turned that on
+    (``hooks``, repository_hooks.py). ``pin`` (git_store.Pin): a task worktree's own Git folders,
+    never its ``.git`` (T-160 PR-3c); a git whose hooks run gets its Git folder alone (Pin.for_hooks)."""
+    from agent_dev.adapters.process_launcher import environment, run
 
+    argv = ["git", *(git_guard.WITH_HOOKS if hooks else git_guard.ON_BEHALF if on_behalf else git_guard.INTERNAL),
+            *arguments]  # fmt: skip
+    if pin is not None and hooks:
+        pin = pin.for_hooks()
     try:
-        return run("git", argv, **options)
+        return run("git", argv, env=git_guard.env(environment("git"), internal=not (on_behalf or hooks), pin=pin),
+                   **options)  # fmt: skip
     except subprocess.TimeoutExpired as exc:
-        raise RuntimeError(f"{' '.join(argv[:2])} did not finish within {exc.timeout:.0f} seconds.") from None
+        raise RuntimeError(f"git {' '.join(arguments[:1])} did not finish within {exc.timeout:.0f} seconds.") from None
 
 
 @dataclass(frozen=True)
@@ -27,6 +38,7 @@ class RepositoryTarget:
     default_branch: str
     branch_prefix: str
     allowed_paths: tuple[str, ...] = ()
+    pin: Pin | None = None  # a task worktree's own Git folders (T-160 PR-3c), for every git run on it
 
 
 @dataclass(frozen=True)
@@ -68,17 +80,19 @@ def publish_repository(
     message: str | None,
     dry_run: bool,
     include_paths: list[str] | None = None,
+    hooks: bool = False,
 ) -> PublishResult:
-    ensure_git_repository(target.path)
+    pin = target.pin
+    ensure_git_repository(target.path, pin)
     selected_branch = branch or f"{target.branch_prefix}/{task_id}"
     commands: list[str] = []
     if commit or push:
         if selected_branch == target.default_branch:
-            raise DomainError(ErrorCode.POLICY_VIOLATION, "Default branch publish is forbidden.")
-        _git_run(["git", "check-ref-format", "--branch", selected_branch],
-                       cwd=target.path, check=True, capture_output=True)
+            raise DomainError(ErrorCode.POLICY_VIOLATION, "기본 브랜치로는 게시할 수 없습니다. 작업 브랜치를 쓰세요.")
+        _git_run(["check-ref-format", "--branch", selected_branch],
+                 pin=pin, cwd=target.path, check=True, capture_output=True)
     allowed = list(include_paths or target.allowed_paths)
-    dirty_paths = git_dirty_paths(target.path)
+    dirty_paths = git_dirty_paths(target.path, pin)
     if commit and dirty_paths:
         validate_publish_paths(target.path, dirty_paths, allowed)
 
@@ -89,13 +103,14 @@ def publish_repository(
             commands,
             dry_run=dry_run,
             fallback=["switch", "-c", selected_branch],
+            pin=pin,
         )
     else:
-        current = git_output(target.path, ["branch", "--show-current"])
+        current = git_output(target.path, ["branch", "--show-current"], pin)
         selected_branch = current or target.default_branch
 
-    changed_before = git_status(target.path)
-    diff_stat_before = git_diff_stat(target.path)
+    changed_before = git_status(target.path, pin)
+    diff_stat_before = git_diff_stat(target.path, pin)
     committed = False
     pushed = False
     skipped_reason = ""
@@ -106,21 +121,27 @@ def publish_repository(
         else:
             # Literal file paths include deletions; no directory-wide or global staging.
             add_args = ["--literal-pathspecs", "add", "--", *dirty_paths]
-            run_git(target.path, add_args, commands, dry_run=dry_run)
+            run_git(target.path, add_args, commands, dry_run=dry_run, on_behalf=True, hooks=hooks, pin=pin)
+            if not dry_run:
+                _refuse_staged_submodules(target.path, pin)
             commit_message = message or default_commit_message(task_id, target.name)
-            run_git(target.path, ["commit", "-m", commit_message], commands, dry_run=dry_run)
+            run_git(target.path, ["commit", "-m", commit_message], commands, dry_run=dry_run, on_behalf=True,
+                    hooks=hooks, pin=pin)  # fmt: skip
             committed = not dry_run
 
     if push:
         run_git(
             target.path,
-            ["push", "-u", target.remote, selected_branch],
+            ["push", "--no-follow-tags", "-u", target.remote, selected_branch],  # push.followTags would send tags unchecked
             commands,
             dry_run=dry_run,
+            on_behalf=True,
+            hooks=hooks,
+            pin=pin,
         )
         pushed = not dry_run
 
-    changed_after = git_status(target.path)
+    changed_after = git_status(target.path, pin)
     return PublishResult(
         target=target,
         branch=selected_branch,
@@ -133,11 +154,31 @@ def publish_repository(
     )
 
 
-def ensure_git_repository(path: Path) -> None:
+STAGED_SUBMODULE = (
+    "게시 중에 하위 모듈이나 다른 Git 저장소가 작업 폴더에 생겨 커밋하지 않았습니다({paths}). "
+    "실행 중인 미리보기를 멈추고 그 폴더의 .git을 지우거나 되돌린 뒤 다시 게시하세요."
+)
+
+
+def _refuse_staged_submodules(path: Path, pin: Pin | None = None) -> None:
+    """What the add staged, checked again before the commit (T-160 PR-3a): a repository made or a
+    submodule moved after the publish's own check (a preview still running) would go in as a
+    submodule otherwise."""
+    raw = _git_run(["diff", "--cached", "--raw", "-z", "--no-renames", git_guard.NO_SUBMODULES, "HEAD", "--"],
+                   pin=pin, cwd=path, capture_output=True, check=True).stdout.decode("utf-8", "surrogateescape").split("\0")  # fmt: skip
+    found = [name for header, name in zip(raw[::2], raw[1::2], strict=False)
+             if "160000" in header.lstrip(":").split(" ")[:2] or name == ".gitmodules"]  # fmt: skip
+    if found:
+        _git_run(["reset", "-q", "--", *found], pin=pin, cwd=path, capture_output=True, check=False)
+        raise DomainError(ErrorCode.POLICY_VIOLATION, STAGED_SUBMODULE.format(paths=listed(found)))
+
+
+def ensure_git_repository(path: Path, pin: Pin | None = None) -> None:
     if not path.exists():
         raise RuntimeError(f"Repository path does not exist: {path}")
     result = _git_run(
-        ["git", "rev-parse", "--show-toplevel"],
+        ["rev-parse", "--show-toplevel"],
+        pin=pin,
         cwd=path,
         text=True, encoding="utf-8", errors="replace",
         capture_output=True,
@@ -147,9 +188,9 @@ def ensure_git_repository(path: Path) -> None:
         raise RuntimeError(f"Not a git repository: {path}")
 
 
-def git_dirty_paths(path: Path) -> list[str]:
-    raw = _git_run(["git", "status", "--porcelain=v1", "-z", "--untracked-files=all"],
-                         cwd=path, capture_output=True, check=True).stdout
+def git_dirty_paths(path: Path, pin: Pin | None = None) -> list[str]:
+    raw = _git_run(["status", git_guard.NO_SUBMODULES, "--porcelain=v1", "-z", "--untracked-files=all"],
+                         pin=pin, cwd=path, capture_output=True, check=True).stdout
     records = raw.decode("utf-8", errors="surrogateescape").split("\0")
     names, index = [], 0
     while index < len(records):
@@ -160,7 +201,7 @@ def git_dirty_paths(path: Path) -> list[str]:
         names.append(record[3:])
         if "R" in record[:2] or "C" in record[:2]:
             if index >= len(records) or not records[index]:
-                raise DomainError(ErrorCode.INVALID_INPUT, "Invalid Git rename status.")
+                raise DomainError(ErrorCode.INVALID_INPUT, "Git 이름 바꾸기 상태를 해석하지 못했습니다.")
             names.append(records[index])
             index += 1
     return list(dict.fromkeys(names))
@@ -168,15 +209,15 @@ def git_dirty_paths(path: Path) -> list[str]:
 
 def validate_publish_paths(root: Path, changed: list[str], allowed: list[str]) -> None:
     if not allowed:
-        raise DomainError(ErrorCode.POLICY_VIOLATION, "Explicit task publish paths required.")
+        raise DomainError(ErrorCode.POLICY_VIOLATION, "게시할 파일 경로를 작업에 명시해야 합니다.")
     root = root.resolve()
     normalized = []
     for value in allowed:
         path = Path(value)
         if path.is_absolute() or ".." in path.parts or value in {"", "."}:
-            raise DomainError(ErrorCode.POLICY_VIOLATION, "Unsafe publish allowlist.")
+            raise DomainError(ErrorCode.POLICY_VIOLATION, "게시 허용 경로 목록이 안전하지 않습니다.")
         if not (root/path).resolve().is_relative_to(root):
-            raise DomainError(ErrorCode.POLICY_VIOLATION, "Publish path escapes repository.")
+            raise DomainError(ErrorCode.POLICY_VIOLATION, "게시할 경로가 저장소 밖을 가리킵니다.")
         normalized.append(path.as_posix().rstrip("/"))
     outside = [
         value
@@ -194,15 +235,15 @@ def validate_publish_paths(root: Path, changed: list[str], allowed: list[str]) -
         )
 
 
-def git_status(path: Path) -> list[str]:
-    output = git_output(path, ["status", "--short"])
+def git_status(path: Path, pin: Pin | None = None) -> list[str]:
+    output = git_output(path, ["status", git_guard.NO_SUBMODULES, "--short"], pin)
     return [line for line in output.splitlines() if line.strip()]
 
 
-def git_diff_stat(path: Path) -> list[str]:
+def git_diff_stat(path: Path, pin: Pin | None = None) -> list[str]:
     outputs = [
-        git_output(path, ["diff", "--stat"]),
-        git_output(path, ["diff", "--cached", "--stat"]),
+        git_output(path, ["diff", git_guard.NO_SUBMODULES, "--stat"], pin),
+        git_output(path, ["diff", git_guard.NO_SUBMODULES, "--cached", "--stat"], pin),
     ]
     lines: list[str] = []
     for output in outputs:
@@ -213,42 +254,10 @@ def git_diff_stat(path: Path) -> list[str]:
     return lines
 
 
-def git_diff_preview(path: Path, max_chars: int = 12000) -> dict:
-    ensure_git_repository(path)
-    diff_parts = [
-        git_output(path, ["diff", "--"]),
-        git_output(path, ["diff", "--cached", "--"]),
-    ]
-    diff_text = "\n".join(part for part in diff_parts if part.strip())
-    truncated = False
-    if len(diff_text) > max_chars:
-        diff_text = diff_text[:max_chars].rstrip() + "\n\n... diff truncated ..."
-        truncated = True
-    return {
-        "status": git_status(path),
-        "diff_stat": git_diff_stat(path),
-        "files": git_changed_files(path),
-        "diff": diff_text,
-        "truncated": truncated,
-    }
-
-
-def git_changed_files(path: Path) -> list[str]:
-    output = git_output(path, ["status", "--short"])
-    files: list[str] = []
-    for line in output.splitlines():
-        if not line.strip():
-            continue
-        name = line[3:].strip()
-        if " -> " in name:
-            name = name.split(" -> ", 1)[1].strip()
-        files.append(name)
-    return files
-
-
-def git_output(path: Path, args: list[str]) -> str:
+def git_output(path: Path, args: list[str], pin: Pin | None = None) -> str:
     result = _git_run(
-        ["git", *args],
+        args,
+        pin=pin,
         cwd=path,
         text=True, encoding="utf-8", errors="replace",
         capture_output=True,
@@ -266,6 +275,9 @@ def run_git(
     *,
     dry_run: bool,
     fallback: list[str] | None = None,
+    on_behalf: bool = False,
+    hooks: bool = False,
+    pin: Pin | None = None,
 ) -> None:
     command_text = "git " + " ".join(args)
     commands.append(command_text)
@@ -273,7 +285,10 @@ def run_git(
         return
 
     result = _git_run(
-        ["git", *args],
+        args,
+        on_behalf,
+        hooks,
+        pin,
         cwd=path,
         text=True, encoding="utf-8", errors="replace",
         capture_output=True,
@@ -291,7 +306,8 @@ def run_git(
         fallback_text = "git " + " ".join(fallback)
         commands.append(fallback_text)
         fallback_result = _git_run(
-            ["git", *fallback],
+            fallback,
+            pin=pin,
             cwd=path,
             text=True, encoding="utf-8", errors="replace",
             capture_output=True,

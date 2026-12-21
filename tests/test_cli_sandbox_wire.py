@@ -7,6 +7,7 @@ import sys
 from types import SimpleNamespace
 
 import pytest
+from screen_port_checks import refuses_screens
 
 from agent_dev.adapters import cli_sandbox, gate_sandbox
 from agent_dev.adapters import sandbox_cli_home as H
@@ -68,6 +69,7 @@ def test_the_final_isolation_narrows_the_home_and_reads_the_settings_again(tmp_p
     assert spec.app_own == H.session_folder(str(home), work) and os.path.isdir(spec.app_own)
     assert str(settings) in spec.readable and str(root / "skills") in spec.readable and cwd == str(work)
     assert made[0][2]["app_home"] == str(home) and wrapped_env["DISABLE_AUTOUPDATER"] == "1"
+    refuses_screens(spec)  # T-182 D24
 
 
 def test_anything_that_cannot_be_built_stops_the_step(tmp_path, monkeypatch):
@@ -99,7 +101,7 @@ def test_the_guard_stays_outside_the_isolation(tmp_path, monkeypatch):
     process.launch(runner, [sys.executable, "-c", "0"], kind="claude_cli", task_id="T", phase="p",
                    input_text="", env={"PATH": os.environ.get("PATH", "")})  # fmt: skip
     command = seen[0]
-    assert command[0] == sys.executable and command[1].endswith("process_guard.py")
+    assert command[:3] == [sys.executable, "-E", "-s"] and command[3].endswith("process_guard.py")  # T-137
     assert command[command.index("--") + 1 :][:3] == ["SANDBOX", "-p", "P"]
     runner.cli_wrap, runner.lease_config = None, None
     process.launch(runner, [sys.executable, "-c", "0"], kind="claude_cli", task_id="T", phase="p",
@@ -208,3 +210,66 @@ def test_every_linked_entry_is_removed_and_a_lock_folder_is_left_alone(tmp_path)
     removed = H.quarantine(home)
     assert len(removed) == 3 and H.login_problem(home) == "" and (home / ".claude.json.lock" / "sub" / "f").exists()
     assert outside.is_dir()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="links")
+def test_a_backups_folder_swapped_for_a_link_just_before_it_is_opened_is_never_entered(tmp_path, monkeypatch):
+    """T-157 2a review P3: the swap lands between the home's listing and the open of backups."""
+    home = tmp_path / "claude"
+    (home / "backups").mkdir(parents=True)
+    user = tmp_path / "user-home"
+    user.mkdir()
+    (user / ".claude.json").write_text("로그인\n", encoding="utf-8")
+    os.link(user / ".claude.json", user / "keep")  # the user's own hard link: "bad" in a backups folder
+    real_open, swapped = os.open, []
+
+    def open_after_swap(path, flags, *args, **kwargs):
+        if path == "backups" and kwargs.get("dir_fd") is not None and not swapped:
+            swapped.append(path)
+            os.rename(home / "backups", home / "backups-moved")
+            os.symlink(user, home / "backups", target_is_directory=True)
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", open_after_swap)
+    removed = H.quarantine(home)
+    monkeypatch.undo()
+    assert swapped and removed == []
+    assert (user / ".claude.json").read_text(encoding="utf-8") == "로그인\n" and (user / "keep").exists()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="links")
+def test_a_backups_folder_swapped_for_a_link_mid_quarantine_removes_nothing_elsewhere(tmp_path, monkeypatch):
+    """T-157 1-4: the removal of a bad backup goes through the folder it looked in, never through a
+    backups folder a leftover process swapped for a link to the user's home meanwhile."""
+    home = tmp_path / "claude"
+    (home / "backups").mkdir(parents=True)
+    (tmp_path / "shared").write_text("x", encoding="utf-8")
+    os.link(tmp_path / "shared", home / "backups" / ".claude.json")  # a hard link: bad, to be removed
+    user = tmp_path / "user-home"
+    user.mkdir()
+    (user / ".claude.json").write_text("로그인\n", encoding="utf-8")
+    real_stat, real_lstat, swapped = os.stat, os.lstat, []
+
+    def swap_once(path):
+        if not swapped and os.path.basename(path) == ".claude.json":
+            swapped.append(path)
+            os.rename(home / "backups", home / "backups-moved")
+            os.symlink(user, home / "backups", target_is_directory=True)
+
+    def stat(path, *args, **kwargs):
+        result = real_stat(path, *args, **kwargs)
+        if kwargs.get("dir_fd") is not None:
+            swap_once(path)
+        return result
+
+    def lstat(path, *args, **kwargs):
+        result = real_lstat(path, *args, **kwargs)
+        if "backups" in str(path):
+            swap_once(str(path))
+        return result
+
+    monkeypatch.setattr(os, "stat", stat)
+    monkeypatch.setattr(os, "lstat", lstat)
+    H.quarantine(home)
+    monkeypatch.undo()
+    assert swapped and (user / ".claude.json").read_text(encoding="utf-8") == "로그인\n"

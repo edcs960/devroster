@@ -7,6 +7,7 @@
 // Usage: node tests/gemini_login_browser.cjs PLAYWRIGHT_MODULE BROWSER BASE
 const assert = require('node:assert/strict');
 const {chromium} = require(process.argv[2]);
+const {settleViewport, overflowReport} = require('./browser_sync.cjs');
 const base = process.argv[4];
 
 const personal = {kind: 'google_personal', ready: true, label: '개인 Google 로그인 · 2026-06-18부터 중단', message: 'Gemini CLI가 개인 Google 로그인(Google AI Pro·Ultra·무료) 요청을 2026-06-18부터 처리하지 않습니다.', selected: 'oauth-personal', home: '/app/cli/gemini/.gemini', notes: ['CLI 설정이 Google 로그인이라 GEMINI_API_KEY를 쓰지 않습니다.']};
@@ -83,9 +84,9 @@ const apiKey = {kind: 'api_key', ready: true, label: 'API 키(GEMINI_API_KEY)', 
     await page.goto(base + '/ai');
     await page.locator('[data-gemini-login] .alert').waitFor();
     for (const width of [1440, 1024, 768, 390]) {
-      await page.setViewportSize({width, height: 900});
-      const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
-      assert.ok(overflow <= 0, `width ${width}: overflow ${overflow}px`);
+      await settleViewport(page, width, 900);
+      const report = await overflowReport(page);
+      assert.equal(report, '', `width ${width}: ${report}`);
     }
     assert.deepEqual(errors, []);
     console.log('ok');

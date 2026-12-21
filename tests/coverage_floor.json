@@ -35,6 +35,7 @@
     "agent_dev/runners/codex_skills.py": 85,
     "agent_dev/runners/process.py": 80,
     "agent_dev/ui/local_web.py": 88,
-    "agent_dev/ui/session.py": 91
+    "agent_dev/ui/session.py": 91,
+    "agent_dev/ui/terminal_reopen.py": 96
   }
 }

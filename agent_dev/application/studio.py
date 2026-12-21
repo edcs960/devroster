@@ -9,6 +9,7 @@ from zipfile import ZIP_DEFLATED, ZipFile
 
 from agent_dev.domain import review_scorecard, spec_review, wording
 from agent_dev.domain.content import digest
+from agent_dev.domain.honeytoken import STUDIO_SAVE
 from agent_dev.domain.studio import (
     DOCUMENTS,
     MOCK_STYLES,
@@ -41,13 +42,30 @@ HANDED_OFF_DOCUMENTS_ONLY = (
 )
 
 
+def listed_item(name: str, text: str) -> str:
+    """``- name: text`` on one line. Text of several lines is written as a JSON string, so a
+    heading or a code fence in a requirement never ends the handoff section it is in, and a
+    registered value over its lines stays whole for masking, which reads JSON strings (T-173)."""
+    lines = text.splitlines()
+    return "- " + name + ": " + (json.dumps(text, ensure_ascii=False) if len(lines) > 1 else text)
+
+
 class Studio:
-    def __init__(self, store, assets):
+    def __init__(self, store, assets, screen=None):
         self.store = store
         self.assets = assets
+        # ``screen(data)``: True when the input holds a DevRoster decoy value (T-143 D20). Such a
+        # brief is refused, not masked: spec quotes are checked against the brief as written.
+        self.screen = screen
+
+    def _screened(self, **fields):
+        """Text a person wrote, before it is stored (specs and mocks: ``store.insert_revision``)."""
+        if self.screen is not None and self.screen(fields):
+            raise StudioError(STUDIO_SAVE, 409)
 
     def create(self, title, brief):
         title, brief = text(title, "프로젝트 이름", 120), text(brief, "기획서")
+        self._screened(title=title, brief=brief)
         project_id = new_id("STUDIO-")
         with self.store.transaction() as db:
             db.execute(
@@ -59,6 +77,7 @@ class Studio:
 
     def save_brief(self, project_id, version, brief, title):
         brief, title = text(brief, "기획서"), text(title, "프로젝트 이름", 120)
+        self._screened(title=title, brief=brief)
         with self.store.transaction() as db:
             project = self.store.project(db, project_id, version)
             if brief != project["brief"] or title != project["title"]:
@@ -229,6 +248,7 @@ class Studio:
         if state not in spec_review.STATES:
             raise StudioError("지적 처리 상태가 잘못되었습니다.")
         note = text(note or "", "처리 메모", 4000, state in {"accepted", "rebutted"})
+        self._screened(note=note)
         with self.store.transaction() as db:
             self.store.project(db, project_id, version)
             finding = db.execute(
@@ -284,6 +304,7 @@ class Studio:
 
     def add_comment(self, project_id, version, revision, screen_id, element_id, body, kind="change"):
         body = text(body, "코멘트", 8000)
+        self._screened(body=body)
         if kind not in COMMENT_KINDS:
             raise StudioError("의견 종류는 수정 요청 또는 참고로 선택해주세요.")
         with self.store.transaction() as db:
@@ -318,6 +339,7 @@ class Studio:
         if state not in {"open", "resolved"}:
             raise StudioError("코멘트 처리 상태가 잘못되었습니다.")
         resolution = text(resolution, "처리 메모", 8000, False)
+        self._screened(resolution=resolution)
         with self.store.transaction() as db:
             project = self.store.project(db, project_id, version)
             mock = self.current_mock(db, project, revision)
@@ -437,6 +459,7 @@ class Studio:
 
     def approve_screen(self, project_id, version, revision, screen_id, note=""):
         note = text(note, "확정 메모", 8000, False)
+        self._screened(note=note)
         with self.store.transaction() as db:
             project = self.store.project(db, project_id, version)
             mock = self.current_mock(db, project, revision)
@@ -674,6 +697,7 @@ class Studio:
     def wording_preview(self, project_id, version, items, handed_off=None):
         """What a wording edit would change; nothing is written and no write lock is held."""
         items = wording.pairs(items)
+        self._screened(pairs=items)  # a pair that matches nowhere is still kept in the event
         state, result = self._wording_plan(project_id, version, items, handed_off)
         return self._wording_preview(*state, items, result)
 
@@ -687,6 +711,7 @@ class Studio:
         if confirmed is not True:
             raise StudioError("뜻이 바뀌지 않았음을 확인해주세요.")
         items = wording.pairs(items)
+        self._screened(pairs=items)
         planned, result = self._wording_plan(project_id, version, items)
         with self.store.transaction() as db:
             state = self._wording_state(db, project_id, version, handed_off)
@@ -859,11 +884,10 @@ class Studio:
                 }
                 zipped.writestr("decisions.json", serialize(provenance).encode())
                 scope = "\n".join(
-                    "- " + r["id"] + ": " + r["description"]
-                    for r in spec["payload"]["requirements"]
+                    listed_item(r["id"], r["description"]) for r in spec["payload"]["requirements"]
                 )
                 acceptance = "\n".join(
-                    "- " + r["id"] + ": " + criterion
+                    listed_item(r["id"], criterion)
                     for r in spec["payload"]["requirements"]
                     for criterion in r["acceptance"]
                 )

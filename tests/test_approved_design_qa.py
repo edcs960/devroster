@@ -8,6 +8,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from conftest import browser_timeout
 
 from agent_dev.adapters import api_runner, design_assets, review_designs
 from agent_dev.adapters.api_runner import ApiRunnerAdapter
@@ -403,6 +404,6 @@ def test_review_compare_section_in_a_real_browser(review):
     result = subprocess.run(
         ["node", str(Path(__file__).with_name("approved_design_review_browser.cjs")), module, executable,
          f"http://127.0.0.1:{review['server'].server_port}", "T"],
-        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180, check=False,
+        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=browser_timeout(180), check=False,
     )  # fmt: skip
     assert result.returncode == 0, result.stdout + result.stderr

@@ -1,13 +1,20 @@
 """Composition and configuration resolution live outside the application layer."""
 
 import json
-import logging
 import shutil
-import time
 from contextlib import ExitStack
 from pathlib import Path
 
-from agent_dev.adapters import cli_sandbox, repository_trust, skill_lock, skill_references
+from agent_dev.adapters import (
+    approval_isolation,
+    cli_sandbox,
+    repository_trust,
+    runner_calls,
+    skill_lock,
+    skill_references,
+    workspace_trust,
+)
+from agent_dev.adapters.approval_isolation import PROFILE_KEYS, merge  # noqa: F401 -- read here by callers and tests
 from agent_dev.adapters.artifacts import FilesystemArtifacts
 from agent_dev.adapters.cli_runner import CliRunnerAdapter
 from agent_dev.adapters.daily_spend import DailySpend
@@ -15,6 +22,7 @@ from agent_dev.adapters.governance import GovernanceRepository
 from agent_dev.adapters.harness import parse_harness
 from agent_dev.adapters.phase_catalog import SnapshotPhaseCatalog
 from agent_dev.adapters.runner_registry import CapabilityRunnerRegistry, RunnerCandidate
+from agent_dev.adapters.secrets import boundary, merged, registered_secrets, require_readable
 from agent_dev.adapters.state.sqlite.database import Database
 from agent_dev.adapters.state.sqlite.safety import ExecutionSafety
 from agent_dev.adapters.state.sqlite.store import WorkflowRepository
@@ -29,6 +37,8 @@ from agent_dev.adapters.workspace_locator import (
 )
 from agent_dev.adapters.worktrees import WorktreeManager
 from agent_dev.application.workflow import WorkflowCoordinator
+from agent_dev.domain import design_criteria
+from agent_dev.domain.content import content_digest
 from agent_dev.domain.contracts import ToolConnection
 from agent_dev.domain.errors import DomainError, ErrorCode
 from agent_dev.domain.usage_policy import without_daily_cap
@@ -45,7 +55,6 @@ def role_override(root, name):
     configuration root; an external workspace records where its override came from.
     """
     from agent_dev.core.storage_locations import EXTERNAL
-    from agent_dev.domain.content import content_digest
 
     locations = workspace_locations(configuration_root(Path(root)))
     directory = locations.role_dir
@@ -61,53 +70,19 @@ def role_override(root, name):
         or not path.resolve().is_relative_to(directory.resolve())
     ):
         raise DomainError(
-            ErrorCode.POLICY_VIOLATION, "Role override must be a regular file: " + relative
+            ErrorCode.POLICY_VIOLATION, "역할 덮어쓰기 파일은 일반 파일이어야 합니다: " + relative
         )
     data = path.read_bytes()
     if len(data) > ROLE_OVERRIDE_LIMIT:
-        raise DomainError(ErrorCode.INVALID_INPUT, "Role override exceeds 64KB: " + relative)
+        raise DomainError(ErrorCode.INVALID_INPUT, "역할 덮어쓰기 파일이 64KB를 넘습니다(" + relative + "). 파일을 줄이세요.")
     try:
         text = data.decode("utf-8")
     except UnicodeDecodeError:
-        raise DomainError(ErrorCode.INVALID_INPUT, "Role override must be UTF-8: " + relative) from None
+        raise DomainError(ErrorCode.INVALID_INPUT, "역할 덮어쓰기 파일은 UTF-8이어야 합니다: " + relative) from None
     source = {"source": "override", "path": relative, "digest": content_digest(data)}
     if external:
         source.update(location="config", workspace_id=locations.workspace_id)
     return text, source
-
-
-PROFILE_KEYS = {
-    "repository_trust",  # D-32: present only when the repository is marked untrusted
-    "repositories",
-    "phases",
-    "role_context",
-    "verification",
-    "runners",
-    "allowed_paths",
-    "tools",
-    "schema_version",
-    "notification",
-    "retention",
-    "knowledge",
-    "execution_limits",
-    "context_policy",
-    "output_language",
-    "environment_keys",
-    "workflow",
-    "role_files",
-    "test_paths",
-    "document_paths",
-    "design_references",
-    "approved_designs",
-    "roles",
-    "preview_services",
-    "usage_policy",
-    "skills",
-    "ai_tools", "cli_sandbox",  # T-73: the AI CLI isolation (a project setting)
-    "wiki_dir",
-    "completion",
-    "drift",
-}
 
 
 def _marker_project(root):
@@ -116,17 +91,6 @@ def _marker_project(root):
         return (metadata(Path(root)) or {}).get("project_id")
     except (DomainError, ValueError, OSError):
         return None
-
-
-def merge(base, override):
-    result = dict(base)
-    for key, value in override.items():
-        result[key] = (
-            merge(result[key], value)
-            if isinstance(value, dict) and isinstance(result.get(key), dict)
-            else value
-        )
-    return result
 
 
 def project_domain(resolved):
@@ -201,11 +165,9 @@ class WorkflowRuntime:
         if (self.root / "upgrade-journal.json").exists():
             raise DomainError(
                 ErrorCode.POLICY_VIOLATION,
-                "Interrupted upgrade requires devroster upgrade --recover.",
+                "중단된 업그레이드가 있습니다. devroster upgrade --recover를 먼저 실행하세요.",
             )
         self.project_root = project_root(self.root)
-        from agent_dev.adapters.secrets import registered_secrets
-
         self.locations = workspace_locations(self.root)
         if (
             db_path is None
@@ -218,7 +180,7 @@ class WorkflowRuntime:
                 f"등록된 설정 위치에 작업 DB가 없습니다: {self.locations.state_db}. "
                 "위치를 복구하거나 백업에서 복원해주세요.",
             )
-        secrets = tuple(set(secrets) | set(registered_secrets(self.root)))
+        secrets = merged(secrets, registered_secrets(self.root))
         self.store = WorkflowRepository(
             Database(db_path or self.locations.state_db), secrets=secrets
         )
@@ -247,54 +209,25 @@ class WorkflowRuntime:
     def require_flag(self, name):
         if self.flags().get(name) is not True:
             raise DomainError(
-                ErrorCode.POLICY_VIOLATION, f"orchestrator_v2.{name} must be explicitly enabled."
+                ErrorCode.POLICY_VIOLATION, f"orchestrator_v2.{name}를 직접 켜야 합니다."
             )
 
-    def resolve_snapshot(self, task_id):
-        from agent_dev.adapters import workspace_trust
-
+    def resolve_snapshot(self, task_id, *, secrets=None, basis=None):
+        """``secrets``: the complete mask list the caller read before approving (T-173);
+        None reads it here when design criteria are extracted. ``basis``: the task's entry of
+        ``approval_isolation.pins``; its profile version and hooks are frozen, not read again (T-201)."""
         workspace_trust.require(self.root, "작업 승인")
         task = self.store.task(task_id)
         plan = self.store.db.rows("SELECT * FROM task_plans WHERE id=?", (task.plan_id,))[0]
-        profiles = self.store.db.rows(
-            "SELECT * FROM project_profile_versions WHERE project_id=? ORDER BY version DESC LIMIT 1",
-            (task.project_id,),
-        )
         scope = task.definition.get("handoff_scope")
-        if scope:
-            profiles = self.store.db.rows(
-                "SELECT * FROM project_profile_versions WHERE project_id=? AND version=?",
-                (task.project_id, scope["profile_version"]),
-            )
-            if not profiles or profiles[0]["digest"] != scope["profile_digest"]:
-                raise DomainError(ErrorCode.POLICY_VIOLATION, "Frozen handoff profile changed.")
-        profile = json.loads(profiles[0]["content_json"])
+        row = approval_isolation.snapshot_profile(self.store.db, task.project_id, scope, basis)  # as confirmed
+        profile = json.loads(row["content_json"])
         # The design condition reads the saved profile, never a per-task override (T-28).
         stored_profile = profile
         override = task.definition.get("config_override") or {}  # absent, null or empty: none
-        if set(profile) - PROFILE_KEYS or not isinstance(override, dict) or set(override) - PROFILE_KEYS:
-            raise DomainError(ErrorCode.INVALID_INPUT, "Unknown profile configuration key.")
-        repository_trust.check_snapshot_inputs(profile, override)
-        if "approved_designs" in override:
-            # Approved designs change only through the approval flow (T-28), never per task.
-            raise DomainError(
-                ErrorCode.POLICY_VIOLATION, "approved_designs cannot be overridden per task."
-            )
-        resolved = repository_trust.with_isolation(merge(
-            {"schema_version": 1, "tools": [], "allowed_paths": []}, merge(profile, override)
-        ))  # fmt: skip
+        resolved = approval_isolation.frozen_base(profile, override)  # the approval's checks, as the confirmation's
         if "usage_policy" in resolved and (kept := without_daily_cap(resolved.pop("usage_policy"))) is not None:
             resolved["usage_policy"] = kept  # the daily cap is read live, never frozen (T-72)
-        # Profiles from the CLI are not checked field by field; a snapshot must not freeze a
-        # test level a report cannot read.
-        from agent_dev.domain.test_evidence import invalid_levels
-
-        wrong = invalid_levels(resolved.get("verification", {}).get("commands", []))
-        if wrong:
-            raise DomainError(
-                ErrorCode.INVALID_INPUT,
-                "검증 명령의 시험 단계는 unit·integration·system·check 중 하나여야 합니다: " + ", ".join(wrong),
-            )
         # A project that chose shared AI tools gets them as of now; retries keep this list.
         from agent_dev.adapters.global_ai import effective_runners
 
@@ -313,7 +246,7 @@ class WorkflowRuntime:
         if scope:
             module = scope["module_id"]
             if module not in resolved.get("repositories", {}):
-                raise DomainError(ErrorCode.POLICY_VIOLATION, "Frozen handoff module unavailable.")
+                raise DomainError(ErrorCode.POLICY_VIOLATION, approval_isolation.MODULE_GONE)
             binding = resolved["repositories"][module]
             # Only the handoff module gets a worktree and a repository lease, so tasks
             # for other modules run in parallel.
@@ -322,20 +255,7 @@ class WorkflowRuntime:
             }
             resolved["execution_module"] = module
             resolved["allowed_paths"] = scope["allowed_paths"]
-            verification = resolved.get("verification", {})
-            resolved["verification"] = dict(
-                verification,
-                commands=[
-                    c
-                    for c in verification.get("commands", [])
-                    if c["name"] in scope["verification_gates"] and c.get("repository") == module
-                ],
-                required_gates=[
-                    g
-                    for g in verification.get("required_gates", [])
-                    if g in scope["verification_gates"]
-                ],
-            )
+            resolved["verification"] = approval_isolation.scoped_verification(resolved.get("verification", {}), scope)
             resolved["phases"] = [
                 dict(phase, module=module) for phase in resolved.get("phases", [])
             ]
@@ -346,7 +266,7 @@ class WorkflowRuntime:
                     n.get("module") not in {None, module} for n in selected_graph.get("nodes", [])
                 ):
                     raise DomainError(
-                        ErrorCode.POLICY_VIOLATION, "Workflow includes a different handoff module."
+                        ErrorCode.POLICY_VIOLATION, "Workflow에 다른 인계 모듈이 들어 있습니다."
                     )
         from agent_dev.adapters.workflow_definitions import (
             check_custom_roles,
@@ -374,14 +294,14 @@ class WorkflowRuntime:
             if selected.get("digest") and selected["digest"] != __import__(
                 "agent_dev.domain.content", fromlist=["digest"]
             ).digest(graph):
-                raise DomainError(ErrorCode.POLICY_VIOLATION, "Workflow version digest mismatch.")
+                raise DomainError(ErrorCode.POLICY_VIOLATION, "Workflow 버전 해시가 맞지 않습니다.")
             check_custom_roles(graph, resolved)
             metadata = design_metadata(graph, trusted_metadata(task.definition), stored_profile)
             missing = preview(graph, metadata)["missing_roles"]
             if missing:
                 raise DomainError(
                     ErrorCode.POLICY_VIOLATION,
-                    "Workflow required roles missing: " + ", ".join(missing),
+                    "Workflow에 필요한 역할이 없습니다: " + ", ".join(missing),
                 )
             resolved["workflow_graph"] = graph
             resolved["workflow_metadata"] = metadata
@@ -453,7 +373,7 @@ class WorkflowRuntime:
             if missing:
                 raise DomainError(
                     ErrorCode.POLICY_VIOLATION,
-                    "Workflow required roles missing: " + ", ".join(missing),
+                    "Workflow에 필요한 역할이 없습니다: " + ", ".join(missing),
                 )
             for phase in resolved["phases"]:
                 authority = resolved["role_policies"][phase["id"]]
@@ -468,7 +388,7 @@ class WorkflowRuntime:
                 authority["scopes"].append(scope["allowed_paths"])
         if (not resolved.get("phases") and not selected) or not resolved.get("repositories"):
             raise DomainError(
-                ErrorCode.INVALID_INPUT, "Profile requires phases and repository bindings."
+                ErrorCode.INVALID_INPUT, "프로필에 단계와 저장소 연결이 필요합니다."
             )
         from agent_dev.domain.execution_limits import limits
 
@@ -515,7 +435,7 @@ class WorkflowRuntime:
             if role_file:
                 path = defaults.role_path(role_file, domain)
                 if path is None:
-                    raise DomainError(ErrorCode.INVALID_INPUT, "Unknown built-in role file.")
+                    raise DomainError(ErrorCode.INVALID_INPUT, "알 수 없는 기본 역할 파일입니다.")
                 role_context[phase["id"]] = built_in_text(phase["id"], role_file, path)
         resolved["role_context"] = role_context
         if role_sources:
@@ -533,11 +453,9 @@ class WorkflowRuntime:
         if project_skills["items"]:
             resolved["project_skills"] = project_skills
         # Hooks (.ai/hooks) run only as approved by this user, exactly as reviewed.
-        from agent_dev.adapters import ai_hooks
-
-        project_hooks = ai_hooks.snapshot_value(self.project_root, self.root)
+        project_hooks = basis["hooks"] if basis is not None else approval_isolation.hooks(self.root, read_only=False)
         if project_hooks:
-            resolved["project_hooks"] = dict(project_hooks, root=str(self.project_root))
+            resolved["project_hooks"] = project_hooks
         resolved["domain"] = domain
         knowledge = resolved.get("knowledge", {})
         resolved["knowledge_facts"] = (
@@ -570,7 +488,17 @@ class WorkflowRuntime:
             (plan["design_id"], plan["design_version"]),
         )[0]
         resolved["design"] = design["content"]
-        resolved["profile_version"] = profiles[0]["version"]
+        if not self.store.db.rows("SELECT 1 FROM handoff_imports WHERE plan_id=? LIMIT 1", (plan["id"],)):
+            # T-173: criteria of a directly written design, cut after masking the whole text.
+            masks = merged(self.store.secrets, require_readable(self.root) if secrets is None else secrets)
+            # As `design refine`: values written over other line ends or spacing are found too,
+            # and each criterion is masked again after its lines are joined.
+            found = design_criteria.extract(design_criteria.masked(design["content"], masks), masks)
+            # Texts only: the IDs are their places, which masking the stored JSON cannot merge.
+            resolved["design_criteria"] = [c["text"] for c in found[: design_criteria.MAX_CRITERIA]]
+            if len(found) > design_criteria.MAX_CRITERIA:  # approved under the old rules
+                resolved["design_criteria_omitted"] = len(found) - design_criteria.MAX_CRITERIA
+        resolved["profile_version"] = row["version"]
         from agent_dev.adapters.snapshot_tools import bind
 
         # Set by the server, not a profile key: tasks approved from now on are priced by the
@@ -641,11 +569,9 @@ class WorkflowRuntime:
             from agent_dev.adapters.gemini_login import app_home_secrets
 
             pinned |= app_home_secrets()
-        self.store.secrets = tuple(set(self.store.secrets) | pinned)
+        self.store.secrets = merged(self.store.secrets, pinned)
         # What the runners send is masked with the boundary list (T-27 2/2): plain settings left
         # out, this run's credentials always in. Storage and logs keep the full list.
-        from agent_dev.adapters.secrets import boundary
-
         root, store = self.root, self.store
         first: tuple = store.secrets if root is None else boundary(root, pinned, store.secrets)
 
@@ -673,6 +599,8 @@ class WorkflowRuntime:
             )],
             "folders": [str(self.locations.oauth_dir)],
         }
+        box: dict = {}  # the registry's unsaved records, once it exists (below)
+        sends = runner_calls.send_gate(self.store, task_id, lambda: skill_lock.stop_if_needed(self.store, task_id, outbound), box)
         candidates = []
         for item, process_env in zip(resolved.get("runners", []), runner_envs, strict=True):
             if item.get("enabled") is not True:
@@ -700,7 +628,7 @@ class WorkflowRuntime:
                             item.get("config", {}),
                             process_env=process_env,
                             mask_secrets=outbound,
-                            skill_gate=lambda: skill_lock.stop_if_needed(self.store, task_id, outbound),  # T-113
+                            skill_gate=sends,  # T-113, T-172
                             log_secrets=self.store.secrets,  # the live log's masks (T-38b)
                             # Approved design images are attached from the verified cache (4/4).
                             **(
@@ -718,7 +646,7 @@ class WorkflowRuntime:
                             process_env=process_env,
                             log_secrets=self.store.secrets,
                             mask_secrets=outbound,
-                            skill_gate=lambda: skill_lock.stop_if_needed(self.store, task_id, outbound),  # T-113
+                            skill_gate=sends,  # T-113, T-172
                             approved_add_dirs=[
                                 binding["worktree"]
                                 for binding in resolved["repositories"].values()
@@ -736,6 +664,7 @@ class WorkflowRuntime:
                 )
             )
         registry = self.registry(task_id, candidates, resolved.get("usage_policy"))
+        box["unsaved"] = registry.unsaved
         return repository_trust.attach(registry, self.store.db.path, task.project_id, resolved)
 
     def registry(self, task_id, candidates, policy):
@@ -761,53 +690,19 @@ class WorkflowRuntime:
         return registry
 
     def _call_sink(self, task_id, policy=None, unsaved=None):
-        def record(call):
-            for delay in (0.05, 0.2, None):
-                try:
-                    self.store.event(task_id, "AICallUsage", call)
-                    break
-                except Exception:
-                    if delay is None:
-                        # The attempt's RunnerUsage carries it instead (never a silent zero).
-                        if unsaved is not None:
-                            unsaved.setdefault(call.get("attempt_id") or "", []).append(call)
-                        raise
-                    time.sleep(delay)  # Same call_id again: readers count it once.
-            # Budget alerts right after each call, a failed one too. Its own transaction, after
-            # the record is committed: a failure here never undoes the record or calls again.
-            thresholds = getattr(self.store, "record_usage_thresholds", None)
-            if thresholds:
-                try:
-                    thresholds(task_id, policy)
-                except Exception:
-                    logging.getLogger(__name__).exception("Budget alerts could not be checked after an AI call")
-
-        return record
+        return runner_calls.call_sink(self.store, task_id, policy, unsaved)
 
     def _call_gate(self, task_id, policy=None, unsaved=None):
-        def gate(_request):
-            pause = getattr(self.store, "budget_pause", None)
-            # Records that could not be saved yet still cost money.
-            pending = [call for calls in (unsaved or {}).values() for call in calls]
-            paused = (pause(task_id, policy, pending) if pending else pause(task_id, policy))[0] if pause else False
-            if paused:
-                # Both coordinators turn this into a blocked task the user can resume.
-                raise DomainError(ErrorCode.POLICY_VIOLATION, paused if isinstance(paused, str) else "BUDGET_PAUSE")
-
-        return gate
+        return runner_calls.call_gate(self.store, task_id, policy, unsaved)
 
     def execute(self, task_id, request_id, *, verify=False, runner=None, tools=None):
-        from agent_dev.adapters import workspace_trust
-
         # Snapshots in a database that came with the folder were approved by someone else.
         workspace_trust.require(self.root, "검증" if verify else "작업 실행")
-        from agent_dev.adapters.secrets import require_readable
-
         # D-20: prompts, logs and records of this run are masked with the registered values;
         # a value the OS store cannot return would go out unmasked, so the run waits for it.
         # Mask with exactly the list that passed: the one built at construction may have missed
         # a value the keychain refused then.
-        self.store.secrets = tuple(set(self.store.secrets) | set(require_readable(self.root)))
+        self.store.secrets = merged(self.store.secrets, require_readable(self.root))
         if not verify:
             from agent_dev.adapters.preparation import require_ai
 
@@ -845,7 +740,8 @@ class WorkflowRuntime:
             from agent_dev.adapters import drift_check
 
             # Outside the task lease: the reviewer only reads, and takes its own lease.
-            gate = drift_check.after_verification(self.root, self.store.db, task_id)
+            guard = {} if self.store.run_guard is None else {"guard": self.store.run_guard}  # no run: the call as before
+            gate = drift_check.after_verification(self.root, self.store.db, task_id, **guard)
             if gate["state"] != "off":
                 result = dict(result, drift={k: gate[k] for k in ("state", "blocks", "message")})
         return result
@@ -867,7 +763,7 @@ class WorkflowRuntime:
         results = ai_hooks.run(event, bundle, bundle["root"], cwd, context, self.store.secrets, config_root=self.root,
                                sandbox=sandbox)  # fmt: skip
         if results:
-            self.store.event(task_id, "HookRun", {"event": event, "results": results})
+            self.store.event(task_id, "HookRun", {"event": event, "results": ai_hooks.recorded(results)})
         return results
 
     def validate_snapshot_paths(self, task_id):
@@ -879,6 +775,6 @@ class WorkflowRuntime:
         ):
             raise DomainError(
                 ErrorCode.POLICY_VIOLATION,
-                "Snapshot belongs to another workspace. Create newly approved tasks after relocation.",
+                "실행 조건(스냅샷)이 다른 작업 공간의 것입니다. 옮긴 뒤에는 작업을 새로 승인해 만드세요.",
             )
         return resolved

@@ -41,15 +41,19 @@ def spawn(command, keep_stdin=False, **kwargs):
     if os.name != 'nt':
         return subprocess.Popen(command, **kwargs), None
     marker = ['--devroster-keep-stdin'] if keep_stdin else []
-    process = subprocess.Popen([sys.executable, __file__, *marker, *command],
-                               **dict(kwargs, stdin=subprocess.PIPE))
+    # -E -s: the command's PYTHONPATH (a worktree's sitecustomize) does not run in the gate (T-148).
+    kwargs['stdin'] = subprocess.PIPE
+    process = subprocess.Popen([sys.executable, '-E', '-s', __file__, *marker, *command], **kwargs)
     job = None
     try:
         job = WindowsJob(process)
-        process.stdin.write(b'\n')
-        process.stdin.flush()
+        gate = process.stdin
+        if gate is None:
+            unavailable()
+        gate.write(b'\n')
+        gate.flush()
         if not keep_stdin:
-            process.stdin.close()
+            gate.close()
         return process, job
     except BaseException:
         if job is not None:
@@ -65,6 +69,8 @@ def spawn(command, keep_stdin=False, **kwargs):
 def pipe_still_open(fd, sink=None):
     """Read residual bytes after the reader stopped (to ``sink``, else discarded); no expensive
     scan on EOF."""
+    if sys.platform == 'win32':
+        unavailable()
     os.set_blocking(fd, False)
     for _ in range(16):
         try:
@@ -117,6 +123,8 @@ def _mac_pipe(lib, pid, fd):
 
 
 def _mac_cleanup(fd):
+    if sys.platform != 'darwin':
+        unavailable()
     lib = _mac_library()
     own = _mac_pipe(lib, os.getpid(), fd)
     if own is None:
@@ -162,7 +170,8 @@ def _mac_cleanup(fd):
 
 
 def _linux_cleanup(fd):
-    if not hasattr(os, 'pidfd_open') or not hasattr(signal, 'pidfd_send_signal'):
+    if (sys.platform != 'linux' or not hasattr(os, 'pidfd_open')
+            or not hasattr(signal, 'pidfd_send_signal')):
         unavailable()
     wanted = f'pipe:[{os.fstat(fd).st_ino}]'
     for candidate in Path('/proc').iterdir():

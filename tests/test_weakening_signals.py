@@ -1,7 +1,10 @@
 """Test-weakening signals (T-19): rules, false-positive criteria and the review adapter."""
 
 import json
+import os
 import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 
@@ -295,6 +298,7 @@ class Context:
     def __init__(self, root, base, allowed=("src", "tests"), secrets=()):
         self.root, self.secrets = root, tuple(secrets)
         self.bindings = {"app": {"base_commit": base, "allowed_paths": list(allowed)}}
+        self.pins = {"app": None}  # a plain checkout: git finds its Git folder itself
 
     def binding(self, module):
         binding = self.bindings[module]
@@ -438,8 +442,10 @@ def test_adapter_charges_large_untracked_files_to_the_budget(repo, monkeypatch):
     monkeypatch.setattr(review, "MAX_TOTAL_BYTES", 3000)
     monkeypatch.setattr(review, "MAX_FILE_BYTES", 1000)
     opened = []
-    real = review.os.fdopen
-    monkeypatch.setattr(review.os, "fdopen", lambda *a, **k: opened.append(1) or real(*a, **k))
+    import os
+
+    real = os.fdopen
+    monkeypatch.setattr(os, "fdopen", lambda *a, **k: opened.append(1) or real(*a, **k))
     result = review.weakening_signals(Context(root, base))
     assert len(opened) == 3 and result["complete"] is False
     assert [i["unchecked"] for i in result["items"] if i["kind"] == "incomplete" and not i["path"]] == [1]
@@ -548,21 +554,33 @@ def test_test_folder_replaced_by_a_symlink_still_reports_deleted_tests(repo, tmp
     assert "test_file_deleted" in warnings(result)
 
 
-def test_many_identical_moved_assertions_stay_linear():
-    import time
+LINEAR_CHILD = Path(__file__).with_name("linear_child.py")
+CHILD_EXITS = {3: "감시 스레드가 CPU 한도 초과로 끊음(선형이 아님)", 4: "작업 결과가 틀림"}
 
-    lines = ["    assert ok"] * 12000
-    started = time.process_time()
-    result = signals(
-        [
-            change("tests/test_a.py", removed=lines),
-            change("tests/test_b.py", added=lines, status="A"),
-            change("tests/test_c.py", removed=["def test_x():"] * 3000),
-            change("tests/test_d.py", added=["def test_x():"] * 3000),
-        ]
-    )
-    assert time.process_time() - started < 2
-    assert warnings(result) == []
+
+def linear_ratio(workload, n):
+    """CPU time of K-times-larger input over K small runs, measured in an untraced child (T-106).
+
+    A ratio, not seconds: coverage tracing and a slow runner scale both sides alike, while a
+    quadratic regression doubles it at least. See tests/linear_child.py."""
+    env = {key: os.environ[key] for key in ("PATH", "SYSTEMROOT", "LANG", "LC_ALL") if key in os.environ}
+    command = [sys.executable, "-I", str(LINEAR_CHILD), str(LINEAR_CHILD.parent.parent), workload, str(n)]
+    try:
+        done = subprocess.run(command, env=env, capture_output=True, encoding="utf-8", timeout=90, check=False)
+    except subprocess.TimeoutExpired:
+        pytest.fail(f"{workload}: 90초 안에 끝나지 않음(선형이 아님)")
+    report = done.stdout.strip().splitlines()[-1:] or [""]
+    why = CHILD_EXITS.get(done.returncode, "CPU 시간 상한(RLIMIT_CPU)이나 다른 이유로 끝남")
+    assert done.returncode == 0, f"{workload}: {why}(종료 코드 {done.returncode}) {report[0]} {done.stderr[-2000:]}"
+    data = json.loads(report[0])
+    assert not data["traced"], "coverage가 자식 프로세스를 추적합니다. 측정 방식을 다시 보세요."
+    return data
+
+
+@pytest.mark.parametrize("workload,n", [("moved_assertions", 3000), ("moved_names", 3000)])
+def test_many_identical_moved_assertions_and_names_stay_linear(workload, n):
+    data = linear_ratio(workload, n)
+    assert data["ratio"] < 2, data
 
 
 # --- regressions from the fourth Codex review ------------------------------------------
@@ -573,24 +591,10 @@ def test_short_line_of_a_multi_line_secret_is_hidden():
     assert review._mask_lines(context, [(3, "  key: `1234567"), (9, "other")]) == [(3, "****"), (9, "other")]
 
 
-def test_masking_many_multi_line_secret_occurrences_stays_linear():
-    import time
-
-    secret = "alpha123\nbeta4567"
-    lines = [(n + 1, "alpha123" if n % 2 == 0 else "beta4567") for n in range(24000)]
-    started = time.process_time()
-    masked = review._mask_lines(Context(None, None, secrets=[secret]), lines)
-    assert time.process_time() - started < 2
-    assert {text for _, text in masked} == {"****"}
-
-
-def test_many_unterminated_key_headers_stay_linear():
-    import time
-
-    lines = [(n + 1, "-----BEGIN " + "A" * 30 + " x") for n in range(20000)]
-    started = time.process_time()
-    review._mask_lines(Context(None, None), lines)
-    assert time.process_time() - started < 2
+@pytest.mark.parametrize("workload,n", [("multi_line_secret", 16000), ("key_headers", 3000)])
+def test_masking_many_secret_lines_and_unterminated_key_headers_stays_linear(workload, n):
+    data = linear_ratio(workload, n)
+    assert data["ratio"] < 2, data
 
 
 def test_cut_configuration_patch_is_not_reported_complete():

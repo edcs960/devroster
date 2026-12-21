@@ -68,11 +68,15 @@ def _report(diagnostics, files=2, version=VERSION):
             "summary": {"filesAnalyzed": files, "errorCount": len(diagnostics)}}
 
 
-def _project(tmp_path, names=("agent_dev/a.py", "agent_dev/b.py")):
+PYPROJECT = '[tool.pyright]\npythonVersion = "3.11"\ninclude = ["agent_dev"]\n'
+
+
+def _project(tmp_path, names=("agent_dev/a.py", "agent_dev/b.py"), pyproject=PYPROJECT):
     for name in names:
         path = tmp_path / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("x = 1\n", encoding="utf-8")
+    (tmp_path / "pyproject.toml").write_text(pyproject, encoding="utf-8")
     return tmp_path
 
 
@@ -90,8 +94,8 @@ def _runner(per_platform, code=1, calls=None):
     return run
 
 
-def _write_baseline(path, platforms=None, version=VERSION):
-    data = {"_comment": "기준선", "pyright": version,
+def _write_baseline(path, platforms=None, version=VERSION, not_strict=()):
+    data = {"_comment": "기준선", "pyright": version, "not_strict": list(not_strict),
             "platforms": platforms or {"Linux": {}, "Darwin": {}, "Windows": {}}}
     path.write_text(json.dumps(data), encoding="utf-8")
     return path
@@ -157,7 +161,8 @@ def test_updated_only_lowers_and_drops_zero_keys():
 
 
 def test_validate_rejects_bad_shapes():
-    good = {"_comment": "c", "pyright": VERSION, "platforms": {"Linux": {}, "Darwin": {}, "Windows": {}}}
+    good = {"_comment": "c", "pyright": VERSION, "platforms": {"Linux": {}, "Darwin": {}, "Windows": {}},
+            "not_strict": ["agent_dev/domain/a.py", "agent_dev/domain/b.py"]}
     assert baseline.validate(good) is good
     # A file that no longer exists is still a valid entry: it shows as lowered until --update.
     gone = {**good, "platforms": {**good["platforms"], "Linux": {"agent_dev/gone.py": {"r": 1}}}}
@@ -175,6 +180,15 @@ def test_validate_rejects_bad_shapes():
         {**good, "platforms": {**good["platforms"], "Linux": {"agent_dev/../x.py": {"r": 1}}}},
         {**good, "platforms": {**good["platforms"], "Linux": {"agent_dev\\a.py": {"r": 1}}}},
         {**good, "platforms": {**good["platforms"], "Linux": {"agent_dev/a.txt": {"r": 1}}}},
+        {k: v for k, v in good.items() if k != "not_strict"},
+        {**good, "not_strict": "agent_dev/domain/a.py"},
+        {**good, "not_strict": ["agent_dev/domain/b.py", "agent_dev/domain/a.py"]},
+        {**good, "not_strict": ["agent_dev/domain/a.py", "agent_dev/domain/a.py"]},
+        {**good, "not_strict": ["scripts/a.py"]},
+        {**good, "not_strict": ["agent_dev/domain/a.pyi"]},
+        {**good, "not_strict": ["agent_dev\\domain\\a.py"]},
+        {**good, "not_strict": ["agent_dev/../a.py"]},
+        {**good, "not_strict": [1]},
         [],
     ]
     for data in bad:
@@ -185,13 +199,13 @@ def test_validate_rejects_bad_shapes():
 def test_write_is_sorted_deterministic_and_keeps_the_file_on_failure(tmp_path, monkeypatch):
     _project(tmp_path)
     path = tmp_path / "b.json"
-    data = {"pyright": VERSION, "_comment": "c",
+    data = {"pyright": VERSION, "_comment": "c", "not_strict": [],
             "platforms": {"Windows": {"agent_dev/b.py": {"z": 1, "a": 2}}, "Linux": {}, "Darwin": {}}}
     baseline.write_baseline(data, path)
     first = path.read_bytes()
     baseline.write_baseline(json.loads(first), path)
     assert path.read_bytes() == first and first.endswith(b"}\n")
-    assert list(json.loads(first)) == ["_comment", "platforms", "pyright"]
+    assert list(json.loads(first)) == ["_comment", "not_strict", "platforms", "pyright"]
 
     def fail(*args):
         raise OSError("disk full")
@@ -416,11 +430,13 @@ def test_pyright_settings_check_all_of_agent_dev_and_nothing_hides_files():
     assert stubs == []
 
 
-def test_baseline_file_is_valid_pinned_and_linux_stays_clean():
+def test_baseline_file_is_valid_pinned_and_every_platform_stays_clean():
     data = baseline.read_baseline()
     pins = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]["optional-dependencies"]["ci"]
     assert f"pyright=={data['pyright']}" in pins
-    assert data["platforms"]["Linux"] == {} and data["_comment"] == baseline.COMMENT
+    # T-41 stage 2: no platform keeps known errors; a regression anywhere is a new error.
+    assert data["platforms"] == {"Linux": {}, "Darwin": {}, "Windows": {}}
+    assert data["_comment"] == baseline.COMMENT
     assert all((ROOT / name).is_file() for files in data["platforms"].values() for name in files)
     assert (ROOT / "tests" / "pyright_baseline.json").read_text(encoding="utf-8") == baseline.render(data)
 
@@ -521,3 +537,87 @@ def test_ci_local_runs_the_typing_step(monkeypatch):
     monkeypatch.setattr(ci_local.subprocess, "run", fake_run)
     assert ci_local.main(["--step", "typing"]) == 0
     assert seen[-1] == [sys.executable, "scripts/pyright_baseline.py"]
+
+
+# S11 the gate run on its own refuses settings and comments that hide errors (T-41 stage 2)
+
+
+def _gate(tmp_path, argv=(), pyproject=PYPROJECT):
+    root = _project(tmp_path, pyproject=pyproject)
+    path = _write_baseline(tmp_path / "baseline.json")
+    calls = []
+    return root, path, calls, lambda: baseline.main(list(argv), _runner({}, calls=calls), root, path)
+
+
+@pytest.mark.parametrize("argv", [[], ["--show"]])
+@pytest.mark.parametrize(
+    "pyproject",
+    [
+        PYPROJECT + "reportAttributeAccessIssue = false\n",  # V1 a key outside the allowed three
+        PYPROJECT + 'exclude = ["agent_dev/x"]\n',  # V3
+        PYPROJECT.replace('["agent_dev"]', '["agent_dev", "tests"]'),  # V3
+        PYPROJECT.replace('"3.11"', '"3.12"'),  # V4
+        '[tool.other]\nx = 1\n',  # V5 no [tool.pyright]
+        "[tool.pyright\n",  # V5 broken file
+        PYPROJECT + 'strict = "agent_dev/domain"\n',  # strict must be a list of paths
+    ],
+)
+def test_settings_that_hide_errors_stop_the_gate_before_pyright(tmp_path, capsys, argv, pyproject):
+    _, _, calls, main = _gate(tmp_path, argv, pyproject)
+    assert main() == 2 and calls == []  # V6: pyright never ran
+    assert "pyright 기준선 검사를 할 수 없습니다" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("argv", [[], ["--show"]])
+@pytest.mark.parametrize("link", [False, True])
+def test_a_pyrightconfig_file_or_link_stops_the_gate(tmp_path, capsys, argv, link):
+    root, _, calls, main = _gate(tmp_path, argv)
+    if link:
+        (root / "pyrightconfig.json").symlink_to(root / "missing.json")
+    else:
+        (root / "pyrightconfig.json").write_text("{}", encoding="utf-8")
+    assert main() == 2 and calls == [] and "pyrightconfig.json" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("argv", [[], ["--show"]])
+@pytest.mark.parametrize(
+    "source",
+    [
+        "# pyright: basic\nx = 1\n",
+        "x = 1  # pyright: strict\n",
+        "# type: ignore\nx = 1\n",
+        "def f():\n    # type: ignore[attr-defined]\n    return 1\n",
+        "#﻿ note\nx = 1\n",
+        "import typing\n\n\n@typing.no_type_check\ndef f(): ...\n",
+        "def f(:\n",  # a file that cannot be read is refused, not skipped
+    ],
+)
+def test_comments_that_hide_errors_stop_the_gate_before_pyright(tmp_path, capsys, argv, source):
+    root, _, calls, main = _gate(tmp_path, argv)
+    (root / "agent_dev" / "sub").mkdir()
+    (root / "agent_dev" / "sub" / "c.py").write_text(source, encoding="utf-8")
+    assert main() == 2 and calls == []
+    assert "agent_dev/sub/c.py" in capsys.readouterr().err
+
+
+def test_line_end_ignores_pass_the_gate_their_list_is_a_test(tmp_path):
+    root, _, calls, main = _gate(tmp_path)
+    (root / "agent_dev" / "a.py").write_text(  # files analyzed stay 2
+        "x = 1  # type: ignore[assignment]\ny = 2  # pyright: ignore[reportCallIssue]\n", encoding="utf-8"
+    )
+    assert baseline.comment_problems(root) == []
+    assert main() == 0 and len(calls) == 4
+
+
+def test_the_repository_passes_its_own_settings_check():
+    assert baseline.check_settings() == tomllib.loads(
+        (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    )["tool"]["pyright"]["strict"]
+
+
+def test_a_file_starting_with_a_utf8_bom_passes_but_a_bom_in_a_comment_does_not(tmp_path):
+    root = _project(tmp_path)
+    (root / "agent_dev" / "a.py").write_bytes("\ufeffx = 1\n".encode("utf-8"))
+    assert baseline.comment_problems(root) == []
+    (root / "agent_dev" / "b.py").write_bytes("\ufeff# \ufeff note\nx = 1\n".encode("utf-8"))
+    assert baseline.comment_problems(root) == ["agent_dev/b.py:1 hidden"]

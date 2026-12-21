@@ -90,11 +90,11 @@ def select(name, root):
         if len(candidates) != 1:
             raise DomainError(
                 ErrorCode.INVALID_INPUT,
-                "Preset inference is ambiguous; choose an explicit --preset.",
+                "프리셋을 하나로 정할 수 없습니다. --preset으로 직접 고르세요.",
             )
         return candidates[0]
     if name not in PRESETS:
-        raise DomainError(ErrorCode.INVALID_INPUT, "Unknown preset.")
+        raise DomainError(ErrorCode.INVALID_INPUT, "알 수 없는 프리셋입니다. devroster preset list로 이름을 확인하세요.")
     return name
 
 
@@ -140,7 +140,7 @@ def listing():
             {"id": name, "description": row["description"], "allowed_paths": row["paths"]}
             for name, row in PRESETS.items()
         ],
-        "auto_detection": "Manifest inference only; explicitly review commands and paths.",
+        "auto_detection": "자동 감지는 프로젝트 파일만 보고 추정합니다. 명령과 경로를 직접 확인하세요.",
     }
 
 
@@ -153,12 +153,12 @@ def write(name, destination):
         path.chmod(0o600)
     except FileExistsError:
         raise DomainError(
-            ErrorCode.POLICY_VIOLATION, "Preset destination exists; never overwritten."
+            ErrorCode.POLICY_VIOLATION, "프리셋 파일이 이미 있습니다. 덮어쓰지 않으니 새 경로를 고르세요."
         ) from None
     return {
         "preset": name,
         "profile": str(path),
         "operator_actions": [
-            "Review allowed paths, install dev tools, then apply via devroster project profile PROJECT FILE. Existing snapshots stay unchanged."
+            "허용 경로를 확인하고 개발 도구를 설치한 뒤 devroster project profile PROJECT FILE로 적용하세요. 기존 실행 조건(스냅샷)은 그대로입니다."
         ],
     }

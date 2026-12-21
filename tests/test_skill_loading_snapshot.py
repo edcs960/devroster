@@ -1,11 +1,13 @@
 """T-75: skills in three levels for new tasks; tasks approved before keep their prompts."""
 
+import contextlib
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 pytest_plugins = ["test_workflow_runtime"]
 
-from t75_skill_fixture import graph, hashes, write_skills
+from t75_skill_fixture import graph, hashes, skill, write_skills
 from test_workflow_dag import prepare
 
 from agent_dev.adapters import skill_references
@@ -100,3 +102,37 @@ def test_a_session_with_unusable_copies_never_points_at_the_work_folder(runtime)
     omitted = [s for s in value["project_skills"].values() if "instructions_omitted" in s]
     assert omitted and all("path의" not in s["instructions_omitted"] for s in omitted)
     assert all("folder" not in s for s in value["project_skills"].values())
+
+
+def _granted(runtime, tmp_path, monkeypatch, context):
+    """Names of the approved project skills whose copies a CLI call with ``context`` may read."""
+    from agent_dev.adapters.cli_runner import CliRunnerAdapter
+
+    resolved = runtime.store.snapshot("DAG")["resolved"]
+    adapter = CliRunnerAdapter("claude_cli", {"skill_dirs": skill_references.dirs(resolved)}, tmp_path)
+    monkeypatch.setattr(adapter.runner, "run", lambda *a: "")
+    request = SimpleNamespace(purpose="phase", attempt_id="a", phase_id="p", task=SimpleNamespace(definition={}),
+                              context=context)  # fmt: skip
+    with contextlib.suppress(Exception):
+        adapter._call({}, {}, {}, context, request)
+    added = {Path(d).resolve() for d in adapter.runner.add_dirs}
+    items = resolved["project_skills"]["items"]
+    return {name for name, item in items.items() if Path(item["folder"]).resolve() in added}
+
+
+def test_real_step_and_session_contexts_grant_only_their_own_skill_copies(runtime, tmp_path, monkeypatch):
+    """T-152: the contexts the runtime builds (not hand-written JSON) reach the CLI grant, so a
+    step reads its role's copies and a session the union of its nodes', never another role's."""
+    write_skills(runtime.project_root)
+    skill(runtime.project_root, "plan-only", "계획 점검표", "planner", "계획 1줄")
+    prepare(runtime, graph())
+    developer = runtime.artifacts.context("DAG", "developer")
+    qa = runtime.artifacts.context("DAG", "qa")
+    session = runtime.artifacts.session_context("DAG", "analysis", ["planner", "architect"])
+    assert _granted(runtime, tmp_path, monkeypatch, developer) == {"api-style", "big-one", "big-two"}
+    assert _granted(runtime, tmp_path, monkeypatch, qa) == {"big-one", "big-two", "qa-only"}
+    planner = runtime.artifacts.context("DAG", "planner")
+    architect = runtime.artifacts.context("DAG", "architect")
+    assert _granted(runtime, tmp_path, monkeypatch, planner) == {"big-one", "big-two", "plan-only"}
+    assert _granted(runtime, tmp_path, monkeypatch, architect) == {"api-style", "big-one", "big-two"}
+    assert _granted(runtime, tmp_path, monkeypatch, session) == {"api-style", "big-one", "big-two", "plan-only"}

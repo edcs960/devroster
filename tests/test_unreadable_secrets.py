@@ -9,9 +9,10 @@ import subprocess
 import sys
 
 import pytest
+from conftest import browser_timeout
 from test_os_vault import Memory
 from test_project_secrets_os_store import saved
-from test_web_session import Served
+from test_web_session import Served, good_cookie
 from test_workflow_runtime import Runner, runtime, verified  # noqa: F401  (runtime is a fixture)
 
 from agent_dev.adapters import check_server, os_vault, secrets
@@ -77,17 +78,17 @@ def test_app_status_carries_only_a_flag(tmp_path, memory):
     saved(root, [{"key": "DATABASE_URL", "value": SECRET}])
     server = Served(make_server(root, 0))
     try:
-        assert json.loads(server.get("/api/app/status")[2])["secrets_incomplete"] is False
+        assert json.loads(server.get("/api/app/status", cookie=good_cookie(), tab=True)[2])["secrets_incomplete"] is False
         lock(memory)
         secrets.unreadable_status(root, wait=True)  # the background refresh, done here
-        body = server.get("/api/app/status")[2]
+        body = server.get("/api/app/status", cookie=good_cookie(), tab=True)[2]
         assert json.loads(body)["secrets_incomplete"] is True and "DATABASE_URL" not in body
     finally:
         server.close()
 
 
 def make_unreadable(monkeypatch):
-    monkeypatch.setattr(secrets, "redaction", lambda root: ((), ["DATABASE_URL"]))
+    monkeypatch.setattr(secrets, "redaction", lambda root, **_: ((), ["DATABASE_URL"]))
 
 
 @pytest.fixture
@@ -227,14 +228,16 @@ def test_app_status_never_reads_the_os_store_itself(tmp_path, monkeypatch):
     try:
         started = time.monotonic()
         body = json.loads(server.get("/api/app/status")[2])
-        assert time.monotonic() - started < 1.5 and body["secrets_incomplete"] is False
+        assert time.monotonic() - started < 1.5 and body == {"can_quit": False}  # T-182 D17: no flag without the session
+        body = json.loads(server.get("/api/app/status", cookie=good_cookie(), tab=True)[2])
+        assert time.monotonic() - started < 1.5 and body["secrets_incomplete"] is False  # the cache only
         time.sleep(0.3)
-        assert reads == [], "a request without a session never starts the warning's keychain read"
+        assert reads == [], "the status never starts the warning's keychain read"
         secrets.unreadable_status(tmp_path / "project")  # what a request with a session starts
         deadline = time.monotonic() + 5
-        while time.monotonic() < deadline and not json.loads(server.get("/api/app/status")[2])["secrets_incomplete"]:
+        while time.monotonic() < deadline and not json.loads(server.get("/api/app/status", cookie=good_cookie(), tab=True)[2])["secrets_incomplete"]:
             time.sleep(0.1)
-        assert json.loads(server.get("/api/app/status")[2])["secrets_incomplete"] is True
+        assert json.loads(server.get("/api/app/status", cookie=good_cookie(), tab=True)[2])["secrets_incomplete"] is True
         assert set(reads[0]) == {"env_file", "shared_dir"}  # paths resolved on the caller's thread
     finally:
         server.close()
@@ -334,10 +337,8 @@ def test_integration_reads_refuse_before_calling_the_server_and_keep_its_state(t
 def test_quick_fix_refuses_before_creating_a_task(tmp_path, monkeypatch):
     from agent_dev.adapters import command_line
 
-    monkeypatch.setattr(secrets, "redaction", lambda root: ((), ["DATABASE_URL"]))
+    monkeypatch.setattr(secrets, "redaction", lambda root, **_: ((), ["DATABASE_URL"]))
     monkeypatch.setattr("agent_dev.adapters.preparation.require_ai", lambda root: None)
-    created = []
-    monkeypatch.setattr("agent_dev.adapters.quick_fix.create", lambda *a, **k: created.append(1))
     source = tmp_path / "fix.md"
     source.write_text("오타 수정", encoding="utf-8")
     from agent_dev.adapters.workspace import initialize
@@ -347,8 +348,12 @@ def test_quick_fix_refuses_before_creating_a_task(tmp_path, monkeypatch):
         ["task", "quick", "--root", str(tmp_path), "--apply", "source", "t", str(source)]
     )
     with pytest.raises(secrets.SecretsUnreadable):
-        command_line.dispatch(args)
-    assert created == []
+        command_line.dispatch(args)  # quick_fix.create reads the list before it stores anything (T-173)
+    from agent_dev.adapters.workflow_runtime import WorkflowRuntime
+
+    store = WorkflowRuntime(tmp_path).store
+    assert store.db.rows("SELECT id FROM design_documents WHERE id LIKE 'QF-%'") == []
+    assert store.db.rows("SELECT id FROM tasks") == []
 
 
 def test_discord_notifications_are_masked_again_or_not_sent(monkeypatch):
@@ -468,7 +473,7 @@ def test_the_warning_banner_appears_without_reloading(monkeypatch):
             result = subprocess.run(
                 ["node", str(Path(__file__).with_name("secrets_notice_browser.cjs")), module, executable,
                  f"http://127.0.0.1:{server.server_port}"],
-                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120, check=False,
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=browser_timeout(120), check=False,
             )  # fmt: skip
         finally:
             server.shutdown()
@@ -517,8 +522,9 @@ def test_the_dashboard_answers_the_warning_flag_from_the_cache(tmp_path, monkeyp
     monkeypatch.setattr(secrets, "status_checking", lambda root: False)
     server = Served(dashboard.make_server(tmp_path / "project", 0))
     try:
-        body = json.loads(server.get("/api/app/status")[2])
+        assert server.get("/api/app/status")[0] == 403  # T-182 D17: the dashboard has no open status
+        body = json.loads(server.get("/api/app/status", cookie=good_cookie(), tab=True)[2])
         assert body == {"secrets_incomplete": True, "secrets_checking": False, "environment_unclassified": False}
-        assert calls == [{"refresh": False}]  # no keychain read for a request without a session
+        assert calls == [{"refresh": False}]  # the status reads the cache only
     finally:
         server.close()

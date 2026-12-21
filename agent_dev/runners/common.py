@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import NamedTuple, Protocol
 
 from agent_dev.adapters.windows_launch import find_executable, windows_command
+from agent_dev.core.io import UnsafeFile, read_regular_file
 from agent_dev.core.models import AgentConfig, PipelineStep, Task
 from agent_dev.core.paths import AGENT_DEV_ROOT, PROJECT_ROOT
 
@@ -73,10 +74,20 @@ def resolve_project_path(path: str) -> Path:
     return candidate if candidate.is_absolute() else PROJECT_ROOT / candidate
 
 
-def read_optional_text(path: Path) -> str:
-    if not path.exists():
+ANSWER_LIMIT = 64 * 1024 * 1024  # as much as a CLI's stdout (process.STDOUT_LIMIT)
+
+
+def read_answer_file(path: Path, limit: int | None = None) -> str | None:
+    """The text a CLI wrote to its answer file, "" when it wrote none, or None when what is there is
+    not a regular file of at most ``limit`` bytes (a FIFO, a device, a link): never followed, never
+    waited on (T-157)."""
+    try:
+        data = read_regular_file(path, ANSWER_LIMIT if limit is None else limit)
+    except FileNotFoundError:
         return ""
-    return path.read_text(encoding="utf-8")
+    except (UnsafeFile, OSError):
+        return None
+    return data.decode("utf-8", "replace")
 
 
 def is_usage_limit_message(message: str) -> bool:

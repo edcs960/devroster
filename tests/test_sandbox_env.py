@@ -279,3 +279,26 @@ def test_a_large_folder_does_not_hide_the_next_one(tmp_path, monkeypatch):
 
 if sys.platform == "win32":  # pragma: no cover
     pytestmark = pytest.mark.skip("no isolation on Windows")
+
+
+def test_chrome_crash_reports_go_to_the_project_cache(tmp_path):
+    """T-127: a full Chromium stops at start-up when its crash report database cannot be made in the
+    home's config (read-only inside); the isolation points it at the project cache (Linux CI)."""
+    cache = str(tmp_path / "cache" / "k")
+    for platform in ("linux", "darwin"):
+        values, _ = E.environment(cache, {}, home=tmp_path / "home", network=False, platform=platform)
+        assert values["BREAKPAD_DUMP_LOCATION"] == str(Path(cache) / "chrome-crash")
+
+
+def test_a_command_value_in_the_isolation_s_own_tmp_is_not_protected_on_linux(tmp_path):
+    """Codex review of 4af5e68: on Linux /tmp and /dev/shm are the isolation's own, so a command's
+    value there never reaches the host and is not protected (that would bind the host's /tmp back
+    over the private one); on macOS /tmp is the host's and stays protected."""
+    cache = str(tmp_path / "cache" / "k")
+    elsewhere = "/opt/devroster-probe-npm"  # outside the home, /tmp and /dev/shm on either OS (not made)
+    env = {"BREAKPAD_DUMP_LOCATION": "/tmp", "XDG_CACHE_HOME": "/dev/shm/x", "npm_config_cache": elsewhere}
+    _, linux = E.environment(cache, env, home=tmp_path / "home", network=False, platform="linux")
+    assert os.path.realpath("/tmp") not in linux and "/tmp" not in linux and elsewhere in linux  # still protected
+    assert not any(p.startswith("/dev/shm") for p in linux)
+    _, darwin = E.environment(cache, env, home=tmp_path / "home", network=False, platform="darwin")
+    assert os.path.realpath("/tmp") in darwin

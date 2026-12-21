@@ -18,7 +18,7 @@ def collect_sources(project_root: Path, data_dir: Path, secrets: tuple[str, ...]
                 sources[f"data/{name}"] = redact(json.loads(path.read_text(encoding="utf-8")), secrets)
             except (ValueError, OSError):
                 raise DomainError(
-                    ErrorCode.INVALID_INPUT, "Invalid legacy metadata file."
+                    ErrorCode.INVALID_INPUT, "이전 버전 메타데이터 파일이 올바르지 않습니다."
                 ) from None
     output = project_root / "output"
     if output.exists():
@@ -40,7 +40,7 @@ def collect_sources(project_root: Path, data_dir: Path, secrets: tuple[str, ...]
                     sources[str(path.relative_to(project_root))] = redact(value, secrets)
                 except (ValueError, OSError):
                     raise DomainError(
-                        ErrorCode.INVALID_INPUT, "Invalid legacy run metadata."
+                        ErrorCode.INVALID_INPUT, "이전 버전 실행 메타데이터가 올바르지 않습니다."
                     ) from None
             elif path.suffix in {".md", ".png", ".json", ".html", ".zip"}:
                 sources[str(path.relative_to(project_root))] = {
@@ -49,7 +49,7 @@ def collect_sources(project_root: Path, data_dir: Path, secrets: tuple[str, ...]
                 }
     backlog = sources.get("data/backlog.json", {"tasks": []})
     if not isinstance(backlog, dict) or not isinstance(backlog.get("tasks"), list):
-        raise DomainError(ErrorCode.INVALID_INPUT, "Invalid backlog shape.")
+        raise DomainError(ErrorCode.INVALID_INPUT, "백로그 형식이 올바르지 않습니다.")
     validate_dag(backlog["tasks"])
     for task in backlog["tasks"]:
         parse_task_status(task.get("status", "ready"))
@@ -61,7 +61,7 @@ def projections(sources):
     for path, value in sources.items():
         if path.endswith("pipeline-state.json"):
             if not isinstance(value, dict) or not isinstance(value.get("phases", {}), dict):
-                raise DomainError(ErrorCode.INVALID_INPUT, "Invalid pipeline state shape.")
+                raise DomainError(ErrorCode.INVALID_INPUT, "파이프라인 상태 형식이 올바르지 않습니다.")
             task_id = value.get("task_id", "")
             for phase, metadata in value.get("phases", {}).items():
                 records[(path, "phase", phase)] = (task_id, metadata)
@@ -71,7 +71,7 @@ def projections(sources):
                 records[(path, "active_issue", "current")] = (task_id, value["active_issue"])
         elif path.endswith("events.jsonl"):
             if not isinstance(value, list):
-                raise DomainError(ErrorCode.INVALID_INPUT, "Invalid event stream shape.")
+                raise DomainError(ErrorCode.INVALID_INPUT, "이벤트 기록 형식이 올바르지 않습니다.")
             for index, event in enumerate(value):
                 records[(path, "event", str(index))] = (event.get("task_id", ""), event)
         elif isinstance(value, dict) and "artifact_digest" in value:
@@ -178,7 +178,7 @@ def import_sources(
     if dry_run:
         return report
     if repository is None:
-        raise DomainError(ErrorCode.INVALID_INPUT, "Repository required for actual import.")
+        raise DomainError(ErrorCode.INVALID_INPUT, "실제로 가져오려면 저장소를 지정하세요.")
     with repository.db.transaction() as connection:
         connection.execute(
             "INSERT OR IGNORE INTO projects VALUES('legacy','Legacy','Imported','draft',0,?)",
@@ -190,7 +190,7 @@ def import_sources(
             ).fetchone()
             if existing and existing[0] is not None:
                 raise DomainError(
-                    ErrorCode.POLICY_VIOLATION, "Legacy import conflicts with a planned task."
+                    ErrorCode.POLICY_VIOLATION, "이전 버전 가져오기가 계획된 작업과 겹칩니다."
                 )
             connection.execute(
                 "INSERT INTO tasks(id,project_id,title,priority,state,definition_json) VALUES(?,'legacy',?,?,?,?) "

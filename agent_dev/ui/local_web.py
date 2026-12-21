@@ -10,6 +10,7 @@ from importlib.resources import files
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
+from agent_dev.adapters import failure_log
 from agent_dev.domain.errors import DomainError, ErrorCode
 from agent_dev.domain.studio import StudioError
 from agent_dev.ui.local_server import LocalHTTPServer
@@ -44,6 +45,12 @@ class LocalWeb:
             }
             or path.startswith("/api/" + cls.prefix + "/")
         )
+
+    @classmethod
+    def _own_api(cls, path):
+        """T-182 D22: ``get``/``post`` take only this screen's own API paths, so a server that
+        hands it every path (the standalone ``make_server``) answers others with 404."""
+        return path.startswith("/api/") and cls.matches(path)
 
     def close(self):
         pass
@@ -104,6 +111,8 @@ class LocalWeb:
                     send(
                         handler, self.assets.joinpath(self.page + "." + suffix).read_bytes(), kind
                     )
+                elif not self._own_api(parsed.path):
+                    send(handler, {"error": "요청한 기능을 찾을 수 없습니다."}, status=404)
                 else:
                     result = self.get(parsed.path.rsplit("/", 1)[-1], query)
                     if isinstance(result, tuple):  # (bytes, media type[, download name])
@@ -112,6 +121,9 @@ class LocalWeb:
                     if parsed.path.endswith("/bootstrap"):
                         result = dict(result, token=self.token)
                     send(handler, result)
+                return
+            if handler.command == "POST" and not self._own_api(parsed.path):
+                send(handler, {"error": "요청한 기능을 찾을 수 없습니다."}, status=404)
                 return
             if handler.command != "POST" or not hmac.compare_digest(
                 handler.headers.get("X-Local-Token", ""), self.token
@@ -147,26 +159,26 @@ class LocalWeb:
             send(handler, {"error": str(exc)}, status=exc.status if exc.status in {403, 404, 409, 413} else 400)
         except (ValueError, TypeError, KeyError, AttributeError, RecursionError):
             send(handler, {"error": "입력 형식을 확인해주세요."}, status=400)
-        except sqlite3.Error:
+        except sqlite3.Error as exc:
             # A database failure must still answer; a dropped connection reaches the page as a
-            # bare "Failed to fetch". Details stay in the server log, not in the response.
-            logging.getLogger(__name__).exception("Database error while handling %s", urlsplit(handler.path).path)
+            # bare "Failed to fetch". Details stay in the server log (masked, T-107), not in the response.
+            failure_log.log(logging.getLogger(__name__), logging.ERROR, f"Database error while handling {urlsplit(handler.path).path}", exc, root=self.root)
             send(
                 handler,
                 {"error": "작업 데이터를 읽지 못했습니다. 앱을 다시 시작한 뒤 다시 시도하세요."},
                 status=503,
             )
-        except OSError:
+        except OSError as exc:
             # Same as above: the cause (e.g. a Windows sharing violation) goes to the log only, and
             # only the path — a query can carry an OAuth code or state.
-            logging.getLogger(__name__).exception("File error while handling %s", urlsplit(handler.path).path)
+            failure_log.log(logging.getLogger(__name__), logging.ERROR, f"File error while handling {urlsplit(handler.path).path}", exc, root=self.root)
             send(handler, {"error": "파일/서버 접근에 실패했습니다."}, status=503)
 
 
 def make_server(web, port=0):
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
-            if self.path == "/":
+            if urlsplit(self.path).path == "/":  # the gate's reading of the address (D22)
                 self.send_response(302)
                 self.send_header("Location", "/" + web.page)
                 self.end_headers()

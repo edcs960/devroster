@@ -1,5 +1,6 @@
 """Shared role authority. Role names never grant additional filesystem scope."""
 
+import os
 from fnmatch import fnmatchcase
 from pathlib import Path, PurePosixPath
 
@@ -34,7 +35,7 @@ ALIASES = {
 def role_id(value) -> str:
     value = ALIASES.get(value, value)
     if not isinstance(value, str) or not (is_custom(value) or value in ROLES):
-        raise DomainError(ErrorCode.INVALID_INPUT, "Unknown role_id: " + str(value))
+        raise DomainError(ErrorCode.INVALID_INPUT, "알 수 없는 role_id입니다(" + str(value)[:80] + "). 등록된 역할 ID를 쓰세요.")
     return value
 
 
@@ -260,27 +261,31 @@ def validate_changes(root, paths, role_policy, proposed=False, reverts=False):
         )
 
 
-def apply_structured(root, proposals, role_policy):
-    """Only bounded text replacements, validated as a complete batch before any write."""
+def apply_structured(root, proposals, role_policy, *, write):
+    """Only bounded text replacements, validated as a complete batch before any write.
+
+    ``write(root, relative, data)`` writes one file; the runtime passes one that never follows a
+    link on the way (``safe_write.write``, T-154): a folder checked here could be swapped for a
+    link before the write by anything else writing in the worktree."""
     if (
         role_policy.get("mode") != "structured"
         or not isinstance(proposals, list)
         or len(proposals) > 60
     ):
-        raise DomainError(ErrorCode.POLICY_VIOLATION, "Structured narrow-role edits required.")
+        raise DomainError(ErrorCode.POLICY_VIOLATION, "좁은 역할은 구조화 편집으로만 바꿀 수 있습니다.")
     prepared = []
     seen = set()
     for edit in proposals:
         if not isinstance(edit, dict) or set(edit) != {"path", "content"} or edit["path"] in seen:
-            raise DomainError(ErrorCode.INVALID_INPUT, "Invalid or duplicate structured edit.")
+            raise DomainError(ErrorCode.INVALID_INPUT, "구조화 편집이 올바르지 않거나 중복됩니다.")
         validate_changes(root, [edit["path"]], role_policy, proposed=True)
         if not isinstance(edit["content"], str) or len(edit["content"].encode()) > 1_000_000:
-            raise DomainError(ErrorCode.INVALID_INPUT, "Structured text exceeds limit.")
+            raise DomainError(ErrorCode.INVALID_INPUT, "구조화 글이 길이 한도를 넘었습니다.")
         seen.add(edit["path"])
         prepared.append((Path(root) / edit["path"], edit["content"]))
     for path, content in prepared:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(content, encoding="utf-8")
+        # The same line endings a text write gives on this system (CRLF on Windows), as before.
+        write(root, path.relative_to(root).as_posix(), content.replace("\n", os.linesep).encode("utf-8"))
     return [str(path.relative_to(root)) for path, _ in prepared]
 
 

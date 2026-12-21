@@ -10,6 +10,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from agent_dev.domain import design_criteria
+
 
 def attach(requirements, named) -> list[dict[str, Any]]:
     """Each acceptance criterion with the test named for it ("" when none)."""
@@ -27,6 +29,12 @@ def coverage(requirements):
     criteria = [c for r in requirements for c in r.get("acceptance", [])]
     unnamed = [c["id"] for c in criteria if not c.get("test")]
     return {"total": len(criteria), "named": len(criteria) - len(unnamed), "unnamed": unnamed}
+
+
+def design_requirement(texts) -> list[dict[str, Any]]:
+    """Design criteria frozen as texts, numbered ``DC-01`` ... by place (T-173), as one unnamed
+    requirement for ``attach``/``coverage``."""
+    return [{"id": "", "title": "설계 수용 기준", "acceptance": design_criteria.numbered(list(texts))}] if texts else []
 
 
 def grouped(named, requirement_ids):

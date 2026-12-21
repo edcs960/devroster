@@ -44,7 +44,7 @@ _LIBC_WAITID = _libc_waitid()
 
 def pin_check():
     """The waitid options to use; GroupPinUnavailable when pinning is impossible here."""
-    if hasattr(os, "waitid") and hasattr(os, "P_PID"):
+    if sys.platform != "win32" and hasattr(os, "waitid") and hasattr(os, "P_PID"):
         return os.WEXITED | os.WNOHANG | os.WNOWAIT
     if _LIBC_WAITID is not None:
         return _DARWIN_WAIT_OPTIONS
@@ -57,7 +57,9 @@ def _exited_pid(pid):
     WNOWAIT keeps the zombie, so the PID and its group cannot be reused while we hold it.
     """
     options = pin_check()
-    if hasattr(os, "waitid"):
+    # The platform/version test mirrors typeshed's os.waitid (pyright); hasattr decides at runtime.
+    if (sys.platform != "win32" and (sys.platform != "darwin" or sys.version_info >= (3, 13))
+            and hasattr(os, "waitid")):
         result = os.waitid(os.P_PID, pid, options)
         return 0 if result is None else result.si_pid
     assert _LIBC_WAITID is not None
@@ -92,6 +94,8 @@ def signal_owned_group(process, sig):
             exited = _exited_pid(process.pid)
         except ChildProcessError:
             return
+        if sys.platform == "win32":  # after the reaped checks: an exited child stays a no-op
+            raise GroupPinUnavailable(errno.ENOSYS, "process groups do not exist on Windows")
         try:
             os.killpg(process.pid, sig)
         except ProcessLookupError:

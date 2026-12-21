@@ -261,7 +261,7 @@ def test_rephrased_root_cause_does_not_reset_the_retry_budget(runtime):
     runner = Rephrasing()
     result = runtime.execute("DAG", "run", runner=runner)
     assert result["state"] == "blocked"
-    assert "retry budget" in result["reason"]
+    assert "재시도 횟수를 모두 썼습니다" in result["reason"]
     # One reentry (default max_reentries=1), then the second identical report blocks.
     assert runner.calls.count(("developer",)) == 2
     assert runner.reports == 2
@@ -285,7 +285,7 @@ def test_a_new_issue_type_word_does_not_reset_the_retry_budget(runtime):
     prepare(runtime, graph())
     runner = Renaming()
     result = runtime.execute("DAG", "run", runner=runner)
-    assert result["state"] == "blocked" and "retry budget" in result["reason"]
+    assert result["state"] == "blocked" and "재시도 횟수를 모두 썼습니다" in result["reason"]
     assert runner.calls.count(("developer",)) == 2 and runner.reports == 2
 
 
@@ -337,6 +337,37 @@ def test_merged_session_answer_is_repaired_in_the_same_conversation(runtime):
     ]
     planner = next(u for u in usage if u["phase_id"] == "planner")
     assert planner["usage"]["input_tokens"] == 10  # session 7 + repair 3
+
+
+def test_a_session_format_repair_names_no_skill_folder(runtime):
+    """T-152 (ADR 0014 decision 7): the session asked for its nodes' skills; the format repair in
+    the same conversation is a new request without skill entries, so its CLI call opens none."""
+    from t75_skill_fixture import write_skills
+
+    from agent_dev.adapters.cli_runner import skill_entries
+    from agent_dev.domain.contracts import PhaseResult
+
+    contexts = []
+
+    class Recording(SessionRunner):
+        """Merging, but tells the repair by its top-level key: skill text may mention the word."""
+
+        def execute(self, request):
+            if "architect" not in request.node_ids:
+                return super().execute(request)
+            contexts.append(request.context)
+            if "format_repair" not in json.loads(request.context):
+                merged = '```json\n{"handoff_status":"pass","planner":{},"architect":{}}\n```'
+                return PhaseResult(merged, "fake", {"input_tokens": 7}, resume_session="fake:session-1")
+            return PhaseResult(super().execute(request).output, "fake", {"input_tokens": 3})
+
+    write_skills(runtime.project_root)
+    prepare(runtime, graph())
+    runtime.execute("DAG", "run", runner=Recording())
+    assert len(contexts) >= 2
+    session, repair = contexts[0], contexts[1]
+    assert "format_repair" in json.loads(repair)
+    assert skill_entries(session) and skill_entries(repair) == set()
 
 
 def test_failed_repair_falls_back_and_keeps_the_session_usage(runtime):

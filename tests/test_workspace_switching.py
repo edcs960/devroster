@@ -4,9 +4,11 @@ import json
 import threading
 from contextlib import contextmanager
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
+from conftest import browser_timeout
+from launch_client import ADDRESS, key_of, redeem
 from test_project_setup import config, request
 
 from agent_dev.adapters.project_setup import ProjectSetup
@@ -55,7 +57,10 @@ def test_switch_separates_data_and_reuses_sessions(tmp_path, monkeypatch, factor
         destination = urlsplit(opened["url"])
         beta = f"{destination.scheme}://{destination.netloc}"
         assert destination.hostname == "127.0.0.1"
-        assert destination.path == "/agent"
+        # T-182 D6: a one-time start address of that listener; the key works there once.
+        assert destination.path == "/launch" and parse_qs(destination.query)["next"] == ["/agent"]
+        assert ADDRESS.search(opened["url"][len(beta) :]) and redeem(opened["url"])[2]["next"] == "/agent"
+        assert redeem(opened["url"])[0] == 403
         assert beta != base
         assert decode(beta, "/api/setup/bootstrap")[1]["settings"]["name"] == "Beta"
         assert decode(base, "/api/setup/bootstrap")[1]["settings"]["name"] == "Alpha"
@@ -69,15 +74,13 @@ def test_switch_separates_data_and_reuses_sessions(tmp_path, monkeypatch, factor
         assert [p["title"] for p in decode(beta, "/api/studio/bootstrap")[1]["projects"]] == [
             "Only Beta"
         ]
-        assert (
-            decode(base, "/api/setup/project-open", {"root": str(b)}, token)[1]["url"]
-            == opened["url"]
-        )
+        again = decode(base, "/api/setup/project-open", {"root": str(b)}, token)[1]["url"]
+        assert again.startswith(beta + "/launch?") and key_of(again) != key_of(opened["url"])  # same server, new key
+        assert redeem(again)[0] == 200
         beta_token = decode(beta, "/api/setup/projects")[1]["token"]
-        assert (
-            decode(beta, "/api/setup/project-open", {"root": str(a)}, beta_token)[1]["url"]
-            == base + "/agent"
-        )
+        back = decode(beta, "/api/setup/project-open", {"root": str(a)}, beta_token)[1]["url"]
+        assert back.startswith(base + "/launch?") and parse_qs(urlsplit(back).query)["next"] == ["/agent"]
+        assert redeem(back)[1]["Set-Cookie"].startswith(f"devroster_session_{server.server_port}=")
         assert remembered_root() == a
         assert len(server.studio.workspace_sessions.children) == 1
         assert decode(beta, "/api/setup/project-open", {"root": str(a)}, token)[0] == 403
@@ -114,6 +117,48 @@ def test_registry_legacy_atomic_dedup_missing_and_invalid(tmp_path, monkeypatch)
     assert not b.exists()
 
 
+def test_project_list_errors_are_korean_and_keep_the_cause_out_of_the_row(tmp_path, monkeypatch, caplog):
+    import sqlite3
+    from types import SimpleNamespace
+
+    from agent_dev.adapters import failure_log
+    from agent_dev.adapters.workspace_registry import configuration_for
+    from agent_dev.ui import setup_web
+
+    monkeypatch.setenv("DEVROSTER_HOME", str(tmp_path / "app"))
+    a, b, gone = tmp_path / "a", tmp_path / "b", tmp_path / "gone"
+    for folder in (a, b, gone):
+        folder.mkdir()
+    register_root(b)
+    register_root(gone)
+    gone.rmdir()
+    real = ProjectSetup.read
+
+    def read(self):
+        if Path(self.root).name == "b":
+            raise sqlite3.OperationalError("no such table: secret_internal_table")
+        return real(self)
+
+    monkeypatch.setattr(ProjectSetup, "read", read)
+    seen = []
+    real_registered = failure_log.registered
+    monkeypatch.setattr(failure_log, "registered", lambda root: seen.append(root) or real_registered(root))
+    rows = {row["root"]: row for row in project_list(a)["projects"]}
+    assert rows[str(gone)]["error"] == "폴더가 없거나 이동되었습니다. 폴더를 원래 자리로 옮기거나 목록에서 지우세요."
+    assert rows[str(b)]["error"] == (
+        "프로젝트 설정을 읽지 못했습니다: 작업 데이터를 읽지 못했습니다. 앱을 다시 시작한 뒤에도 같으면 서버 로그를 확인하세요."
+    )
+    assert "secret_internal_table" not in json.dumps(rows) and "secret_internal_table" in caplog.text
+    # The log is masked with the values of the folder the settings came from (a legacy engine's
+    # configuration folder is not its source folder).
+    assert seen[-1] == str(ProjectSetup(configuration_for(str(b.resolve()))).config)
+    monkeypatch.setattr(setup_web, "settings_target", lambda web, root: (_ for _ in ()).throw(OSError(13, "denied")))
+    shown = setup_web.settings_projects(SimpleNamespace(root=a))["projects"]
+    row = next(row for row in shown if row["root"] == str(a.resolve()))
+    assert row["error"] == "프로젝트 설정을 읽지 못했습니다: 권한이 없어 열 수 없습니다. 폴더 접근 권한을 확인하세요."
+    assert seen[-1] == row["configuration_root"]
+
+
 def test_new_project_save_registers_and_unprepared_open_goes_to_setup(tmp_path, monkeypatch):
     monkeypatch.setenv("DEVROSTER_HOME", str(tmp_path / "app"))
     a, b = tmp_path / "a", tmp_path / "new"
@@ -135,9 +180,8 @@ def test_new_project_save_registers_and_unprepared_open_goes_to_setup(tmp_path, 
         blank = tmp_path / "blank"
         blank.mkdir()
         decode(base, "/api/setup/project-register", {"root": str(blank)}, token)
-        assert decode(base, "/api/setup/project-open", {"root": str(blank)}, token)[1][
-            "url"
-        ].endswith("/setup")
+        blank_url = decode(base, "/api/setup/project-open", {"root": str(blank)}, token)[1]["url"]
+        assert parse_qs(urlsplit(blank_url).query)["next"] == ["/setup"]
         assert not (blank / ".agent-dev").exists()
 
 
@@ -166,7 +210,7 @@ def test_workspace_picker_browser(tmp_path, monkeypatch):
             capture_output=True,
             check=False,
             text=True, encoding="utf-8", errors="replace",
-            timeout=100,
+            timeout=browser_timeout(100),
         )
         assert result.returncode == 0, result.stdout + result.stderr
 
@@ -235,3 +279,33 @@ def test_concurrent_registration_and_failed_start_leave_current_intact(tmp_path,
             manager.open(str(folders[1]), folders[0])
         assert list(manager.servers.values()) == [server]
         assert decode(base, "/api/setup/bootstrap")[0] == 200
+
+
+def test_a_legacy_project_row_error_is_masked_with_its_configuration_folder(tmp_path, monkeypatch):
+    # The log of a failed row is masked with the values of the folder its settings come from:
+    # for a legacy engine that is the engine folder, not the registered source folder.
+    from agent_dev.adapters import failure_log
+    from agent_dev.core import paths
+
+    root, current = tmp_path / "legacy", tmp_path / "current"
+    engine = root / "engine"
+    (engine / "config").mkdir(parents=True)
+    current.mkdir()
+    (engine / "config/runtime.json").write_text(json.dumps({"system_name": "Legacy"}), encoding="utf-8")
+    monkeypatch.setattr(paths, "AGENT_DEV_ROOT", engine)
+    monkeypatch.setattr(paths, "PROJECT_ROOT", root)
+    monkeypatch.setenv("DEVROSTER_HOME", str(tmp_path / "app"))
+    register_root(engine)
+    real = ProjectSetup.read
+
+    def read(self):
+        if Path(self.config) == engine:
+            raise OSError(5, "boom")
+        return real(self)
+
+    monkeypatch.setattr(ProjectSetup, "read", read)
+    seen = []
+    monkeypatch.setattr(failure_log, "registered", lambda where: seen.append(where) or ())
+    rows = {row["root"]: row for row in project_list(current)["projects"]}
+    assert rows[str(root)]["error"].startswith("프로젝트 설정을 읽지 못했습니다: ")
+    assert seen == [str(engine)]

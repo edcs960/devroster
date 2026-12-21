@@ -4,7 +4,7 @@ import json
 from datetime import UTC
 from pathlib import Path
 
-from agent_dev.adapters import skill_lock, skill_references
+from agent_dev.adapters import retry_inputs, skill_lock, skill_references
 from agent_dev.adapters.ai_rules import (
     MAX_PROMPT_SKILL_BYTES,
     PROJECT_SKILLS_RULE,
@@ -15,11 +15,12 @@ from agent_dev.adapters.skill_store import SKILLS_RULE, SKILLS_RULE_V2, prompt_s
 from agent_dev.adapters.state.sqlite.store import identifier
 from agent_dev.adapters.wiki_knowledge import prompt_items
 from agent_dev.core.io import replace_file
-from agent_dev.domain import output_language, prompt_cache
+from agent_dev.domain import design_criteria, honeytoken, output_language, prompt_cache
 from agent_dev.domain.content import content_digest, cut, redact
 from agent_dev.domain.errors import DomainError, ErrorCode
-from agent_dev.domain.failure_repeat import REPEAT_NOTE
+from agent_dev.domain.failure_repeat import REPEAT_NOTE, note_retry
 from agent_dev.domain.findings import ISSUE_TYPE_RULE
+from agent_dev.domain.resume_note import human_retry, timeline
 
 BUILTIN_SKILLS_RULE = (
     "builtin_skills are DevRoster's procedures for this role. Apply one when the task matches its "
@@ -67,6 +68,8 @@ SESSION_NODE_KEYS = {
     "approved_screen_designs_untrusted",
     "design_comparison_rule",
     "repeat_failure_note",
+    "repeat_failure_history_untrusted",
+    "resume_note_untrusted",
 }
 
 
@@ -96,7 +99,7 @@ class FilesystemArtifacts:
             or "/" in system
             or ".." in system
         ):
-            raise DomainError(ErrorCode.POLICY_VIOLATION, "Artifact scope escapes project.")
+            raise DomainError(ErrorCode.POLICY_VIOLATION, "산출물 범위가 프로젝트 밖을 가리킵니다.")
         path.mkdir(parents=True, exist_ok=True)
         return path
 
@@ -115,9 +118,9 @@ class FilesystemArtifacts:
 
     def _write(self, task_id, phase_id, attempt_id, content, kind):
         if Path(phase_id).name != phase_id or phase_id in {".", ".."}:
-            raise DomainError(ErrorCode.POLICY_VIOLATION, "Invalid phase artifact path.")
+            raise DomainError(ErrorCode.POLICY_VIOLATION, "단계 산출물 경로가 올바르지 않습니다.")
         if Path(attempt_id).name != attempt_id or attempt_id in {".", ".."}:
-            raise DomainError(ErrorCode.POLICY_VIOLATION, "Invalid attempt artifact path.")
+            raise DomainError(ErrorCode.POLICY_VIOLATION, "실행 시도 산출물 경로가 올바르지 않습니다.")
         safe = redact(content, self.repository.secrets)
         suffix = {
             "phase_prompt": "-prompt",
@@ -128,7 +131,7 @@ class FilesystemArtifacts:
             self.directory(task_id) / "attempts" / attempt_id / f"{phase_id}{suffix}.md"
         ).resolve()
         if not path.is_relative_to(self.root):
-            raise DomainError(ErrorCode.POLICY_VIOLATION, "Artifact path escaped output root.")
+            raise DomainError(ErrorCode.POLICY_VIOLATION, "산출물 경로가 출력 폴더 밖을 가리킵니다.")
         payload = safe.encode()
         task = self.repository.task(task_id)
         with self.repository.db.transaction() as connection:
@@ -142,7 +145,7 @@ class FilesystemArtifacts:
                 or attempt["state"] != "running"
             ):
                 raise DomainError(
-                    ErrorCode.POLICY_VIOLATION, "Artifact requires its running owner attempt."
+                    ErrorCode.POLICY_VIOLATION, "산출물은 그것을 만든 실행 중 시도만 기록할 수 있습니다."
                 )
             grant = connection.execute(
                 "SELECT * FROM leases WHERE resource=?", (attempt["lease_resource"],)
@@ -152,9 +155,9 @@ class FilesystemArtifacts:
                 or grant["token"] != attempt["lease_token"]
                 or grant["expires_at"] <= self.repository.clock()
             ):
-                raise DomainError(ErrorCode.LEASE_CONFLICT, "Artifact attempt lost its lease.")
+                raise DomainError(ErrorCode.LEASE_CONFLICT, "산출물을 기록하던 실행 시도가 작업 점유를 잃었습니다.")
             if path.exists():
-                raise DomainError(ErrorCode.POLICY_VIOLATION, "Attempt evidence is immutable.")
+                raise DomainError(ErrorCode.POLICY_VIOLATION, "실행 시도의 근거는 바꿀 수 없습니다.")
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(payload)
             path.chmod(0o600)
@@ -184,28 +187,33 @@ class FilesystemArtifacts:
                 or not relative.startswith(prefix + "/")
                 or ".." in Path(relative).parts
             ):
-                raise DomainError(ErrorCode.POLICY_VIOLATION, "Invalid canonical output filename.")
+                raise DomainError(ErrorCode.POLICY_VIOLATION, "정식 출력 파일 이름이 올바르지 않습니다.")
             canonical = (self.directory(task_id) / relative).resolve()
             if not canonical.is_relative_to(self.root):
-                raise DomainError(ErrorCode.POLICY_VIOLATION, "Canonical path escaped output root.")
+                raise DomainError(ErrorCode.POLICY_VIOLATION, "정식 출력 경로가 출력 폴더 밖을 가리킵니다.")
             canonical.parent.mkdir(parents=True, exist_ok=True)
             temporary = canonical.with_suffix(".tmp")
             temporary.write_bytes(payload)
             replace_file(temporary, canonical)
         return str(path)
 
+    def note_retry(self, task_id, nodes) -> bool:
+        """This generation is the "another approach" retry or a person's note retry (T-176) and it
+        starts at one of ``nodes``: a fresh conversation (T-169)."""
+        latest, generation = _latest_reentry(self.repository, task_id), self.repository.generation(task_id)
+        human = human_retry(latest, generation, nodes) and retry_inputs.live(self.repository, task_id, latest)
+        return note_retry(latest, generation, nodes) or human
+
     def _repeat_note(self, task_id, phase_id):
         """The fixed "another approach" note (T-45), only for the node this retry starts from
         and only in the generation that retry made; never for the nodes after it."""
-        latest = _latest_reentry(self.repository, task_id)
-        if (latest.get("repeat_note") and latest.get("generation") == self.repository.generation(task_id)
-                and (latest.get("phases") or [""])[0] == phase_id):  # fmt: skip
-            return REPEAT_NOTE
-        return ""
+        latest, generation = _latest_reentry(self.repository, task_id), self.repository.generation(task_id)
+        return REPEAT_NOTE if note_retry(latest, generation, [phase_id]) else ""
 
     def context(self, task_id: str, phase_id: str) -> str:
         snapshot = self.repository.snapshot(task_id)
         resolved = snapshot["resolved"]
+        registered = honeytoken.registered_only(tuple(self.repository.secrets))  # no decoy forms
         rows = self.repository.db.rows(
             "SELECT a.path,a.digest,p.phase_id,p.generation FROM artifacts a LEFT JOIN phase_attempts p ON p.id=a.attempt_id "
             "WHERE a.task_id=? AND a.kind IN ('phase_output','checkpoint') ORDER BY a.created_at DESC LIMIT 8",
@@ -222,10 +230,10 @@ class FilesystemArtifacts:
                 continue
             path = (self.root / row["path"]).resolve()
             if not path.is_relative_to(self.root) or not path.is_file():
-                raise DomainError(ErrorCode.POLICY_VIOLATION, "Evidence path unavailable.")
+                raise DomainError(ErrorCode.POLICY_VIOLATION, "근거 파일 경로를 쓸 수 없습니다.")
             content = path.read_bytes()
             if content_digest(content) != row["digest"]:
-                raise DomainError(ErrorCode.POLICY_VIOLATION, "Evidence digest mismatch.")
+                raise DomainError(ErrorCode.POLICY_VIOLATION, "근거 파일의 해시가 기록과 다릅니다.")
             previous.append(
                 {
                     "source": row["path"],
@@ -259,7 +267,8 @@ class FilesystemArtifacts:
                 "task": self.repository.task(task_id).definition,
                 "snapshot_digest": snapshot["digest"],
                 "phase_id": phase_id,
-                "approved_design": resolved.get("design", ""),
+                # T-192: a value registered after the snapshot is masked here (decoy forms are not).
+                "approved_design": design_criteria.shown(design, registered) if isinstance(design := resolved.get("design", ""), str) else design,
                 "design_reference_bundles_untrusted": [
                     row
                     for row in resolved.get("design_reference_bundles", [])
@@ -301,6 +310,7 @@ class FilesystemArtifacts:
         note = self._repeat_note(task_id, phase_id)
         if note:
             payload["repeat_failure_note"] = note
+        payload.update(retry_inputs.sections(self.repository, task_id, phase_id))  # a note, earlier tries (T-176)
         delivery = resolved.get("approved_design_delivery", {}).get("nodes", {}).get(phase_id)
         if delivery:
             # Approved screen designs (T-28 2/4): checked again and copied fresh for this node.
@@ -342,16 +352,26 @@ class FilesystemArtifacts:
                 "경로 미설정을 issue로 보고하지 말고 handoff_status는 pass로 둔다."
             )
         if kind == "tests":
-            criteria = self.acceptance_criteria(task_id)
+            criteria = self.acceptance_criteria(task_id, resolved)
             if criteria:
                 # Test Automation names the test behind each criterion; DevRoster links them to
-                # the requirements once verification passes.
+                # the requirements once verification passes. Design criteria (T-173) have no colon.
+                sample = "REQ-001:AC-01" if ":" in criteria[0]["id"] else "DC-01"
                 payload["acceptance_criteria"] = criteria
+                if sample == "DC-01" and (omitted := resolved.get("design_criteria_omitted")):
+                    payload["acceptance_criteria_omitted"] = (
+                        f"수용 기준 {len(criteria) + omitted}개 중 앞 {len(criteria)}개만 넣었습니다. "
+                        f"나머지 {omitted}개는 설계 원문을 보세요."
+                    )
                 payload["criteria_tests_rule"] = (
                     '수정안 JSON 블록({"edits": [...]})에 수용 기준별 테스트를 '
-                    '"criteria_tests": {"REQ-001:AC-01": "tests/파일.py::테스트이름"} 형식으로 함께 적는다. '
+                    f'"criteria_tests": {{"{sample}": "tests/파일.py::테스트이름"}} 형식으로 함께 적는다. '
                     "실제로 그 기준을 검사하는 테스트만 적는다. Harness Control JSON에는 넣지 않는다."
                 )
+                if sample == "DC-01":  # the role instruction's example is the handoff's REQ-001:AC-01
+                    payload["criteria_tests_rule"] += (
+                        " 키는 역할 지침의 REQ-001:AC-01 예시가 아니라 acceptance_criteria의 ID(DC-01 …)를 그대로 쓴다."
+                    )
         # Skills a resume chose to continue without (T-113 U3; locked snapshots only).
         gone = skill_lock.excluded(self.repository.db, resolved, task_id)
         skills = [s for s in prompt_skills(resolved, phase_id) if "catalog:" + s["name"] not in gone]
@@ -385,8 +405,9 @@ class FilesystemArtifacts:
                 payload["wiki_check_rule"] = WIKI_CHECK_RULE
         return json.dumps(prompt_cache.stable_first(payload), ensure_ascii=False)
 
-    def acceptance_criteria(self, task_id: str) -> list:
-        """Criterion IDs and text of the requirements this task implements (Studio handoff)."""
+    def acceptance_criteria(self, task_id: str, resolved=None) -> list:
+        """Criterion IDs and text of the requirements this task implements (Studio handoff);
+        otherwise the design criteria frozen in the snapshot (``DC-01`` ..., T-173)."""
         task = self.repository.task(task_id)
         wanted = set(task.definition.get("requirement_ids", []))
         rows = self.repository.db.rows(
@@ -404,6 +425,11 @@ class FilesystemArtifacts:
                 requirement.get("criteria_ids", []), requirement.get("acceptance", []), strict=False
             ):
                 criteria.append({"id": cid, "text": cut(str(text), 300, self.repository.secrets)})
+        if not criteria and resolved:
+            criteria = [
+                {"id": c["id"], "text": cut(str(c["text"]), 300, self.repository.secrets)}
+                for c in design_criteria.frozen(resolved, honeytoken.registered_only(tuple(self.repository.secrets)))
+            ]
         return criteria[:100]
 
     def session_context(self, task_id: str, session_id: str, node_ids) -> str:
@@ -472,10 +498,13 @@ class FilesystemArtifacts:
     def checkpoint(self, task_id, lease, reason="manual"):
         task = self.repository.task(task_id)
         directory = self.directory(task_id)
-        events = self.repository.db.rows(
-            "SELECT kind,payload_json FROM events WHERE aggregate_id=? ORDER BY version DESC LIMIT 10",
-            (task_id,),
-        )
+        events = [  # a person's note only as its length: this goes on to the next step (T-176)
+            dict(row, payload_json=json.dumps(timeline(row["kind"], json.loads(row["payload_json"]), for_ai=True), ensure_ascii=False, sort_keys=True))
+            if row["kind"] == "ResumeNoteApplied" else row
+            for row in self.repository.db.rows(
+                "SELECT kind,payload_json FROM events WHERE aggregate_id=? ORDER BY version DESC LIMIT 10", (task_id,)
+            )
+        ]  # fmt: skip
         status = (
             "done"
             if task.state.value in {"completed", "cancelled"}
@@ -562,7 +591,7 @@ class FilesystemArtifacts:
         relative = Path("checkpoints") / (stamp + "-" + identifier()[:8] + "-checkpoint.md")
         path = (directory / relative).resolve()
         if not path.is_relative_to(self.root):
-            raise DomainError(ErrorCode.POLICY_VIOLATION, "Checkpoint path escaped output root.")
+            raise DomainError(ErrorCode.POLICY_VIOLATION, "체크포인트 경로가 출력 폴더 밖을 가리킵니다.")
         with self.repository.db.transaction() as sql:
             self.repository._task_lease(task_id, lease)
             self.repository.assert_lease(sql, lease)
@@ -590,7 +619,7 @@ class FilesystemArtifacts:
             latest = (directory / "latest-checkpoint.md").resolve()
             if not latest.is_relative_to(self.root):
                 raise DomainError(
-                    ErrorCode.POLICY_VIOLATION, "Checkpoint pointer escaped output root."
+                    ErrorCode.POLICY_VIOLATION, "체크포인트 포인터가 출력 폴더 밖을 가리킵니다."
                 )
             previous = latest.read_bytes() if latest.exists() else None
             # Keep the previous pointer only when it is not already a recorded checkpoint.

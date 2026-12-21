@@ -29,7 +29,7 @@ def alive(pid):
         return len(ownership._mac_info(ownership._mac_library(), pid, 3, 136)) == 136
     try:
         return Path(f"/proc/{pid}/stat").read_text(encoding="utf-8").split(") ")[1][0] != "Z"
-    except FileNotFoundError:
+    except (FileNotFoundError, ProcessLookupError):  # gone, or reaped between open and read
         return False
 
 

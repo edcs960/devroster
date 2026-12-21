@@ -26,7 +26,7 @@ import uuid
 from pathlib import Path
 from typing import NoReturn
 
-from agent_dev.adapters import storage_registry
+from agent_dev.adapters import failure_log, storage_registry
 from agent_dev.adapters.project_setup import atomic_json, private_directory
 from agent_dev.adapters.workspace import configuration_root, metadata
 from agent_dev.adapters.workspace_locator import workspace_locations
@@ -945,7 +945,12 @@ def _discard_install(record):
 
 
 def _fail(record, error):
-    _state(record, "failed", error=type(error).__name__ + ": " + str(error)[:300])
+    """Record the failure as the user's sentence; a standard exception's cause goes to the log
+    masked (its text holds paths)."""
+    text = failure_log.public_text(
+        error, subject="저장 위치 이동", what="storage migration failed", root=record.get("source_root")
+    )
+    _state(record, "failed", error=text)
 
 
 def _mapping_ready(record):

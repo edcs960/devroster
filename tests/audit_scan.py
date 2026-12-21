@@ -12,7 +12,7 @@ literal ``super().__init__`` message is checked instead).
 from __future__ import annotations
 
 import ast
-import io
+import importlib.util
 import json
 import re
 import tokenize
@@ -171,6 +171,15 @@ def _constants(tree) -> dict[str, str]:
     return values
 
 
+def message_texts(node, constants) -> list[str]:
+    """Every literal text a message expression can take: both branches of `a if c else b`
+    (T-107), each read by message_text."""
+    if isinstance(node, ast.IfExp):
+        return message_texts(node.body, constants) + message_texts(node.orelse, constants)
+    text = message_text(node, constants)
+    return [] if text is None else [text]
+
+
 def message_text(node, constants) -> str | None:
     """The literal text of a message expression: string, f-string (placeholders as {}), `+`
     joins (non-literal parts as {}) and module string constants. None when nothing is literal."""
@@ -286,22 +295,30 @@ def error_classes(trees: dict, bound) -> dict[tuple[str, str], tuple[int | None,
     return classes
 
 
-def helper_functions(trees: dict, bound, classes) -> set[tuple[str, str]]:
-    """Module functions whose first parameter is `message` and that raise an error class: the
-    `invalid(message)` / `denied(message)` helpers. Unrelated same-named functions do not count."""
-    found = set()
+def helper_functions(trees: dict, bound, classes) -> dict[tuple[str, str], set[tuple[int | None, str]]]:
+    """Module functions that hand one of their parameters straight to an error class as its
+    message and raise or return that error: `invalid(message)`, `_require(fact, code, message)`,
+    `_error(code, message)` (T-107). Maps the function to every such parameter's (position,
+    name), so call sites are read at each place. A parameter that only shares a name with a message (an
+    input text, a commit message) does not make a helper: it must reach the message slot."""
+    found = {}
     for path, tree in trees.items():
         for node in tree.body:
-            if not isinstance(node, ast.FunctionDef) or not node.args.args or node.args.args[0].arg != "message":
+            if not isinstance(node, ast.FunctionDef):
                 continue
+            positional = [a.arg for a in node.args.posonlyargs + node.args.args]
+            keyword_only = [a.arg for a in node.args.kwonlyargs]
             for inner in ast.walk(node):
-                if (
-                    isinstance(inner, ast.Raise)
-                    and isinstance(inner.exc, ast.Call)
-                    and isinstance(inner.exc.func, ast.Name)
-                    and bound[path].get(inner.exc.func.id) in classes
-                ):
-                    found.add((path, node.name))
+                call = inner.exc if isinstance(inner, ast.Raise) else inner.value if isinstance(inner, ast.Return) else None
+                if not (isinstance(call, ast.Call) and isinstance(call.func, ast.Name)):
+                    continue
+                target = bound[path].get(call.func.id)
+                if target not in classes:
+                    continue
+                expression = _argument(call, *classes[target][:2])
+                if isinstance(expression, ast.Name) and expression.id in positional + keyword_only:
+                    name = expression.id
+                    found.setdefault((path, node.name), set()).add((positional.index(name) if name in positional else None, name))
     return found
 
 
@@ -328,7 +345,8 @@ def english_messages(sources: dict[str, str]) -> list[tuple[str, str, str]]:
             if target in classes:
                 _collect(found, path, target[1], node, *classes[target][:2], constants)
             elif target in helpers:
-                _collect(found, path, target[1], node, 0, "message", constants)
+                for place in sorted(helpers[target], key=str):
+                    _collect(found, path, target[1], node, *place, constants)
     return found
 
 
@@ -336,58 +354,24 @@ def _collect(found, path, name, call, position, keyword, constants):
     if position is None and keyword is None:
         return
     expression = _argument(call, position, keyword)
-    text = message_text(expression, constants) if expression is not None else None
-    if text is not None and is_english(text):
-        found.append((path, name, normalize(text)))
+    for text in message_texts(expression, constants) if expression is not None else []:
+        if is_english(text):
+            found.append((path, name, normalize(text)))
 
 
-# pyright trims the comment with JavaScript's trimStart, which also removes U+FEFF; Python's \s
-# does not match it, so it is listed here and any comment holding it is refused outright.
-_PYRIGHT_COMMENT = re.compile(r"#[\s\ufeff]*pyright[\s\ufeff]*:[\s\ufeff]*([A-Za-z]*)")
-_TYPE_IGNORE = re.compile(r"#\s*type\s*:\s*ignore\b")
+def _gate():
+    """scripts/pyright_baseline.py, which owns the suppression scanners (T-41 stage 2): the gate
+    refuses the same comments when run on its own, so the rules live in one place."""
+    spec = importlib.util.spec_from_file_location("pyright_baseline_gate", ROOT / "scripts" / "pyright_baseline.py")
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
-def type_suppressions(source: str) -> list[tuple[str, int, str, str]]:
-    """Type-check suppression comments (T-41) as (kind, line, code before the comment, comment).
-
-    Kinds: ``ignore`` = a ``# type: ignore`` or ``# pyright: ignore`` at the end of a code line;
-    ``config`` = any other ``# pyright:`` comment (basic, strict, standard, report...=), which
-    changes the checking of the whole file wherever it stands; ``file`` = a ``# type: ignore``
-    on a line of its own (before the first statement it turns checking off for the whole file;
-    it is refused anywhere, which is stricter than pyright); ``hidden`` = a comment holding
-    U+FEFF, an invisible character pyright skips. Only comment tokens are read, so the same
-    words inside strings are not counted. The code is read from the token's own physical line
-    (``str.splitlines`` also breaks at form feeds and the like and would shift the lines).
-    """
-    found = []
-    for token in tokenize.generate_tokens(io.StringIO(source).readline):
-        if token.type != tokenize.COMMENT:
-            continue
-        row, column = token.start
-        physical = token.line.rstrip("\r\n").split("\n")[-1]
-        code = physical[:column].strip()
-        if "\ufeff" in token.string:
-            found.append(("hidden", row, code, token.string.strip()))
-        for match in _PYRIGHT_COMMENT.finditer(token.string):
-            kind = "ignore" if match.group(1) == "ignore" and code else "config"
-            found.append((kind, row, code, token.string.strip()))
-        for _ in _TYPE_IGNORE.finditer(token.string):
-            found.append(("ignore" if code else "file", row, code, token.string.strip()))
-    return found
-
-
-def no_type_check_uses(source: str) -> list[int]:
-    """Lines naming ``no_type_check`` (``@typing.no_type_check``, an import of it, an alias):
-    pyright reports nothing inside such a function, with no comment to count (T-41)."""
-    found = []
-    for node in ast.walk(ast.parse(source)):
-        if (
-            (isinstance(node, ast.Name) and node.id == "no_type_check")
-            or (isinstance(node, ast.Attribute) and node.attr == "no_type_check")
-            or (isinstance(node, ast.alias) and node.name.split(".")[-1] == "no_type_check")
-        ):
-            found.append(node.lineno)
-    return sorted(set(found))
+_GATE = _gate()
+type_suppressions = _GATE.type_suppressions
+no_type_check_uses = _GATE.no_type_check_uses
 
 
 # ---- imports inside functions (T-97) ---------------------------------------------------------

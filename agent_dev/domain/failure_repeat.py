@@ -7,13 +7,20 @@ hashed. When the same failure comes back ``limit`` times in a row, or the work f
 change between two failures, the next retry gets one fixed note asking for another approach;
 after that the task stops for a person. Rules only: no model is asked (D-34). Only hashes are
 kept, never the output itself. Nothing here raises an approved limit: it only stops earlier.
+
+T-200: the key is computed from the command's own output (masked) before DevRoster adds its
+isolation lines and hints, and whether that output was cut comes from the collection itself.
+Rows without such a basis (older rows, T-107's fixed English texts) are measured as before.
 """
 
 from __future__ import annotations
 
 import json
 import re
+from collections.abc import Collection
 from pathlib import Path
+from typing import Any
+from urllib.parse import unquote
 
 from agent_dev.domain.content import digest
 
@@ -22,7 +29,9 @@ LINES = 400  # the last normalized lines (the whole kept tail in practice): prog
 LINE_WIDTH = 500
 REPEAT_NOTE = (
     "같은 실패 반복, 다른 접근 시도: 직전 수정 뒤에도 같은 검증 실패가 다시 나왔거나 작업 폴더가 "
-    "바뀌지 않았습니다. 같은 방법을 되풀이하지 말고 실패 원인을 처음부터 다시 확인해 다른 방법으로 고치세요."
+    "바뀌지 않았습니다. 같은 방법을 되풀이하지 말고 실패 원인을 처음부터 다시 확인해 다른 방법으로 고치세요. "
+    "그래도 고치지 못하면 Harness Control의 summary에 '막힌 이유:', '시도한 것:', '다른 방법 후보:' 세 줄을 "
+    "남기세요. 사람이 멈춘 이유를 판단하는 데만 쓰입니다."
 )
 
 _ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
@@ -60,8 +69,10 @@ def normalize(text, roots=(), *, cut=False) -> list[str]:
     the end of a longer output, so its first line may be partial and is dropped."""
     text = _ANSI.sub("", str(text or "")).replace("\r\n", "\n")
     lines = [line.rsplit("\r", 1)[-1].rstrip() for line in text.split("\n")]
-    if cut and len(lines) > 1:
-        lines = lines[1:]
+    lone = False  # nothing but the cut line (one long line, T-200 D13): its end, never where the cut fell
+    if cut and lines:
+        rest = lines[1:]
+        lines, lone = (rest, False) if any(line.strip() for line in rest) else (lines[:1], True)
     names = sorted({str(r) for r in roots if r} | {str(r).replace("/", "\\") for r in roots if r}, key=len, reverse=True)
     kept = []
     for line in lines:
@@ -71,7 +82,7 @@ def normalize(text, roots=(), *, cut=False) -> list[str]:
         for pattern, value in _VALUE_RULES if _ASSERTION.search(line) else _RULES:
             line = pattern.sub(value, line)
         if line.strip():
-            kept.append(line[:LINE_WIDTH])
+            kept.append(line[-LINE_WIDTH:] if lone else line[:LINE_WIDTH])
     return kept[-LINES:]
 
 
@@ -136,18 +147,53 @@ def _key(text, places, tail, *, measure_bytes):
     return evidence_key(text, places, cut=size >= tail - 64)
 
 
-def gate_items(gates, places, *, required_only=True) -> list:
+def _kept_key(kept, shown, places, tail, *, measure_bytes):
+    """T-200: a row's basis (``{"text", "cut"}``) is the command's own output, masked, before
+    DevRoster's lines, and whether its collection was cut. Without one (an older row) or with a
+    string (T-107's fixed English) the shown text is measured as before."""
+    if isinstance(kept, dict):
+        return evidence_key(str(kept.get("text") or ""), places, cut=kept.get("cut") is True)
+    return _key(shown if kept is None else kept, places, tail, measure_bytes=measure_bytes)
+
+
+def shown_tail(text, size, isolation=None) -> str:
+    """The last ``size`` characters of a result, keeping the isolation lines DevRoster put
+    first (first line, cache line, notes; T-200 D7): a long output never cuts them off. The
+    number of lines comes from the row's ``isolation`` record, never from the text itself: each of
+    its reason, cache and notes is one line, as sandbox_evidence writes them."""
+    text, isolation = str(text or ""), isolation or {}
+    state = isolation.get("state")
+    if state == "isolated":
+        head = 1 + bool(isolation.get("cache")) + len(isolation.get("notes") or ())
+    else:
+        head = 1 if state == "unavailable" else 0
+    if not head or len(text) <= size:
+        return text[-size:]
+    lines = text.split("\n")
+    first, rest = "\n".join(lines[:head])[:600], "\n".join(lines[head:])
+    return first + "\n" + rest[-size:]
+
+
+def gate_items(gates, places, *, basis=None, required_only=True) -> list:
     """(name, exit code, evidence key) of the failing required gates (a missing gate row has no
-    ``required`` key: required, like the pass rule); the red check passes every gate."""
+    ``required`` key: required, like the pass rule); the red check passes every gate.
+
+    ``basis`` (phase_catalog's ``repeat_basis``: row index -> value): a text replaces the evidence
+    of a row DevRoster wrote itself by the text it wrote before T-107, before the key's size is
+    measured, so the key is the one stored before the upgrade (D18); a ``{"text", "cut"}`` is the
+    command's own output (T-200). A row without one is keyed from its evidence as before."""
+    basis = basis or {}
     return [
-        (g.get("gate"), g.get("exit_code"), _key(g.get("evidence", ""), places, GATE_TAIL, measure_bytes=True))
-        for g in gates
+        (g.get("gate"), g.get("exit_code"), _kept_key(basis.get(i), g.get("evidence", ""), places, GATE_TAIL, measure_bytes=True))
+        for i, g in enumerate(gates)
         if not required_only or (not g.get("passed") and g.get("required", True))
     ]
 
 
 def hook_items(failed, places) -> list:
-    return [(failed.get("name"), failed.get("exit_code"), _key(failed.get("output", ""), places, HOOK_TAIL, measure_bytes=False))]
+    """``repeat_basis``: ai_hooks.run puts it on a failed after_edit row (T-200 D4)."""
+    key = _kept_key(failed.get("repeat_basis"), failed.get("output", ""), places, HOOK_TAIL, measure_bytes=False)
+    return [(failed.get("name"), failed.get("exit_code"), key)]
 
 
 def decide(kept, fingerprint, node_id, items, source, limit) -> dict:
@@ -168,6 +214,90 @@ def decide(kept, fingerprint, node_id, items, source, limit) -> dict:
              "source_changed": changed, "streak": state["streak"], "reason": reason,
              "gates": sorted(str(name) for name, _, _ in items)}  # fmt: skip
     return {"verdict": verdict, "state": json.dumps(state, sort_keys=True), "reason": reason, "event": event}
+
+
+def note_retry(latest_reentry: dict[str, Any], generation: int, nodes: Collection[str]) -> bool:
+    """The "another approach" retry (T-45) of this generation starts at one of ``nodes``: that
+    node gets the note and, in a session, a fresh conversation (T-169)."""
+    return bool(
+        latest_reentry.get("repeat_note")
+        and latest_reentry.get("generation") == generation
+        and (latest_reentry.get("phases") or [""])[0] in nodes
+    )
+
+
+def same_failure(previous_key: str, key: str) -> bool:
+    """Two checks failed the same way: equal keys that are comparable (a timeout never is)."""
+    return bool(previous_key) and previous_key == key and not key.startswith(UNCOMPARABLE)
+
+
+# Shown text only (T-170): also inside file URIs (file:///Users/x, file:///C:/Users/x,
+# file://localhost/home/x, vscode://file/Users/x), which the check-output rule above leaves alone on purpose.
+# A user folder name in a shown text: any first character, then a closing bracket only inside it.
+_NAME = r"[^/\\\s'\"()<>,;](?:[^/\\\s'\"()<>,;\]]|\]+(?=[^/\\\s'\"()<>,;\]]))*"
+_SHOWN_HOME = re.compile(
+    # Not after an ASCII word or file name: a path glued to a Korean or accented word is still a home
+    # (경로는/Users/x), and so is one right after a JSON or repr escape (err\n/home/x). A localhost or
+    # vscode link may be upper-case or numeric (T-177).
+    r"(?:(?<=(?i:file://localhost))|(?<=file://127\.0\.0\.1)|(?<=(?i:://file))|(?<=\\[ntr])|(?<![A-Za-z0-9_.-]))(?:"
+    # Separators may be doubled or escaped as written in JSON or a repr: C:\\Users\\x, \/Users\/x,
+    # \/home\/x (a Linux home takes / only: C:\home\x is a folder). A run of separators starts only at
+    # its first one: tried once (linear), and src//home/x is not a home. A name may start with any
+    # character; a closing bracket ends it unless the name goes on after it ([/home/x], /home/x]y).
+    rf"(?<![\\/])(?i:[\\/]+Users[\\/]+){_NAME}|(?<![\\/])(?:\\?/)+home(?:\\?/)+{_NAME}"
+    # A Windows share (\\server\Users\x, \\server\share\Users\x, \\wsl$\Ubuntu\home\x, JSON-escaped; not
+    # after a drive: C:\\proj\\home\\x is a folder written in JSON)
+    # or profile folder may hold spaces: up to the next separator.
+    r"|(?<![\\/])(?<!(?<![A-Za-z0-9_])[A-Za-z]:)\\{2,}[^\\/\s'\"<>]+[\\/]+(?:[^\\/\s'\"<>]+[\\/]+)?(?i:Users|home)[\\/]+[^\\/\r\n'\"<>]+"
+    r"|(?i:[A-Za-z]:[\\/]+Users[\\/]+)[^\\/\r\n'\"<>]+)"
+)
+
+
+# An escaped home is a whole word (a link): once decoded, its user folder runs to the next separator.
+# Anchored at a word start: a long word without an escape costs one pass, not one per position.
+ESCAPED_WORD = re.compile(r"(?<![^\s'\"<>])[^\s'\"<>]*%[0-9A-Fa-f]{2}[^\s'\"<>]*")
+_ESCAPED_HOME = re.compile(
+    r"(?:(?<=(?i:file://localhost))|(?<=file://127\.0\.0\.1)|(?<=(?i:://file))|(?<![A-Za-z0-9_.-]))"
+    r"(?i:[a-z]:)?[/\\](?i:users|home)[/\\][^/\\]+"
+)
+
+
+def unescape(text: str) -> str:
+    """Percent escapes decoded (``file:///%55sers/x``), a few rounds for an escape written twice
+    (``escaped_deeper`` tells whether more were left)."""
+    shown = str(text)
+    for _ in range(3):
+        if "%" not in shown or unquote(shown) == shown:
+            break
+        shown = unquote(shown)
+    return shown
+
+
+def escaped_deeper(decoded: str) -> bool:
+    """Whether ``unescape``'s result still decodes: an escape deeper than it decodes."""
+    return "%" in decoded and unquote(decoded) != decoded
+
+
+def mask_home(text: str) -> str:
+    """A user's home folder in a shown text becomes ``<home>`` (T-170). A word with percent escapes
+    is decoded only when it hides a home folder; other text keeps its escapes as written."""
+
+    def word(match: re.Match[str]) -> str:
+        raw = match.group(0)
+        decoded = unescape(raw)
+        masked = _SHOWN_HOME.sub("<home>", _ESCAPED_HOME.sub("<home>", decoded))
+        return masked if masked != decoded else raw
+
+    return _SHOWN_HOME.sub("<home>", ESCAPED_WORD.sub(word, str(text)))
+
+
+def blocked_fields(fingerprint: str, check_node: str, target: str, cause: str, guard=None) -> dict:
+    """What ties a stop to its finding (T-170): kept on ExecutionBlocked with the generation."""
+    event = (guard or {}).get("event") or {}
+    # The repeat state goes with it (hashes, names, counts): a person's note keeps it (T-176).
+    kept = {"repeat_state": guard["state"]} if guard and guard.get("state") else {}
+    return {"fingerprint": fingerprint, "check_node": check_node, "target": target, "cause": cause,
+            "gates": [str(g) for g in event.get("gates", [])], "streak": int(event.get("streak", 0)), **kept}  # fmt: skip
 
 
 def reentry(guard) -> dict:
