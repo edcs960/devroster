@@ -10,7 +10,7 @@ from agent_dev.adapters import environment, os_vault, secrets
 from agent_dev.adapters.diagnostics import diagnose
 from agent_dev.adapters.environment import environment_file, load_entries, stored_form
 from agent_dev.adapters.project_setup import ProjectSetup
-from agent_dev.domain.errors import DomainError
+from agent_dev.domain.errors import DomainError, ErrorCode
 
 SECRET = "db-password-t27-fixture"
 
@@ -161,6 +161,112 @@ def test_setup_screen_offers_classification_in_a_real_browser(tmp_path, memory):
         server.shutdown()
         server.server_close()
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_keeping_a_value_deleted_elsewhere_is_a_conflict_not_a_missing_value(tmp_path, memory):
+    root = tmp_path / "project"
+    save(root, [{"key": "APP_PORT", "value": "8080"}])
+    earlier = ProjectSetup(root).read()
+    save(root, [])
+    with pytest.raises(DomainError) as caught:
+        ProjectSetup(root).save(earlier)
+    assert caught.value.code == ErrorCode.STALE_VERSION
+    current = ProjectSetup(root).read()
+    current["environment"] = [{"key": "APP_PORT", "value": environment.MASK}]
+    with pytest.raises(DomainError, match="실제 값을 입력"):
+        ProjectSetup(root).save(current)
+
+
+def test_the_first_save_of_values_asks_to_classify_in_a_real_browser(tmp_path, memory):
+    import os
+    import shutil
+    import subprocess
+    import threading
+    from pathlib import Path
+
+    from agent_dev.ui.studio_server import make_server
+
+    module = os.environ.get("AGENT_DEV_TEST_PLAYWRIGHT_MODULE")
+    executable = os.environ.get("AGENT_DEV_TEST_BROWSER_EXECUTABLE")
+    if not module or not executable or not shutil.which("node"):
+        pytest.skip("Opt in to installed Playwright/browser; no installation.")
+    never, saved, old = tmp_path / "never", tmp_path / "saved", tmp_path / "old"
+    never.mkdir()
+    save(saved, [])
+    save(old, [{"key": "APP_HOST", "value": "example.test"}, {"key": "APP_PORT", "value": "8080"},
+               {"key": "BLANK_ADDRESS", "value": ""}, {"key": "CACHE_ADDRESS", "value": "cache-zero"},
+               {"key": "CLEARED_ADDRESS", "value": "cleared-zero"}, {"key": "GONE_ADDRESS", "value": "gone-zero"}])  # fmt: skip
+    servers = [make_server(root, 0) for root in (never, saved, old)]
+    for server in servers:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        result = subprocess.run(
+            ["node", str(Path(__file__).with_name("env_first_save_browser.cjs")), module, executable,
+             *(f"http://127.0.0.1:{server.server_port}" for server in servers)],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=browser_timeout(120), check=False,
+        )  # fmt: skip
+    finally:
+        for server in servers:
+            server.shutdown()
+            server.server_close()
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert environment.read_environment(old) == {
+        "APP_HOST": "example.test", "APP_PORT": "8080", "BLANK_ADDRESS": "filled-there",
+        "CACHE_ADDRESS": "cache-two", "CLEARED_ADDRESS": "", "NEW_ADDRESS": "new-one",
+    }  # fmt: skip
+
+
+# --- the terminal setup (T-212) -----------------------------------------------------------
+
+
+def terminal(root, monkeypatch, answers, values):
+    """Runs the wizard; ``answers`` by a part of the question, in order, Enter for the rest."""
+    from agent_dev.adapters import setup_cli
+
+    asked = []
+
+    def reply(prompt):
+        asked.append(prompt)
+        for part, replies in answers.items():
+            if part in prompt and replies:
+                return replies.pop(0)
+        return "n" if "로그인 상태" in prompt else ""
+
+    monkeypatch.setattr(setup_cli.sys.stdin, "isatty", lambda: True, raising=False)
+    monkeypatch.setattr("builtins.input", reply)
+    monkeypatch.setattr(setup_cli.getpass, "getpass", lambda prompt: values.pop(0))
+    setup_cli.wizard(root)
+    return [prompt for prompt in asked if "일반 설정으로 둘" in prompt]
+
+
+def test_the_terminal_classifies_the_first_values(tmp_path, memory, monkeypatch, capsys):
+    root = tmp_path / "project"
+    save(root, [])
+    asked = terminal(root, monkeypatch, {
+        "환경변수 이름": ["APP_PORT", "DB_PASSWORD", "CACHE_ADDRESS"],
+        "일반 설정으로 둘": ["APP_PROT", "DB_PASSWORD", "APP_PORT"],
+    }, ["8080", SECRET, "cache-one"])  # fmt: skip
+    assert len(asked) == 3  # a name not entered and a name of a credential are asked again
+    assert load_entries(root)["settings"] == ["APP_PORT"]
+    said = capsys.readouterr().out
+    assert "APP_PROT" in said and "DB_PASSWORD" in said and SECRET not in said
+
+
+def test_names_without_a_value_are_not_first_values(tmp_path, memory, monkeypatch):
+    """Names copied by --from --copy hold no value: nothing to protect, and the first one is asked about."""
+    root = tmp_path / "project"
+    save(root, [{"key": "CACHE_ADDRESS", "value": ""}])
+    assert load_entries(root)["vault"] == {} and memory.items == {}
+    assert [row["value"] for row in ProjectSetup(root).read()["environment"]] == [""]
+    asked = terminal(root, monkeypatch, {"환경변수 이름": ["CACHE_ADDRESS"]}, ["cache-one"])
+    assert len(asked) == 1 and load_entries(root)["settings"] == []
+
+
+def test_the_terminal_leaves_a_stored_project_as_it_was(tmp_path, memory, monkeypatch):
+    root = tmp_path / "project"
+    save(root, [{"key": "APP_PORT", "value": "8080"}])
+    assert terminal(root, monkeypatch, {"환경변수 이름": ["CACHE_ADDRESS"]}, ["cache-one"]) == []
+    assert load_entries(root)["settings"] is None
 
 
 # --- Codex review -------------------------------------------------------------------------

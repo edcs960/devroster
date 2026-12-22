@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import subprocess
 from pathlib import Path
 
@@ -26,7 +27,7 @@ from agent_dev.domain.errors import DomainError, ErrorCode
 
 PROFILE_KEY = "repository_hooks"
 SETTING = "repository_hooks"  # the setup screen's field
-COMMIT_HOOKS = ("pre-commit", "prepare-commit-msg", "commit-msg", "post-commit", "post-index-change",
+COMMIT_HOOKS = ("post-checkout", "pre-commit", "prepare-commit-msg", "commit-msg", "post-commit", "post-index-change",
                 "reference-transaction")  # fmt: skip
 PUSH_HOOKS = ("pre-push",)
 MERGE_HOOKS = ("post-merge", "post-index-change", "reference-transaction")
@@ -125,9 +126,48 @@ def _hooks_folder(path, pin=None):
     return Path(common.stdout.strip()) / "hooks" if common.returncode == 0 else None
 
 
+def _named(path, pin=None) -> list[tuple[str, str]]:
+    """(event, name) of the hooks the settings name that this git would run: Git 2.54 or later reads
+    ``hook.<name>.command`` and ``.event`` (many; an empty one takes back those before it)."""
+    if git_guard.git_version() < git_guard.NAMED_HOOKS_FROM:
+        return []
+    listed = _git(path, "config", "-z", "--show-scope", "--get-regexp", r"^hook\.", pin=pin)
+    parts = listed.stdout.split("\0")[:-1]
+    events, commands, off, switches = {}, set(), set(), {}
+    for scope, entry in zip(parts[::2], parts[1::2], strict=False):
+        key, given, value = entry.partition("\n")
+        name, dot, last = key.partition(".")[2].rpartition(".")
+        if not dot:
+            continue
+        if last == "enabled" and name in git_guard.HOOK_EVENTS:
+            switches.setdefault(name, []).append((scope, given, value))
+        elif last == "event":
+            events[name] = [*events.get(name, []), value] if value else []
+        elif last == "command":
+            commands.add(name)
+        elif last == "enabled":
+            (off.add if _is_off(given, value) else off.discard)(name)
+    for event, values in switches.items():
+        theirs = values[:-1] if values[-1][0] == "command" else values  # the guard's own comes last
+        if theirs and _is_off(*theirs[-1][1:]):
+            off.add(event)
+    return [(event, name) for name, wanted in events.items() if name in commands - off
+            for event in dict.fromkeys(wanted) if event not in off]
+
+
+def _is_off(given, value) -> bool:
+    return bool(given) and re.fullmatch(r"false|no|off||\s*[+-]?(0x)?0+[kmg]?", value.lower()) is not None  # no "=": true
+
+
 def skipped(path, names, pin=None) -> list[str]:
     """The hooks among ``names`` that would have run in ``path``: an executable file (any file on
-    Windows) of that name in its hooks folder. Read only; nothing named when it cannot be told."""
+    Windows) of that name in its hooks folder, and the ones its settings name. Read only; nothing
+    named when it cannot be told."""
+    named = [f"{event}(Git 설정 hook.{name})" for event, name in _named(path, pin) if event in names]
+    return _files(path, names, pin) + named
+
+
+def _files(path, names, pin=None) -> list[str]:
     folder = _hooks_folder(path, pin)
     if folder is None:
         return []

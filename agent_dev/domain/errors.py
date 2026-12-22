@@ -1,6 +1,7 @@
 """Stable public error codes returned by commands and APIs."""
 
 from enum import StrEnum
+from typing import NoReturn
 
 
 class ErrorCode(StrEnum):
@@ -43,3 +44,7 @@ def swallowed(exc: DomainError, value: object = None) -> object:
     if getattr(exc, "kind", None) == "honeytoken":
         raise exc
     return value
+
+
+def settings_changed_elsewhere() -> NoReturn:
+    raise DomainError(ErrorCode.STALE_VERSION, "다른 화면에서 설정이 바뀌었습니다. 다시 불러온 뒤 저장해주세요.")

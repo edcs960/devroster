@@ -6,6 +6,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -13,7 +14,14 @@ import test_workflow_runtime
 from test_project_setup import config
 from test_workflow_runtime import Runner, git
 
-from agent_dev.adapters import git_trust, repository_hooks, repository_trust
+from agent_dev.adapters import (
+    diagnostics,
+    git_guard,
+    git_trust,
+    repository_hooks,
+    repository_trust,
+    skill_store,
+)
 from agent_dev.adapters.project_setup import ProjectSetup
 from agent_dev.adapters.publishing import PublishAdapter
 from agent_dev.domain.errors import DomainError
@@ -46,6 +54,18 @@ def _trusted(source):
 
 def _ran(ran):
     return ran.read_text(encoding="utf-8").split() if ran.exists() else []
+
+
+def _without_lfs(tmp_path, monkeypatch):
+    """The system's programs only, and never a git-lfs: GitHub's Linux has one in /usr/bin."""
+    if shutil.which("git-lfs", path="/usr/bin:/bin") is None:
+        monkeypatch.setenv("PATH", "/usr/bin:/bin")
+        return
+    folder = tmp_path / "no-lfs"
+    folder.mkdir()
+    for name in ("git", "sh", "touch"):
+        (folder / name).symlink_to(shutil.which(name, path="/usr/bin:/bin"))
+    monkeypatch.setenv("PATH", str(folder))
 
 
 def _fake_lfs(tmp_path, monkeypatch, status=0):
@@ -259,7 +279,7 @@ def test_lfs_objects_are_not_sent_when_they_could_go_elsewhere_or_cannot_go(lfs_
         git(path, "rm", "-q", ".lfsconfig")
         git(path, "-c", "user.name=T", "-c", "user.email=t@example.test", "commit", "-q", "-m", "gone")
     elif case == "alias":  # no git-lfs: git would fall back to the repository's alias
-        monkeypatch.setenv("PATH", "/usr/bin:/bin")
+        _without_lfs(tmp_path, monkeypatch)
         git(path, "config", "alias.lfs", f"!touch {tmp_path / 'alias-ran'}")
     elif case == "head":  # committed, then out of the index and the work tree: git-lfs reads HEAD
         (path / ".lfsconfig").write_text(elsewhere, encoding="utf-8")
@@ -277,7 +297,7 @@ def test_lfs_objects_are_not_sent_when_they_could_go_elsewhere_or_cannot_go(lfs_
         (path / ".lfsconfig").unlink()
         (path / ".lfsconfig").symlink_to(tmp_path / "same")
     elif case == "missing":
-        monkeypatch.setenv("PATH", "/usr/bin:/bin")
+        _without_lfs(tmp_path, monkeypatch)
     elif case == "dash-url":
         git(path, "config", "remote.origin.pushurl", "--upload-pack=x")
     elif case == "dash-remote":
@@ -426,3 +446,200 @@ def test_git_lfs_itself_sends_the_branch_s_objects_with_hooks_off(tmp_path, monk
     assert repository_hooks.push_lfs(path, "origin", "main", base) is True
     stored = [file for file in (bare / "lfs" / "objects").rglob("*") if file.is_file()]
     assert len(stored) == 1
+
+
+def _name_hooks_in_settings(path, ran, events, name="mark"):
+    """``hook.<name>`` settings (Git 2.54 or later runs them) that write each event they ran on."""
+    program = path.parent / "configured.sh"
+    program.write_text(f"#!/bin/sh\necho \"$1\" >> '{ran}'\nexit 0\n", encoding="utf-8")
+    program.chmod(0o700)
+    for event in events:
+        git(path, "config", f"hook.{name}-{event}.command", f"'{program}' {event}")
+        git(path, "config", f"hook.{name}-{event}.event", event)
+
+
+def test_every_guarded_git_turns_off_hooks_named_in_the_settings(lfs_repo, tmp_path):
+    """Git 2.55 or later has a switch for each event; an older Git ignores it (2.54: see below)."""
+    path, _ = lfs_repo
+    ran = tmp_path / "ran"
+    events = ("pre-commit", "prepare-commit-msg", "commit-msg", "post-commit", "post-index-change", "reference-transaction")
+    _name_hooks_in_settings(path, ran, events)
+    for guard in (git_guard.INTERNAL, git_guard.ON_BEHALF):
+        assert {f"hook.{event}.enabled=false" for event in events} <= set(guard)
+        (path / "a.txt").write_text(f"{len(guard)}\n", encoding="utf-8")
+        for arguments in (("add", "a.txt"), ("-c", "user.name=T", "-c", "user.email=t@example.test", "commit", "-q", "-m", "x")):
+            subprocess.run(["git", *guard, "-C", str(path), *arguments], check=True, env=git_guard.env())
+    if git_guard.git_version() >= (2, 55):
+        assert _ran(ran) == []
+        git(path, "commit", "-q", "--allow-empty", "-m", "control")
+        assert set(_ran(ran)) >= {"pre-commit", "commit-msg", "post-commit"}  # they do run without the guard
+    assert not any(setting.startswith("hook.") for setting in git_guard.WITH_HOOKS)
+
+
+def test_hooks_named_in_the_settings_are_named_as_skipped(lfs_repo, tmp_path, monkeypatch):
+    path, _ = lfs_repo
+    _name_hooks_in_settings(path, tmp_path / "ran", ("pre-commit", "pre-push"))
+    git(path, "config", "hook.mark-pre-push.enabled", "false")  # turned off by the user: not one that would have run
+    git(path, "config", "hook.reset.command", "true")
+    git(path, "config", "--add", "hook.reset.event", "pre-commit")
+    git(path, "config", "--add", "hook.reset.event", "")  # an empty value takes back the ones before it
+    names = ("pre-commit", "pre-push")
+    monkeypatch.setattr(git_guard, "git_version", lambda *_: (2, 55))
+    assert repository_hooks.skipped(path, names) == ["pre-commit(Git 설정 hook.mark-pre-commit)"]
+    monkeypatch.setattr(git_guard, "git_version", lambda *_: (2, 53))  # this Git never runs them
+    assert repository_hooks.skipped(path, names) == []
+
+
+@pytest.mark.parametrize("said,refused", [
+    ("2.53.4", False), ("2.54.0", True), ("2.54.1.windows.1", True), ("2.55.0", False), ("3.0.0", False),
+])  # fmt: skip
+@pytest.mark.skipif(sys.platform == "win32", reason="a shell script stands in for git")
+def test_no_guarded_git_starts_where_named_hooks_cannot_be_turned_off(tmp_path, monkeypatch, said, refused):
+    """Git 2.54 runs hooks the settings name and has no switch for them all."""
+    program = tmp_path / "bin" / "git"
+    program.parent.mkdir()
+
+    def says(version):
+        program.write_text(f"#!/bin/sh\necho git version {version}\n", encoding="utf-8")
+        program.chmod(0o700)
+
+    says(said)
+    monkeypatch.setenv("PATH", f"{program.parent}{os.pathsep}/usr/bin:/bin")
+    for environment in (git_guard.env, git_guard.gh_env, lambda: git_guard.env(internal=False)):
+        if refused:
+            with pytest.raises(DomainError, match=r"Git 2\.54은 .*2\.55 이상"):
+                environment()
+        else:
+            environment()
+    says("2.55.10")  # upgraded while the app is open
+    monkeypatch.setattr(git_guard, "VERSION_KEPT", 0)
+    git_guard.env()
+
+
+def test_a_publish_with_a_git_that_cannot_turn_them_off_changes_nothing(runtime, tmp_path, monkeypatch):
+    binding = _approved(runtime, "L", "off")
+    before = git(Path(binding["worktree"]), "rev-parse", "HEAD")
+    monkeypatch.setattr(git_guard, "git_version", lambda *_: (2, 54))
+    with pytest.raises(DomainError, match=r"2\.55 이상"):
+        PublishAdapter(runtime, external=lambda arguments: pytest.fail("no GitHub call")).publish("L", "source", "p-1")
+    monkeypatch.undo()
+    assert git(Path(binding["worktree"]), "rev-parse", "HEAD") == before
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="a shell script stands in for git")
+def test_a_git_that_does_not_say_its_version_is_refused_and_asked_again(tmp_path, monkeypatch):
+    program, answers = tmp_path / "bin" / "git", tmp_path / "answers"
+    program.parent.mkdir()
+    program.write_text(f"#!/bin/sh\ntest -e '{answers}' && echo git version 2.55.0\n", encoding="utf-8")
+    program.chmod(0o700)
+    monkeypatch.setenv("PATH", f"{program.parent}{os.pathsep}/usr/bin:/bin")
+    with pytest.raises(DomainError, match="버전을 확인하지 못해"):
+        git_guard.env()
+    answers.touch()  # the same program file: the failure was not remembered
+    git_guard.env()
+
+
+def test_the_diagnosis_names_a_git_that_cannot_turn_them_off(tmp_path, monkeypatch):
+    monkeypatch.setattr(git_guard, "git_version", lambda *_: (2, 54))
+    found = next(check for check in diagnostics.diagnose(tmp_path)["checks"] if check["check"] == "git")
+    assert found["status"] == "fail" and "2.55 이상" in found["message"]
+
+
+def test_the_version_is_asked_by_name_again_after_a_while_and_for_another_selection(monkeypatch):
+    """Asked the way every git is started, so no other program answers for the one that would run."""
+    asked, clock = [], [1000.0]
+
+    def answer(command, **options):
+        if command[-1] == "version":
+            asked.append((command[0], options["env"].get("DEVELOPER_DIR")))
+        return subprocess.CompletedProcess(command, 0, "git version 2.55.0\n", "")
+
+    monkeypatch.setattr(git_guard, "_VERSIONS", {})
+    monkeypatch.setattr(git_guard, "VERSION_KEPT", 10.0)
+    monkeypatch.setattr(git_guard.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(git_guard.subprocess, "run", answer)
+    monkeypatch.delenv("DEVELOPER_DIR", raising=False)
+    git_guard.env()
+    clock[0] += 9
+    git_guard.env()
+    assert asked == [("git", None)]
+    clock[0] += 1
+    git_guard.env()
+    assert asked == [("git", None)] * 2
+    monkeypatch.setenv("DEVELOPER_DIR", "/other")
+    git_guard.env()
+    assert asked[2:] == [("git", "/other")]
+
+
+def test_no_git_at_all_is_left_to_the_call_that_follows(tmp_path, monkeypatch):
+    def missing(command, **options):
+        raise FileNotFoundError(command[0])
+
+    monkeypatch.setattr(git_guard, "_VERSIONS", {})
+    monkeypatch.setattr(git_guard.subprocess, "run", missing)
+    assert git_guard.git_version() == (0, 0)
+    git_guard.env()
+
+
+def test_the_diagnosis_of_a_registered_repository_still_reports_a_refused_git(runtime, monkeypatch):
+    monkeypatch.setattr(git_guard, "git_version", lambda *_: (2, 54))
+    rows = {row["check"]: row for row in diagnostics.diagnose(runtime.root)["checks"]}
+    assert "2.55 이상" in rows["git"]["message"]
+    assert any(name.startswith("repository:") and row["status"] == "fail" for name, row in rows.items())
+
+
+def test_the_skill_store_runs_its_git_with_the_guard(tmp_path, monkeypatch):
+    git_guard.git_version()  # asked before the recording starts
+    commands = []
+
+    def record(command, **options):
+        commands.append(command)
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr(skill_store.subprocess, "run", record)
+    skill_store._git("checkout", "-q", "FETCH_HEAD", cwd=tmp_path)
+    assert commands == [["git", *git_guard.INTERNAL, "checkout", "-q", "FETCH_HEAD"]]
+    monkeypatch.setattr(git_guard, "git_version", lambda *_: (2, 54))
+    with pytest.raises(DomainError, match="2.55 이상"):
+        skill_store._git("checkout", "-q", "FETCH_HEAD", cwd=tmp_path)
+    assert len(commands) == 1
+
+
+def test_an_event_the_user_turned_off_is_not_named_as_skipped(lfs_repo, tmp_path, monkeypatch):
+    path, _ = lfs_repo
+    monkeypatch.setattr(git_guard, "git_version", lambda *_: (2, 55))
+    _name_hooks_in_settings(path, tmp_path / "ran", ("pre-commit", "commit-msg", "post-commit"))
+    git(path, "config", "hook.pre-commit.enabled", "false")
+    for key, value in (("COUNT", "1"), ("KEY_0", "hook.post-commit.enabled"), ("VALUE_0", " 0x0")):
+        monkeypatch.setenv(f"GIT_CONFIG_{key}", value)  # or in the shell
+    named = repository_hooks.skipped(path, repository_hooks.COMMIT_HOOKS)
+    assert [name for name in named if "Git 설정" in name] == ["commit-msg(Git 설정 hook.mark-commit-msg)"]
+
+
+@pytest.mark.parametrize("setting", ["command", "parallel"])
+def test_a_setting_that_takes_an_event_name_does_not_bring_named_hooks_back(lfs_repo, tmp_path, monkeypatch, setting):
+    """Git 2.55 or later takes ``hook.<event>.enabled`` for a hook of that name, not for the event,
+    once the settings hold ``hook.<event>.command`` or a true ``.parallel`` (measured, Git 2.56.1)."""
+    path, _ = lfs_repo
+    ran = tmp_path / "ran"
+    _name_hooks_in_settings(path, ran, ("pre-commit",))
+    git(path, "config", f"hook.pre-commit.{setting}", "true")
+    common = path / ".git"
+    if setting == "command":  # no -c takes it back
+        monkeypatch.setattr(git_guard, "git_version", lambda *_: (2, 55))
+        with pytest.raises(DomainError, match=r"hook\.pre-commit\.command"):
+            git_trust.require(path, common, name="app")
+        monkeypatch.setattr(git_guard, "git_version", lambda *_: (2, 50))
+        git_trust.require(path, common, name="app")  # an older git runs none of them
+        return
+    subprocess.run(["git", *git_guard.ON_BEHALF, "-C", str(path), "commit", "-q", "--allow-empty", "-m", "x"],
+                   check=True, env=git_guard.env(internal=False))  # fmt: skip
+    assert _ran(ran) == []
+
+
+def test_the_diagnosis_goes_by_the_git_that_answers(tmp_path, monkeypatch):
+    monkeypatch.setattr(diagnostics.shutil, "which", lambda *a, **k: None)
+    for version, status in (((2, 50), "pass"), ((0, 0), "fail")):
+        monkeypatch.setattr(git_guard, "git_version", lambda *_, v=version: v)
+        found = next(row for row in diagnostics.diagnose(tmp_path)["checks"] if row["check"] == "git")
+        assert found["status"] == status

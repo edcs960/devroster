@@ -7,10 +7,15 @@ the longest legitimate path from "the parent is gone" to "the command is killed"
 JSON file, so ``cleanup_record`` only ever kills that very process (never a reused PID).
 """
 
+import atexit
+import functools
+import hashlib
 import json
 import os
+import shutil
 import signal
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -148,7 +153,18 @@ def _windows_kill_if_same(pid, created):
 
 def outside_repos(tmp_path):
     """A folder for files a test's gates and hooks write, not beside its repositories: an isolated
-    command may not write next to a repository outside the home (T-108)."""
-    folder = tmp_path.parent / f"{tmp_path.name}-outside"
+    command may not write next to a repository outside the home (T-108). On Linux not under /tmp
+    either: an isolated command gets its own (T-198), so what it writes there is gone with it."""
+    if sys.platform == "linux":
+        folder = _outside_tmp() / hashlib.sha256(str(tmp_path).encode()).hexdigest()[:16]
+    else:
+        folder = tmp_path.parent / f"{tmp_path.name}-outside"
     folder.mkdir(exist_ok=True)
+    return folder
+
+
+@functools.cache
+def _outside_tmp():
+    folder = Path(tempfile.mkdtemp(prefix="devroster-test-", dir="/var/tmp"))
+    atexit.register(shutil.rmtree, folder, ignore_errors=True)
     return folder

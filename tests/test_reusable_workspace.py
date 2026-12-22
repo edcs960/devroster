@@ -160,6 +160,7 @@ def test_doctor_explicit_auth_does_not_expose_provider_output(workspace, monkeyp
     monkeypatch.setattr(
         "agent_dev.adapters.diagnostics.shutil.which", lambda name: "/fixture/" + name
     )
+    monkeypatch.setattr("agent_dev.adapters.git_guard.git_version", lambda *_: (2, 50))
     report = diagnose(workspace, check_auth=True)
     assert "secret-account-token" not in json.dumps(report)
     assert any(
@@ -414,6 +415,7 @@ def test_doctor_reports_a_missing_login_once(workspace, monkeypatch, logged_in):
     monkeypatch.setattr(
         "agent_dev.adapters.diagnostics.shutil.which", lambda name: "/fixture/" + name
     )
+    monkeypatch.setattr("agent_dev.adapters.git_guard.git_version", lambda *_: (2, 50))
     rows = diagnose(workspace, check_auth=True)["checks"]
     policy = [row for row in rows if row["check"].startswith("runner_policy:")]
     if logged_in:

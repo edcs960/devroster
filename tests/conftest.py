@@ -1,4 +1,5 @@
 import base64
+import contextlib
 import http.client
 import os
 import queue
@@ -12,8 +13,9 @@ from pathlib import Path
 
 import pytest
 
-from agent_dev.adapters import preview_capture
+from agent_dev.adapters import git_guard, preview_capture
 from agent_dev.core import user_places
+from agent_dev.domain.errors import DomainError
 from agent_dev.ui import session
 
 PRELOAD = Path(__file__).with_name("browser_session_preload.cjs")
@@ -78,6 +80,11 @@ def _gemini_env_boundary(monkeypatch, tmp_path_factory):
 
 
 def pytest_configure(config):
+    # The git version is asked once for a PATH: here, so a test that counts or fakes the programs it
+    # starts sees the same ones alone, after other tests and on a slow computer.
+    git_guard.VERSION_KEPT = float("inf")
+    with contextlib.suppress(DomainError):
+        git_guard.git_version()
     config.addinivalue_line("markers", "skill_probe: run the CLIs' real skill-off checks (T-104)")
     config.addinivalue_line("markers", "scanner: look for safe-anything where a test put one (T-63)")
     config.addinivalue_line("markers", "honeytoken_trip: a test that means to make a decoy value match (T-143)")

@@ -36,6 +36,14 @@ def test_unclassified_projects_mask_only_secret_like_names_when_sending(tmp_path
     assert SECRET in outbound and "development" not in outbound
 
 
+def test_values_whose_name_says_nothing_are_sent_until_classified(tmp_path, memory):  # noqa: F811
+    """What the setup screen, doctor and SECURITY.md say (T-212)."""
+    rows = {"PGPASSWORD": "pg-value-t212", "DATABASE_URL": "db-address-t212", "ENABLE_AUTH": "true"}
+    root = project(tmp_path, [{"key": key, "value": value} for key, value in rows.items()])
+    assert not set(rows.values()) & set(secrets.boundary(root))
+    assert set(rows.values()) <= set(secrets.registered_secrets(root))  # screens and records
+
+
 def test_classified_settings_are_never_masked_and_secrets_always(tmp_path, memory):  # noqa: F811
     root = project(
         tmp_path,

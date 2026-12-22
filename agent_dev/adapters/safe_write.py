@@ -28,7 +28,8 @@ _NOFOLLOW = getattr(os, "O_NOFOLLOW", None)
 _OPEN_DIRECTORY = getattr(os, "O_DIRECTORY", None)
 _NONBLOCK = getattr(os, "O_NONBLOCK", None)
 # Opens a folder that may be searched but not listed (x without r), as git and a path walk do.
-_SEARCH = getattr(os, "O_PATH", None) or getattr(os, "O_SEARCH", None)
+# macOS has O_SEARCH, but a Python built with an older SDK does not name it (GitHub's 3.11): O_EXEC | O_DIRECTORY.
+_SEARCH = getattr(os, "O_PATH", None) or getattr(os, "O_SEARCH", None) or (0x40100000 if sys.platform == "darwin" else None)
 
 
 def _flags() -> tuple[int, int, int]:

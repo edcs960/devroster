@@ -45,7 +45,7 @@ from agent_dev.core.output_paths import slugify
 from agent_dev.core.storage_locations import EXTERNAL
 from agent_dev.domain.content import canonical, digest
 from agent_dev.domain.drift import GATE_MODES, gate_mode
-from agent_dev.domain.errors import DomainError, ErrorCode
+from agent_dev.domain.errors import DomainError, ErrorCode, settings_changed_elsewhere
 from agent_dev.domain.execution_limits import limits
 from agent_dev.domain.model_routing import routing_policy, select_model
 from agent_dev.domain.project_roles import normalize as normalize_roles
@@ -652,6 +652,8 @@ class ProjectSetup:
                     if key in stored_keys:
                         kept.append(key)
                         continue
+                    if value.get("revision") != self.read()["revision"]:  # deleted elsewhere since this was read
+                        settings_changed_elsewhere()
                     invalid("새 환경변수의 실제 값을 입력해주세요.")
                 secret = previous_env[key]
             secrets[key] = secret
@@ -888,10 +890,7 @@ class ProjectSetup:
                         "SELECT revision FROM workspace_settings WHERE id=1"
                     ).fetchone()
                     if (current[0] if current else 0) != value["revision"]:
-                        raise DomainError(
-                            ErrorCode.STALE_VERSION,
-                            "다른 화면에서 설정이 바뀌었습니다. 다시 불러온 뒤 저장해주세요.",
-                        )
+                        settings_changed_elsewhere()
                     rows = conn.execute(
                         "SELECT version FROM project_profile_versions WHERE project_id=? ORDER BY version DESC LIMIT 1",
                         (value["project_id"],),

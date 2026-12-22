@@ -24,7 +24,7 @@ import os
 import subprocess
 from pathlib import Path
 
-from agent_dev.adapters import git_shape
+from agent_dev.adapters import git_guard, git_shape
 from agent_dev.adapters.dependency_links import git_common
 from agent_dev.adapters.ignored_common import digest_of
 from agent_dev.adapters.ignored_git import GitReader, shared_state
@@ -191,6 +191,7 @@ def require(root, common, *, name="", hooks=False):
             name=name or Path(root).name, common=str(common), current=str(current[0]) if current else "-",
         ), kind="GIT_FOLDER_MOVED")  # fmt: skip
     git_shape.require(common, name=name or Path(root).name)  # T-160 PR-3b: trusting it does not lift this
+    git_guard.refuse_shadowed(key for found in keys.values() for key in found)  # nor this
     path = _path()
     with locked(path):
         data = _load()

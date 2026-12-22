@@ -236,22 +236,44 @@
     return {currency,alert_thresholds:thresholds,estimated_budget:budget,pause_at_budget:pause,price_book:book,...(exchange===null?{}:{exchange_rate:exchange}),...(Object.keys(billing).length?{billing}:{}),...(cap===null?{}:{daily_cap:cap})};
   }
   const SETTING_NAME=/(^|_)(PORT|HOST|HOSTNAME|ENV|ENVIRONMENT|MODE|LEVEL|REGION|LOCALE|TZ|DEBUG)$/i,SECRET_NAME=/(^|_)(TOKEN|KEY|SECRET|PASSWORD|PAT|CREDENTIAL)(_|$)/i;
-  // A project whose values were never classified keeps masking them all; ask once (T-27).
-  function classifyNotice(settings){
+  // A project whose values were never classified (T-27) masks them all on screens and in records,
+  // but sends the ones whose name does not look secret as they are (secrets.boundary): the box and
+  // the row hints say so, and the first save that stores values asks for the choice (T-212).
+  const envClassified=()=>!!(state.settings?.environment_classified||state.classificationTouched);
+  const envHints=()=>{for(const card of $('env-rows').children)card.envHint?.();};
+  function classifyNotice(){
     let box=$('env-classify');
-    if(!box){box=make('div',undefined,'trust-panel');box.id='env-classify';box.setAttribute('role','status');$('env-rows').before(box);}
-    box.replaceChildren();box.hidden=settings.environment_classified||!settings.environment.length;
-    if(box.hidden)return;
-    const button=make('button','이 표시대로 분류 확정','secondary');button.type='button';
-    button.addEventListener('click',()=>{const restore=hold(button,['#env-rows input']);state.classificationTouched=true;state.dirty=true;box.hidden=true;restore();done('분류를 반영했습니다.','설정을 저장하면 분류가 적용됩니다.');});
-    box.append(make('p','환경변수가 아직 비밀값/일반 설정으로 분류되지 않았습니다. 포트·호스트·모드 같은 일반 설정을 표시한 뒤 확정하세요. 확정 전에는 지금처럼 모든 값을 가립니다.'),button);
+    if(!box){
+      box=make('div',undefined,'trust-panel');box.id='env-classify';box.setAttribute('role','status');$('env-rows').before(box);
+      const button=make('button','이 표시대로 분류 확정','secondary');button.type='button';
+      button.addEventListener('click',()=>{const restore=hold(button,['#env-rows input']);state.classificationTouched=true;state.dirty=true;classifyNotice();envHints();restore();done('분류를 반영했습니다.','설정을 저장하면 분류가 적용됩니다.');});
+      box.append(make('p','환경변수가 아직 비밀값/일반 설정으로 분류되지 않았습니다. 포트·호스트·모드 같은 일반 설정을 표시한 뒤 확정하세요. 확정 전에는 화면과 기록에서만 모두 가리고, 이름만으로 비밀값인지 알 수 없는 값(예: DATABASE_URL)은 AI·커밋·PR로 보낼 때 가려지지 않을 수 있습니다(인증에 쓰는 값은 가립니다).'),button);
+    }
+    box.hidden=envClassified()||!cards('env-rows').length;
+  }
+  // After a conflict (409): a row that holds an edit (a value other than the one first shown,
+  // another name, a deletion) stays as it is. Any other row follows what is stored now: drawn
+  // again, gone when another tab deleted it, kept when only this tab has it. The setting box is
+  // judged on its own: one ticked or cleared here keeps this tab's choice.
+  function mergeEnvironment(settings){
+    const known=new Set((state.settings?.environment||[]).map(row=>row.key)),stored=new Map(settings.environment.map(row=>[row.key,row]));
+    const field=(card,name)=>card.querySelector(`[data-field=${name}]`),mode=card=>card.querySelector('input[type=radio]:checked')?.value;
+    const seen=new Set(known);
+    for(const card of [...$('env-rows').children]){
+      const key=field(card,'key').value,row=stored.get(key),chosen=card.dataset.chosen==='true';seen.add(key);
+      const edited=mode(card)==='delete'||key!==card.dataset.name||field(card,'value').value!==card.dataset.shown;
+      if(edited){if(!chosen&&typeof row?.setting==='boolean')field(card,'setting').checked=row.setting;}
+      else if(row){const fresh=envRow(chosen?{...row,setting:field(card,'setting').checked}:row);if(chosen)fresh.dataset.chosen='true';card.replaceWith(fresh);}
+      else if(known.has(key))card.remove();
+    }
+    for(const row of settings.environment)if(!seen.has(row.key))envRow(row);
   }
   function envRow(row={key:'',value:''}) {
     const card=make('div',undefined,'card env-row'),cols=make('div',undefined,'columns');field(cols,'변수 이름',row.key,'text','key');const input=field(cols,'값 (저장 후 숨김)',row.value,'password','value');input.autocomplete='new-password';card.append(cols);
     const original=row.value||'',existing=!!original,group=make('fieldset'),groupName='env-mode-'+crypto.randomUUID();group.append(make('legend','변경 방식'));
     const summary=make('p',undefined,'hint'),radios=[];
     function select(mode){card.dataset.remove=String(mode==='delete');input.readOnly=mode!=='replace';if(mode==='keep')input.value=original;summary.textContent=mode==='delete'?'설정 저장 시 삭제합니다. 저장 전 유지/교체로 되돌릴 수 있습니다.':mode==='keep'?'기존 비밀값을 유지합니다. 원본 값을 다시 표시하지 않습니다.':'새 값을 입력하세요. 설정 저장 후 교체합니다.';}
-    for(const [mode,label] of [['keep','유지'],['replace','새 값으로 교체'],['delete','삭제']]){const wrap=make('label',undefined,'check'),radio=make('input');radio.type='radio';radio.name=groupName;radio.value=mode;radio.checked=mode===(existing?'keep':'replace');radio.addEventListener('change',()=>select(mode));wrap.append(radio,document.createTextNode(label));group.append(wrap);radios.push(radio);}
+    for(const [mode,label] of [['keep','유지'],['replace','새 값으로 교체'],['delete','삭제']]){const wrap=make('label',undefined,'check'),radio=make('input');radio.type='radio';radio.name=groupName;radio.value=mode;radio.checked=mode===(existing?'keep':'replace');radio.addEventListener('change',()=>{select(mode);classifyNotice();});wrap.append(radio,document.createTextNode(label));group.append(wrap);radios.push(radio);}
     // T-27 (D-21): a plain setting (port, host, mode…) is not masked; everything else is a secret.
     const settingWrap=make('label',undefined,'check'),setting=make('input'),settingHint=make('p',undefined,'hint');
     setting.type='checkbox';setting.dataset.field='setting';
@@ -261,13 +283,14 @@
     // proposal as a hint); a new row starts with the proposal checked.
     const isNew=!row.key;let manual=false;
     setting.checked=typeof row.setting==='boolean'?row.setting:(isNew&&proposal());
-    const hint=()=>{settingHint.textContent=setting.checked?'일반 설정: 가리지 않고 AI에 그대로 보냅니다. 비밀번호·키·계정이 든 주소는 표시하지 마세요.':(proposal()?'이름으로 보면 일반 설정일 수 있습니다. 맞으면 표시하세요.':'비밀값: 로그·AI 전송에서 가립니다.');};
+    const hint=()=>{settingHint.textContent=setting.checked?'일반 설정: 가리지 않고 AI에 그대로 보냅니다. 비밀번호·키·계정이 든 주소는 표시하지 마세요.':(proposal()?'이름으로 보면 일반 설정일 수 있습니다. 맞으면 표시하세요.':envClassified()||SECRET_NAME.test(keyInput.value)?'비밀값: 로그·AI 전송에서 가립니다.':'분류 확정 전: 화면·기록에서는 가리지만 AI·커밋·PR로 보낼 때는 가려지지 않을 수 있습니다.');};card.envHint=hint;
     // Changing one box never classifies the project: only '이 표시대로 분류 확정' does (or a
     // project that is classified already).
-    setting.addEventListener('change',()=>{manual=true;state.dirty=true;hint();});
+    setting.addEventListener('change',()=>{manual=true;card.dataset.chosen='true';state.dirty=true;hint();});
     keyInput.addEventListener('input',()=>{if(isNew&&!manual)setting.checked=proposal();hint();});
     settingWrap.append(setting,document.createTextNode('일반 설정 (가리지 않음)'));hint();
     card.append(group,summary,settingWrap,settingHint);select(existing?'keep':'replace');$('env-rows').append(card);
+    card.dataset.name=row.key;card.dataset.shown=original;return card;  // the mask or empty, never a value
   }
   function runnerCard(provider,row) {
     const card=make('details',undefined,'card');card.dataset.provider=provider;card.open=provider===$('provider').value;const info=state.providers[provider],isApi=info.kind==='api';card.append(make('summary',info.label),make('p',isApi?'API 생성 · 기획·명세·목업과 텍스트 단계':'개발 CLI · 파일 읽기·수정과 기획 생성','hint'));
@@ -310,7 +333,7 @@
       state.aiTools=settings.ai_tools?{selected:[...settings.ai_tools.selected]}:null;renderSharedAi();},
     roles(settings){state.roles=structuredClone(settings.roles);$('role-domain').value=state.roles.domain;renderRoles();},
     guidance(settings){state.skills={bundles:[],repositories:{},roles:{},exclude:[],...(settings.skills||{})};renderSkills();$('skill-status').replaceChildren();loadRules();},
-    environment(settings){$('env-rows').replaceChildren();state.classificationTouched=false;settings.environment.forEach(envRow);classifyNotice(settings);},
+    environment(settings){$('env-rows').replaceChildren();state.classificationTouched=false;settings.environment.forEach(envRow);classifyNotice();},
   };
   function renderMeta(settings){portsNotice(settings.ports_notice);$('revision').textContent=settings.revision?`설정 ${settings.revision} · 프로필 ${settings.profile_version}`:'아직 저장하지 않음';if(settings.preparation_mode)$('revision').textContent+=' · 준비 모드';$('checks').replaceChildren(make('p','저장된 설정으로 준비 상태를 확인해주세요.','hint'));$('next-actions').hidden=!settings.revision;syncContext();}
   function render(settings) {
@@ -476,6 +499,10 @@
     if(lost.length){activateStep('development');fieldError(lost[0],'목록에 없는 모듈입니다. 다른 모듈을 고르거나 모듈 이름을 되돌려주세요.');lost[0].focus();notice(`검증 명령·미리보기 서비스 ${lost.length}개가 목록에 없는 모듈(${[...new Set(lost.map(x=>x.value))].join(', ')})을 가리킵니다. 다시 고른 뒤 저장해주세요.`,true);return;}
     // Only the saved steps are checked: an unfinished input elsewhere does not block this save.
     for(const step of ids){const bad=[...$(step).querySelectorAll('input,select,textarea')].find(el=>!el.disabled&&!el.checkValidity());if(bad){activateStep(step);fieldError(bad,bad.validationMessage);notice('입력 확인: '+bad.validationMessage,true);bad.focus();return;}}
+    // The first values a project stores are classified first (T-212); names alone hold no value yet.
+    if(ids.includes('environment')&&!envClassified()&&!state.settings.environment.some(row=>row.value)&&cards('env-rows').length){
+      activateStep('environment');classifyNotice();notice('환경변수를 비밀값과 일반 설정으로 나눈 뒤 저장해주세요. 표시를 확인하고 ‘이 표시대로 분류 확정’을 누르세요.',true);$('env-classify').querySelector('button').focus();return;
+    }
     let settings;try{settings=collect(ids);}catch(err){notice(errText(err),true);return;}
     const seq=++saveSeq,root=state.settings.root;
     busy(true);notice('설정을 저장하고 있습니다.'+(ids.includes('ai')&&authCheck()?' 로그인 확인을 선택했다면 잠시 기다려주세요.':''));
@@ -492,7 +519,7 @@
       if(seq!==saveSeq||state.settings?.root!==root)return;
       let reread=null;try{reread=(await api('bootstrap?root='+encodeURIComponent(root))).settings;}catch{}
       if(seq!==saveSeq||state.settings?.root!==root)return;
-      if(err.status===409){if(reread){state.settings=reread;if(!!reread.ai_tools!==!!state.aiTools){state.aiTools=reread.ai_tools?{selected:[...reread.ai_tools.selected]}:null;renderSharedAi();}renderMeta(reread);}notice('다른 곳에서 설정이 바뀌었습니다. 화면의 입력은 그대로 두었습니다. 확인한 뒤 다시 저장해주세요.',true);}
+      if(err.status===409){if(reread){mergeEnvironment(reread);state.settings=reread;classifyNotice();envHints();if(!!reread.ai_tools!==!!state.aiTools){state.aiTools=reread.ai_tools?{selected:[...reread.ai_tools.selected]}:null;renderSharedAi();}renderMeta(reread);}notice('다른 곳에서 설정이 바뀌었습니다. 화면의 입력은 그대로 두었습니다. 확인한 뒤 다시 저장해주세요.',true);}
       else{
         // A first registration may have been saved before a later step failed: adopt what is stored.
         // The AI mode follows what was stored (a first registration may already use the shared tools).
@@ -529,7 +556,7 @@
       $('gates').replaceChildren();data.gates.forEach(g=>gateCard({...g,required:true,timeout_seconds:900}));dirtySteps.add('development');syncStepBars();
       if(data.skipped.length)notice('기본 명령을 가져왔습니다. 제외한 명령: '+data.skipped.map(s=>s.name+' ('+s.reason+')').join(', '));else done('기본 명령을 가져왔습니다.','저장 전에 확인해주세요.');}
     catch(e){notice(errText(e),true);}finally{busy(false);}});
-  $('add-env').addEventListener('click',()=>{envRow();state.dirty=true;});
+  $('add-env').addEventListener('click',()=>{envRow();state.dirty=true;classifyNotice();});
   $('add-price').addEventListener('click',()=>{priceCard({provider:$('provider').value});state.dirty=true;renderBilling();});
   $('add-preview').addEventListener('click',()=>{previewCard({module:cards('modules')[0]?.id});state.dirty=true;});
   $('diagnose').addEventListener('click',async()=>{if(state.dirty){notice('수정 내용을 저장한 뒤 진단해주세요.',true);return;}try{busy(true);notice('환경을 확인하고 있습니다.');const data=await api('check',{root:sourceRoot(),check_auth:authCheck()});$('checks').replaceChildren();data.checks.forEach(row=>{const el=make('div',undefined,'result'),badge=make('span',({pass:'준비됨',warn:'확인 필요',fail:'조치 필요'})[row.status]||row.status,'badge '+row.status),body=make('div');body.append(make('strong',row.label||row.name),make('p',row.summary||row.message));if(row.status!=='pass'&&row.action)body.append(make('p',row.action));const detail=make('details');detail.append(make('summary','자세히 보기'),make('p',row.message));if(row.fix&&row.status!=='pass')detail.append(make('p',row.fix));body.append(detail);el.append(badge,body);$('checks').append(el);});if(data.ready)done('검사를 마쳤습니다.','확인 필요 항목도 읽어주세요.');else notice('진단 결과에 표시된 조치부터 진행해주세요.',true);}catch(e){notice(errText(e),true);}finally{busy(false);}});

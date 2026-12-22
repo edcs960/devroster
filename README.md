@@ -22,7 +22,7 @@
 
 ## 설치
 
-Python 3.11 이상과 Git이 필요합니다. 런타임 의존성은 없습니다(표준 라이브러리만 사용). 클론 없이 [uv](https://docs.astral.sh/uv/)나 pipx로 설치합니다.
+Python 3.11 이상과 Git이 필요합니다(Git 2.54는 지원하지 않습니다. 2.55 이상을 권합니다). 런타임 의존성은 없습니다(표준 라이브러리만 사용). 클론 없이 [uv](https://docs.astral.sh/uv/)나 pipx로 설치합니다.
 
 ```sh
 uv tool install git+https://github.com/edcs960/devroster    # 또는: pipx install git+https://github.com/edcs960/devroster

@@ -1,6 +1,7 @@
 {
  "_about": "git_guard.env/filters_off/gh_env calls tests/test_git_outside_audit.py allows without pin=: none runs git on a task worktree (the source checkout or a project folder the user registered, DevRoster's own knowledge and skill folders, a settings file read with --file, the Git folder check that finds the common folder a pin is found in). Only ever lowered.",
  "kept": {
+  "agent_dev/adapters/skill_store.py::_git": 1,
   "agent_dev/adapters/dependency_links.py::git_common": 1,
   "agent_dev/adapters/diagnostics.py::diagnose": 4,
   "agent_dev/adapters/external_tools.py::ExternalToolAdapters.github_read": 1,

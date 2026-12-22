@@ -14,7 +14,6 @@ user's. A fake home and management folder under the test's temporary folder.
 
 import os
 import plistlib
-import pwd
 import shutil
 import socket
 import subprocess
@@ -31,6 +30,8 @@ from agent_dev.adapters import sandbox_ipc
 
 if sys.platform != "darwin":
     pytest.skip("these are rules of the macOS isolation", allow_module_level=True)
+
+import pwd
 
 G._cache.clear()
 TOOL, REASON = G.available()
