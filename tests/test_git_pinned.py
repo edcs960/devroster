@@ -35,7 +35,7 @@ def home(tmp_path, monkeypatch):
 def _repository(path):
     path.mkdir(parents=True)
     git(path, "init", "-q", "-b", "main")
-    (path / "a.txt").write_text("a\n", encoding="utf-8")
+    (path / "a.txt").write_bytes(b"a\n")  # no CRLF on Windows: a test compares the committed bytes
     git(path, "add", "a.txt")
     git(path, *_USER, "commit", "-q", "-m", "base")
     return path
@@ -132,13 +132,20 @@ def test_a_worktree_made_a_link_is_refused_and_the_one_it_leads_to_kept(made):
     assert git(made["source"], "for-each-ref", "--format=%(refname:short)", "refs/heads/task/").split() == ["task/T-1/a", "task/T-1/b"]
 
 
+def write_dotgit(worktree, text):
+    """Another ``.git`` file in place of the one there: Git for Windows makes it hidden, and Windows
+    refuses to open a hidden file for writing anew."""
+    (worktree / ".git").unlink()
+    (worktree / ".git").write_text(text, encoding="utf-8")
+
+
 def _replace(made, kind):
     """What an isolated preview still running may write over ``a/.git`` after every check."""
     dotgit = Path(made["bindings"]["a"]["worktree"]) / ".git"
     if kind == "other-repository":
-        dotgit.write_text(f"gitdir: {made['other'] / '.git'}\n", encoding="utf-8")
+        write_dotgit(dotgit.parent, f"gitdir: {made['other'] / '.git'}\n")
     elif kind == "sibling":
-        dotgit.write_text(f"gitdir: {made['common'] / 'worktrees' / 'b'}\n", encoding="utf-8")
+        write_dotgit(dotgit.parent, f"gitdir: {made['common'] / 'worktrees' / 'b'}\n")
     elif kind == "a-folder":  # a repository of the role's own, whose settings name a filter for a.txt
         dotgit.unlink()
         git(dotgit.parent, "init", "-q", "-b", "task/T-1/a")

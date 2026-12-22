@@ -78,9 +78,9 @@ def test_launches_the_confirmation_cannot_measure_are_refused(argv, says):
     ["node", "--env-file", ".env", "--conditions", "dev", "s.js"], ["uv", "run", "--no-sync", "C:\\p\\s.py"], ["deno", "./main.ts"],
     ["deno", "run", "file:///srv/main.ts"], ["deno", "run", "-N", "-R", "server.ts"], ["deno", "run", "-R=/data", "x.ts"],
     ["node", "--import", "file:///srv/p.mjs", "s.js"], ["node", "-r", "./x.js?", "s.js"], ["node", "--import", "tsx", "s.js"],
-    ["node", "--import", "@scope/reg-1.0/x.mjs", "s.js"], ["node", "--import=C:/srv/p.mjs", "s.js"],
+    ["node", "--import", "@scope/reg-1.0/x.mjs", "s.js"], ["node", "--import=file:///C:/srv/p.mjs", "s.js"],
     ["node", "--import", "file://localhost/srv/p.mjs", "s.js"], ["node", "--import", "./한 글/미리 불러오기.mjs", "s.js"],
-    ["node", "--import", "/srv/my tools/p.mjs", "s.js"], ["node", "--loader=C:/작업 폴더/l.mjs", "s.js"],
+    ["node", "--import", "/srv/my tools/p.mjs", "s.js"], ["node", "--loader=file:///C:/작업 폴더/l.mjs", "s.js"],
     ["node", "--import", "file:///srv/한 글/p.mjs", "s.js"], ["deno", "run", "-A", "--allow-read=/x", "--unstable-kv", "x.ts"],
     ["bun", "--no-install", "--smol", "--preload", "./p.ts", "run", "./s.ts"], ["bun", "--no-install", "./s.ts"], ["bun", "run", "--no-install", "./s.ts"],
     ["bun", "--no-install", "run", "./s.ts"], ["bun", "--no-install", "--cwd", "sub", "./s.ts"], ["deno", "run", "-L", "info", "x.ts"], ["uvw.exe", "run", "--no-sync", "s.py"], ["bun", "run", "--no-install", "./s.ts", "--watch"],
@@ -101,6 +101,16 @@ def test_names_are_read_the_way_the_system_finds_them(value, name):
 
 def test_a_link_to_a_refused_host_is_judged_by_its_target():
     assert "ruby" in blocked(["mcp-tool"], real_name="/usr/local/Cellar/ruby/bin/ruby")
+
+
+@pytest.mark.parametrize("option", ["--import", "--loader", "--experimental-loader"])
+@pytest.mark.parametrize("path", ["C:/work/x.mjs", "c:/한 글/x.mjs", "C:\\work\\x.mjs"])
+def test_node_reads_a_drive_path_as_a_url_scheme(option, path):
+    """node stops with ERR_UNSUPPORTED_ESM_URL_SCHEME: refused here, with the form that works."""
+    for args in ([option, path, "s.js"], [f"{option}={path}", "s.js"]):
+        assert "`file:///C:/" in grammar.node_reason(args)
+    assert not grammar.node_reason([option, "file:///C:/한 글/x.mjs", "s.js"])
+    assert not grammar.node_reason(["-r", "C:/work/x.js", "s.js"])  # require takes a path
 
 
 def test_node_options_are_read_with_the_measurements_table():

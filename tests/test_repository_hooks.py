@@ -187,7 +187,9 @@ def test_a_pull_request_publish_sends_the_lfs_objects_itself_only_when_hooks_are
 
 @pytest.fixture
 def lfs_repo(tmp_path, monkeypatch):
-    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    # No name guessed from the computer's account: a commit without one fails here as it does in CI.
+    (tmp_path / "global").write_text("[user]\n\tuseConfigOnly = true\n", encoding="utf-8")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(tmp_path / "global"))
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
     path, bare = tmp_path / "repo", tmp_path / "remote.git"
     path.mkdir()
@@ -471,7 +473,7 @@ def test_every_guarded_git_turns_off_hooks_named_in_the_settings(lfs_repo, tmp_p
             subprocess.run(["git", *guard, "-C", str(path), *arguments], check=True, env=git_guard.env())
     if git_guard.git_version() >= (2, 55):
         assert _ran(ran) == []
-        git(path, "commit", "-q", "--allow-empty", "-m", "control")
+        git(path, "-c", "user.name=T", "-c", "user.email=t@example.test", "commit", "-q", "--allow-empty", "-m", "control")
         assert set(_ran(ran)) >= {"pre-commit", "commit-msg", "post-commit"}  # they do run without the guard
     assert not any(setting.startswith("hook.") for setting in git_guard.WITH_HOOKS)
 
@@ -632,8 +634,8 @@ def test_a_setting_that_takes_an_event_name_does_not_bring_named_hooks_back(lfs_
         monkeypatch.setattr(git_guard, "git_version", lambda *_: (2, 50))
         git_trust.require(path, common, name="app")  # an older git runs none of them
         return
-    subprocess.run(["git", *git_guard.ON_BEHALF, "-C", str(path), "commit", "-q", "--allow-empty", "-m", "x"],
-                   check=True, env=git_guard.env(internal=False))  # fmt: skip
+    subprocess.run(["git", *git_guard.ON_BEHALF, "-C", str(path), "-c", "user.name=T", "-c", "user.email=t@example.test",
+                    "commit", "-q", "--allow-empty", "-m", "x"], check=True, env=git_guard.env(internal=False))  # fmt: skip
     assert _ran(ran) == []
 
 

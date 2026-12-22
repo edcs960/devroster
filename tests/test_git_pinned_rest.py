@@ -11,7 +11,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
-from test_git_pinned import _USER, POSIX, _replace, _state, home, made  # noqa: F401  (fixtures)
+from test_git_pinned import _USER, POSIX, _replace, _state, home, made, write_dotgit  # noqa: F401  (fixtures)
 from test_workflow_runtime import git
 
 from agent_dev.adapters import (
@@ -257,7 +257,7 @@ def test_a_held_git_item_is_judged_on_the_task_s_own_settings_after_git_is_repla
         (fake / "commondir").write_text(f"{fake}\n", encoding="utf-8")
         (fake / "config").write_text("[core]\n\tfsmonitor = /bin/sh\n", encoding="utf-8")
         (fake / "config.worktree").write_text("[core]\n\tfsmonitor = /bin/sh\n", encoding="utf-8")
-        (worktree / ".git").write_text(f"gitdir: {fake}\n", encoding="utf-8")
+        write_dotgit(worktree, f"gitdir: {fake}\n")
     else:
         _replace(made, kind)
     if kind == "deleted":  # no Git folder named: refused as unreadable, as before the pin

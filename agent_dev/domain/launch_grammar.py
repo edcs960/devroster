@@ -145,25 +145,29 @@ def package_dot(value: str) -> bool:
 
 URL_REASON = ("`{name}` 값은 영문·숫자와 `. _ / @ + ~ -`로만 된 경로나 패키지 이름으로 적으세요(공백·`?`·`#`·`%`·`\\` "
               "같은 글자는 URL로 읽혀 확인한 파일과 다른 파일을 불러올 수 있음).")  # fmt: skip
-NODE_URL_REASON = ("`{name}` 값에는 앞뒤 공백, 탭·줄바꿈 같은 제어 문자, `?`·`#`·`%`·`\\`·`|`, 드라이브(`C:/`) 밖의 `:`를 "
+NODE_URL_REASON = ("`{name}` 값에는 앞뒤 공백, 탭·줄바꿈 같은 제어 문자, `?`·`#`·`%`·`\\`·`|`, `file:///C:/` 밖의 `:`를 "
                    "쓸 수 없습니다(URL로 읽혀 확인한 파일과 다른 파일을 불러올 수 있음). 한글과 가운데 공백은 됩니다.")  # fmt: skip
 WINDOWS_HINT = " Windows 경로는 `C:/폴더/파일.mjs`처럼 `/`로 적으세요."
+NODE_WINDOWS_HINT = " Windows 경로는 `file:///C:/폴더/파일.mjs`나 `./폴더/파일.mjs`처럼 적으세요."
+_DRIVE = re.compile(r"^[A-Za-z]:")
 _SAFE = re.compile(r"^/?(?:[A-Za-z]:/)?[A-Za-z0-9._/@+~-]+$")
 _WIDE_UNSAFE = re.compile(r"[\x00-\x1f\x7f?#%\\|]")  # | : a file URL reads C| as the drive C:
 
 
 def url_like(value: str, wide: bool = False) -> bool:
     """A value a URL parser would read differently from the path measured. ``wide`` (node) also
-    lets other letters and inner spaces through."""
+    lets other letters and inner spaces through, and refuses ``C:/x``: node reads ``C:`` as the
+    scheme and stops, so a drive goes in a file: URL."""
     rest = re.sub(r"^file:(?://(?:localhost)?)?", "", value, flags=re.IGNORECASE)
     if not wide:
         return not _SAFE.match(rest)
-    path = re.sub(r"^/?[A-Za-z]:/", "", rest)
+    path = re.sub(r"^/?[A-Za-z]:/", "", rest) if rest != value else value
     return not rest or rest != rest.strip() or bool(_WIDE_UNSAFE.search(rest)) or ":" in path
 
 
 def url_reason(name: str, value: str, wide: bool = False) -> str:
-    hint = WINDOWS_HINT if "\\" in value else ""
+    windows = "\\" in value or (wide and _DRIVE.match(value))
+    hint = "" if not windows else NODE_WINDOWS_HINT if wide else WINDOWS_HINT
     return (NODE_URL_REASON if wide else URL_REASON).format(name=name) + hint
 
 

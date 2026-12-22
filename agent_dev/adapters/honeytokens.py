@@ -637,16 +637,22 @@ def _drop(path: Path, registry: dict, place: str) -> bool:
     """Remove a decoy DevRoster wrote: a plain file whose bytes match a fingerprint, by its name
     only and only while the same file is there (never a folder put in its place). False when it
     stays; anything else at the place is left as it is (True)."""
+
+    def ours() -> os.stat_result | None:
+        info = os.lstat(path)
+        return info if stat.S_ISREG(info.st_mode) and _owner(registry, place, R.digest(_read_plain(path, ht.DECOY_LIMIT))) else None
+
     try:
-        before = os.lstat(path)
-        if not stat.S_ISREG(before.st_mode) or _owner(registry, place, R.digest(_read_plain(path, ht.DECOY_LIMIT))) is None:
+        if (before := ours()) is None:
             return True
-        if _same_folder(path, before):
+        now_info = os.lstat(path)  # the number alone may be a new file's: Linux gives a removed one's out again
+        if all(getattr(now_info, n) == getattr(before, n) for n in ("st_mode", "st_dev", "st_ino", "st_size", "st_mtime_ns")):
             os.unlink(path)
-        return not os.path.lexists(path) or not _same_folder(path, before)
-    except FileNotFoundError:
+            return True
+        return ours() is None  # changed meanwhile: judged again, a decoy still there stays and is said
+    except (FileNotFoundError, UnsafeFile):  # gone, or a link, folder or larger file: never a decoy
         return True
-    except (OSError, UnsafeFile):
+    except OSError:
         return False
 
 

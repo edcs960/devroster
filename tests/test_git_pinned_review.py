@@ -7,9 +7,10 @@ there."""
 import os
 import shutil
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
-from test_git_pinned import _USER, POSIX, _replace, _state, home, made  # noqa: F401  (fixtures)
+from test_git_pinned import _USER, POSIX, _replace, _state, home, made, write_dotgit  # noqa: F401  (fixtures)
 from test_workflow_runtime import git
 
 from agent_dev.adapters import development_review, git_store, ignored_git, review_scan, traceability
@@ -115,7 +116,8 @@ def test_the_scan_s_reads_follow_the_pin(made, kind):  # noqa: F811
 def test_the_scan_started_with_a_review_carries_its_pin(made, monkeypatch):  # noqa: F811
     seen = []
     monkeypatch.setattr(development_review, "collect", lambda context: {"modules": []})
-    monkeypatch.setattr(review_scan.threading, "Thread", lambda target, args, **_: seen.append(args) or _Started())
+    # This module's name only: on Windows subprocess (git) starts threads of its own.
+    monkeypatch.setattr(review_scan, "threading", SimpleNamespace(Thread=lambda target, args, **_: seen.append(args) or _Started()))
     context = _context(made["bindings"]["a"])
     review_scan.start(context, str(made["source"].parent / "W"))
     modules = seen[0][3]
@@ -164,7 +166,7 @@ def test_the_ignored_watch_reads_the_worktree_s_own_settings_whatever_git_names(
     (fake / "commondir").write_text(f"{fake}\n", encoding="utf-8")
     (fake / "config").write_text("[core]\n\tfsmonitor = /bin/sh\n", encoding="utf-8")
     (fake / "config.worktree").write_text("[core]\n\tfsmonitor = /bin/sh\n", encoding="utf-8")
-    (worktree / ".git").write_text(f"gitdir: {fake}\n", encoding="utf-8")
+    write_dotgit(worktree, f"gitdir: {fake}\n")
     after = ignored_git.git_state(worktree.resolve(), pinned)
     assert os.path.samefile(after["common"], made["common"]) and os.path.samefile(before["common"], made["common"])
     changed = {k for k in before["items"].keys() | after["items"].keys() if before["items"].get(k) != after["items"].get(k)}
@@ -241,7 +243,7 @@ def test_the_ignored_watch_s_first_fingerprint_is_the_task_s_own(made):  # noqa:
     fake = worktree / "fake-admin"
     fake.mkdir()
     (fake / "commondir").write_text(f"{fake}\n", encoding="utf-8")
-    (worktree / ".git").write_text(f"gitdir: {fake}\n", encoding="utf-8")
+    write_dotgit(worktree, f"gitdir: {fake}\n")
     found = ignored_watch._snapshot_once({"a": binding}, 0, None)["repos"]["a"]["git"]
     assert os.path.samefile(found["common"], made["common"]) and os.path.samefile(expected["common"], made["common"])
 

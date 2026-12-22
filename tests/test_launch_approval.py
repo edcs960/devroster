@@ -172,7 +172,7 @@ def test_file_urls_and_folders_are_measured_like_the_runtime_loads_them(tmp_path
     assert not app.launch("local", fresh=True)["approved"]
 
 
-@pytest.mark.parametrize("form", ["relative", "absolute", "file"])
+@pytest.mark.parametrize("form", ["relative", pytest.param("absolute", marks=pytest.mark.skipif(os.name == "nt", reason="node refuses C:/")), "file"])
 def test_a_node_import_with_korean_letters_and_inner_spaces_is_measured(tmp_path, form):
     """node percent-encodes other letters and inner spaces and decodes them back (measured, T-136)."""
     node = node_in(tmp_path)
@@ -180,7 +180,8 @@ def test_a_node_import_with_korean_letters_and_inner_spaces_is_measured(tmp_path
     (tmp_path / "한 글").mkdir()
     pre = tmp_path / "한 글" / "미리 불러오기.mjs"
     pre.write_text("one", encoding="utf-8")
-    value = {"relative": "./한 글/미리 불러오기.mjs", "absolute": str(pre.resolve()), "file": "file://" + str(pre.resolve())}[form]
+    full = pre.resolve().as_posix()  # a backslash is refused in this value
+    value = {"relative": "./한 글/미리 불러오기.mjs", "absolute": full, "file": "file:///" + full.lstrip("/")}[form]
     app = app_with(tmp_path, [str(node), "--import", value, "server.js"])
     launch = app.launch("local", fresh=True)
     assert not launch["blocked"] and not launch["problem"] and value in [row[0] for row in launch["scripts"]]

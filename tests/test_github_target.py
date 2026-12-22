@@ -12,6 +12,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from test_git_pinned import write_dotgit
 from test_repository_hooks import _approved, _trusted, runtime  # noqa: F401  (fixture)
 from test_workflow_runtime import git
 
@@ -469,7 +470,7 @@ def test_the_push_url_is_read_from_the_pinned_git_folders_under_the_lock(runtime
         result = real(*arguments, **options)
         calls.append(1)
         if len(calls) == 2:  # under the lock, after its pin
-            (worktree / ".git").write_text(f"gitdir: {other / '.git'}\n", encoding="utf-8")
+            write_dotgit(worktree, f"gitdir: {other / '.git'}\n")
         return result
 
     monkeypatch.setattr(git_store, "refuse_nested", refuse_nested)

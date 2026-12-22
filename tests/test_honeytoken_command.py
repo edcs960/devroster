@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -115,6 +116,63 @@ def test_off_never_removes_a_folder_put_at_a_decoy_place(tmp_path, monkeypatch):
     result = command(tmp_path, "off")
     assert (h1 / "kept.txt").read_text(encoding="utf-8") == "kept" and not places()["H2"].exists()
     assert "left" not in result and result["check"]["enabled"] is False
+
+
+@pytest.mark.parametrize("put", ["folder", "file", "large"])
+def test_off_knows_another_thing_that_got_the_decoys_number(tmp_path, monkeypatch, put):
+    """Linux may give a removed file's inode number to the next thing made there."""
+    honeytokens.ensure()
+    h1, real, lstat = places()["H1"], honeytokens._owner, os.lstat
+    number, kept = lstat(h1).st_ino, "kept" * (2000 if put == "large" else 1)  # over the size a decoy is read to
+
+    def numbered(path, *args, **kwargs):
+        info = lstat(path, *args, **kwargs)
+        if Path(path) != h1:
+            return info
+        return SimpleNamespace(**{name: getattr(info, name) for name in dir(info) if name.startswith("st_")} | {"st_ino": number})
+
+    def swapped(registry, place, digest):
+        found = real(registry, place, digest)
+        if place == "H1" and h1.is_file():
+            h1.unlink()
+            if put == "folder":
+                h1.mkdir()
+            else:
+                h1.write_text(kept, encoding="utf-8")
+            monkeypatch.setattr(honeytokens.os, "lstat", numbered)
+        return found
+
+    monkeypatch.setattr(honeytokens, "_owner", swapped)
+    result = command(tmp_path, "off")
+    assert h1.is_dir() if put == "folder" else h1.read_text(encoding="utf-8") == kept
+    assert "left" not in result
+
+
+@pytest.mark.parametrize("then", ["touched", "unreadable"])
+def test_off_says_so_when_the_decoy_is_still_there_after_a_change(tmp_path, monkeypatch, then):
+    """Judged ours, then its times change or its folder cannot be looked into: it stays, and off says so."""
+    honeytokens.ensure()
+    h1, real, lstat, judged = places()["H1"], honeytokens._owner, os.lstat, []
+
+    def closed(path, *args, **kwargs):
+        if Path(path) == h1:
+            raise PermissionError("closed")
+        return lstat(path, *args, **kwargs)
+
+    def changed(registry, place, digest):
+        found = real(registry, place, digest)
+        if place == "H1" and not judged:
+            judged.append(place)
+            if then == "touched":
+                os.utime(h1, (1, 1))
+            else:
+                monkeypatch.setattr(honeytokens.os, "lstat", closed)
+        return found
+
+    monkeypatch.setattr(honeytokens, "_owner", changed)
+    result = command(tmp_path, "off")
+    monkeypatch.setattr(honeytokens.os, "lstat", lstat)
+    assert h1.is_file() and result["left"] == ["H1"]
 
 
 def test_off_says_which_decoy_it_could_not_remove(tmp_path, monkeypatch):

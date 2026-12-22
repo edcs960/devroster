@@ -780,22 +780,27 @@ def test_a_cache_the_command_names_outside_the_home_keeps_the_folder_above_it(tm
     assert str((tmp_path / "shared").resolve()) in kept.pinned
 
 
+@posix_only
 def test_a_read_only_scan_binds_nothing_writable(tmp_path):
     """The scanner of a staged copy writes nowhere (T-63): folders kept in place for the other
     commands are not bound again for it (H-1)."""
-    from agent_dev.adapters import security_scan
-
     (tmp_path / "home" / ".config" / "git").mkdir(parents=True)
     base = spec(tmp_path)
     assert base.pinned  # what the other commands keep in place
     scan = dataclasses.replace(base, read_only=True, writable=(), protected_write=())
     ops = [m[0] for m in _mounts(G.bwrap_args(scan, environ={}, uid=None))]
     assert not [op for op in ops if op in ("--bind", "--bind-try", "--dev-bind")], ops
-    from agent_dev.adapters import scan_staging
+
+
+def test_the_policy_of_a_real_scan_copy_is_read_only(tmp_path):
+    """Made on every system, before a sandbox tool is looked for."""
+    from agent_dev.adapters import scan_staging, security_scan
 
     with scan_staging.staging() as (staged, _home):
         real = security_scan._spec(None, staged.root.parent)
         assert real.read_only and real.pinned == () and real.refused == "" and real.readable
+        if os.name == "nt":
+            return  # bwrap arguments are POSIX paths
         ops = [m[0] for m in _mounts(G.bwrap_args(real, environ={}, uid=None))]
         assert not [op for op in ops if op in ("--bind", "--bind-try", "--dev-bind")], ops  # the copy read-only too
 
@@ -1562,6 +1567,7 @@ def _pairs(argv, flag):
     return [argv[i + 1] for i, part in enumerate(argv[:-1]) if part == flag]
 
 
+@posix_only
 def test_a_command_without_the_network_is_given_no_proxy_and_sends_everything_direct(tmp_path, monkeypatch):
     tool(monkeypatch, "sandbox-exec")
     wrapped = G.wrap([sys.executable, "-c", "pass"], spec(tmp_path), env=dict(PROXIES), cwd=tmp_path)
@@ -1574,6 +1580,7 @@ def test_a_command_without_the_network_is_given_no_proxy_and_sends_everything_di
     assert not any("s3cret" in part or "proxy.test" in part for part in argv)  # values never ride on argv
 
 
+@posix_only
 def test_a_command_with_the_network_keeps_its_proxy(tmp_path, monkeypatch):
     tool(monkeypatch, "sandbox-exec")
     wrapped = G.wrap([sys.executable, "-c", "pass"], spec(tmp_path, network=True), env=dict(PROXIES), cwd=tmp_path)
@@ -1582,6 +1589,7 @@ def test_a_command_with_the_network_keeps_its_proxy(tmp_path, monkeypatch):
     assert not any(part.startswith(("NO_PROXY=", "no_proxy=")) or G.JAVA_IPV4 in part for part in wrapped.argv)
 
 
+@posix_only
 def test_bwrap_removes_the_proxy_names_too_and_leaves_java_alone(tmp_path, monkeypatch):
     monkeypatch.setattr(G.shutil, "which", lambda name, **k: "/usr/bin/bwrap" if name == "bwrap" else sys.executable)
     tool(monkeypatch, "bwrap")
@@ -1593,6 +1601,7 @@ def test_bwrap_removes_the_proxy_names_too_and_leaves_java_alone(tmp_path, monke
     assert settings.get("NO_PROXY") == "*" and settings.get("no_proxy") == "*" and G.JAVA_IPV4 not in settings.get("JAVA_TOOL_OPTIONS", "")
 
 
+@posix_only
 def test_without_a_given_environment_the_inherited_proxy_names_are_removed(tmp_path, monkeypatch):
     monkeypatch.setenv("HTTPS_PROXY", "http://proxy.test:1")
     tool(monkeypatch, "sandbox-exec")

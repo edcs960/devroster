@@ -26,6 +26,8 @@ from agent_dev.domain import local_ports
 from agent_dev.domain.errors import DomainError, ErrorCode
 from agent_dev.ui.setup_server import make_server
 
+posix_only = pytest.mark.skipif(sys.platform == "win32", reason="verification isolation is macOS and Linux only")
+
 WHAT = S.COMMAND_PORTS
 ALLOW = '(allow network-outbound (remote tcp "localhost:5432") (remote tcp "localhost:6379"))'
 
@@ -264,6 +266,7 @@ def test_the_rule_helpers():
     assert I.allow_rules((5432,)) == ['(allow network-outbound (remote tcp "localhost:5432"))']
 
 
+@posix_only
 @pytest.mark.parametrize(("ports", "local"), [(((8080,), ()), "outside_blocked"), (None, "all_blocked")])
 def test_wrapping_on_macos_records_the_ports(tmp_path, monkeypatch, ports, local):
     monkeypatch.setattr(G, "available", lambda **k: ("sandbox-exec", ""))
@@ -274,6 +277,7 @@ def test_wrapping_on_macos_records_the_ports(tmp_path, monkeypatch, ports, local
     assert "허용한 로컬 포트 5432 제외)]" in G.evidence_line(wrapped.isolation)
 
 
+@posix_only
 def test_wrapping_without_ports_has_no_key(tmp_path, monkeypatch):
     monkeypatch.setattr(G, "available", lambda **k: ("sandbox-exec", ""))
     monkeypatch.setattr(L, "outside_ports", lambda: ((), ()))

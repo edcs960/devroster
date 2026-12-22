@@ -14,6 +14,8 @@ from agent_dev.adapters import sandbox_evidence as E
 from agent_dev.adapters import sandbox_ipc as I
 from agent_dev.domain import local_ports
 
+posix_only = pytest.mark.skipif(sys.platform == "win32", reason="verification isolation is macOS and Linux only")
+
 TCP_HEAD = ("Active Internet connections (including servers)\n"
             "Proto Recv-Q Send-Q  Local Address          Foreign Address        (state)\n")  # fmt: skip
 UDP_HEAD = ("Active Internet connections (including servers)\n"
@@ -152,6 +154,7 @@ def test_the_profile_refuses_outside_ports_or_every_local_address(tmp_path):
             assert "5432" not in (profile := G.darwin_profile(other, outside)[0]) and ANY_BIND not in profile
 
 
+@posix_only
 @pytest.mark.parametrize(("ports", "local"), [(((5432,), ()), "outside_blocked"), (None, "all_blocked")])
 def test_wrapping_reads_the_ports_just_before_and_says_what_was_refused(tmp_path, monkeypatch, ports, local):
     monkeypatch.setattr(G, "available", lambda **k: ("sandbox-exec", ""))
@@ -165,6 +168,7 @@ def test_wrapping_reads_the_ports_just_before_and_says_what_was_refused(tmp_path
     assert first.endswith("실행 전부터 떠 있던 로컬 서버도 차단)]" if ports else "포트 목록을 읽지 못해 로컬 포함 모두)]"), first
 
 
+@posix_only
 def test_wrapping_does_not_read_the_ports_when_nothing_local_is_open(tmp_path, monkeypatch):
     monkeypatch.setattr(G, "available", lambda **k: ("sandbox-exec", ""))
 
